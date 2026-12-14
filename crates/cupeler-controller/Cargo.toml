@@ -1,0 +1,21 @@
+[package]
+name = "cupeler-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Cupel reconciliation controller state machine and MIP-0003 bounded ESR formal verifier."
+
+[lints]
+workspace = true
+
+[dependencies]
+cupeler-core.workspace = true
+cupeler-sandbox.workspace = true
+cupeler-types.workspace = true
+k8s-openapi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

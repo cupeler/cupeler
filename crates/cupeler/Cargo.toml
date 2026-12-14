@@ -1,0 +1,23 @@
+[package]
+name = "cupeler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Language-agnostic, zero-recompile runtime clean-start oracle and guarded auto-remediator for Kubernetes operators."
+
+[lints]
+workspace = true
+
+[dependencies]
+cupeler-controller.workspace = true
+cupeler-core.workspace = true
+cupeler-sandbox.workspace = true
+cupeler-types.workspace = true
+kube.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
