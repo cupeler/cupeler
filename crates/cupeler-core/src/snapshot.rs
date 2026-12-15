@@ -172,6 +172,38 @@ impl StoredObject {
         out
     }
 
+    /// Extracts `(manager, json_path)` pairs for non-status fields owned in
+    /// `metadata.managedFields[].fieldsV1`, preserving dots inside label or
+    /// annotation keys as single path segments.
+    #[must_use]
+    pub fn managed_non_status_field_paths(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        let Some(entries) = self
+            .raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for entry in entries {
+            if entry.get("subresource").and_then(Value::as_str) == Some("status") {
+                continue;
+            }
+            let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
+                continue;
+            };
+            if mgr.is_empty() {
+                continue;
+            }
+            let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
+                continue;
+            };
+            let mut prefix = Vec::new();
+            collect_non_status_segments(&mut prefix, fields, mgr, 0, &mut out);
+        }
+        out
+    }
+
     /// Looks up a single label value under `metadata.labels` without allocating.
     #[must_use]
     pub fn label(&self, key: &str) -> Option<&str> {
@@ -243,6 +275,38 @@ fn collect_fields_v1(
         } else {
             out.insert(path, mgr.to_string());
         }
+    }
+}
+
+fn collect_non_status_segments(
+    prefix: &mut Vec<String>,
+    map: &serde_json::Map<String, Value>,
+    mgr: &str,
+    depth: usize,
+    out: &mut Vec<(String, Vec<String>)>,
+) {
+    for (k, v) in map {
+        if k == "." {
+            continue;
+        }
+        if depth == 0 && k == "f:status" {
+            continue;
+        }
+        let Some(seg) = k.strip_prefix("f:") else {
+            continue;
+        };
+        prefix.push(seg.to_string());
+        let has_child_fields = v
+            .as_object()
+            .is_some_and(|sub| sub.keys().any(|ck| ck.starts_with("f:")));
+        if has_child_fields {
+            if let Some(sub) = v.as_object() {
+                collect_non_status_segments(prefix, sub, mgr, depth + 1, out);
+            }
+        } else {
+            out.push((mgr.to_string(), prefix.clone()));
+        }
+        prefix.pop();
     }
 }
 
@@ -445,8 +509,14 @@ mod tests {
                             "manager": "op-a",
                             "fieldsV1": {
                                 "f:spec": {"f:type": {}},
+                                "f:metadata": {"f:labels": {"f:app.kubernetes.io/role": {}}},
                                 "f:status": {".": {}}
                             }
+                        },
+                        {
+                            "manager": "op-status",
+                            "subresource": "status",
+                            "fieldsV1": {"f:loadBalancer": {}}
                         }
                     ]
                 }
@@ -460,8 +530,29 @@ mod tests {
         assert_eq!(obj.owner_uids().collect::<Vec<_>>(), vec!["cm-1"]);
         assert_eq!(obj.label("app"), Some("web"));
         assert_eq!(obj.annotation("note"), Some("v1"));
-        assert_eq!(obj.managers().collect::<Vec<_>>(), vec!["op-a"]);
+        assert_eq!(
+            obj.managers().collect::<Vec<_>>(),
+            vec!["op-a", "op-status"]
+        );
         let path_owners = obj.managed_field_path_owners();
         assert!(!path_owners.is_empty());
+        let non_status_paths = obj.managed_non_status_field_paths();
+        assert!(non_status_paths.contains(&(
+            "op-a".to_string(),
+            vec!["spec".to_string(), "type".to_string()]
+        )));
+        assert!(non_status_paths.contains(&(
+            "op-a".to_string(),
+            vec![
+                "metadata".to_string(),
+                "labels".to_string(),
+                "app.kubernetes.io/role".to_string(),
+            ]
+        )));
+        assert!(
+            !non_status_paths
+                .iter()
+                .any(|(m, p)| m == "op-status" || p.first().map(String::as_str) == Some("status"))
+        );
     }
 }

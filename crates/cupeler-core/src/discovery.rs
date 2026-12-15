@@ -41,6 +41,9 @@ pub struct ControllerTargetInfo {
     pub rbac_rules: Vec<RbacRule>,
     /// Optional preferred API versions reported by API discovery (`(group, resource) -> version`).
     pub served_versions: BTreeMap<(String, String), String>,
+    /// Resource `(group, resource)` pairs reported by API discovery without the
+    /// `list` verb (excluded before version resolution and snapshotting).
+    pub non_listable_resources: BTreeSet<(String, String)>,
 }
 
 impl ControllerTargetInfo {
@@ -113,6 +116,12 @@ pub fn validate_discovery_rbac(
     let delete_verbs = ["delete", "deletecollection"];
 
     for gvr in &spec.discovery.extra_input_gvrs {
+        if is_non_listable(target, &gvr.group, &gvr.resource) {
+            errors.push(format!(
+                "extraInputGvr `{gvr}` is non-listable and cannot be snapshotted"
+            ));
+            continue;
+        }
         if target
             .granted_scope_for_gvr(gvr, &read_verbs, None)
             .is_none()
@@ -124,6 +133,12 @@ pub fn validate_discovery_rbac(
     }
 
     for gvr in &spec.discovery.extra_output_gvrs {
+        if is_non_listable(target, &gvr.group, &gvr.resource) {
+            errors.push(format!(
+                "extraOutputGvr `{gvr}` is non-listable and cannot be snapshotted"
+            ));
+            continue;
+        }
         if target
             .granted_scope_for_gvr(gvr, &write_verbs, None)
             .is_none()
@@ -135,6 +150,13 @@ pub fn validate_discovery_rbac(
     }
 
     for sel in &spec.discovery.extra_child_selectors {
+        if is_non_listable(target, &sel.gvr.group, &sel.gvr.resource) {
+            errors.push(format!(
+                "extraChildSelector `{}` is non-listable and cannot be snapshotted",
+                sel.gvr
+            ));
+            continue;
+        }
         let ns_scope = sel.namespace.as_deref();
         if !target.allows_gvr(&sel.gvr, ns_scope, &read_verbs, None) {
             errors.push(format!(
@@ -156,6 +178,13 @@ pub fn validate_discovery_rbac(
     }
 
     for sel in &spec.discovery.recovery_evidence {
+        if is_non_listable(target, &sel.gvr.group, &sel.gvr.resource) {
+            errors.push(format!(
+                "recoveryEvidence `{}` is non-listable and cannot be snapshotted",
+                sel.gvr
+            ));
+            continue;
+        }
         let ns_scope = sel.namespace.as_deref();
         if !target.allows_gvr(&sel.gvr, ns_scope, &read_verbs, None) {
             errors.push(format!(
@@ -269,6 +298,9 @@ pub struct DiscoveredFootprint {
     pub status_output_scopes: BTreeMap<GvrSelector, ResourceScope>,
     /// Field managers explicitly configured via `spec.discovery.fieldManagers`.
     pub explicit_field_managers: BTreeSet<String>,
+    /// Confirmed field manager names (explicit `spec.discovery.fieldManagers` plus
+    /// shadow-learned `status.observedFieldManagers`).
+    pub confirmed_field_managers: BTreeSet<String>,
     /// Exact controller manager names used for Lease and quiescence attribution.
     pub target_managers: BTreeSet<String>,
     /// `true` if any RBAC rule carried a wildcard (`*`) that cannot be expanded offline.
@@ -280,6 +312,49 @@ pub struct DiscoveredFootprint {
 }
 
 impl DiscoveredFootprint {
+    /// Records confirmed SSA/REST field manager names (from shadow runs or spec),
+    /// inserting them into both `confirmed_field_managers` and `target_managers`.
+    pub fn add_confirmed_managers<I, S>(&mut self, managers: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for mgr in managers {
+            let m = mgr.as_ref();
+            if !m.is_empty() {
+                self.confirmed_field_managers.insert(m.to_string());
+                self.target_managers.insert(m.to_string());
+            }
+        }
+    }
+
+    /// Returns `true` if any field manager has been confirmed via explicit
+    /// configuration (`spec.discovery.fieldManagers`) or shadow observation.
+    #[must_use]
+    pub fn has_confirmed_managers(&self) -> bool {
+        !self.confirmed_field_managers.is_empty() || !self.explicit_field_managers.is_empty()
+    }
+
+    /// Returns `true` if `manager` is confirmed via explicit configuration or
+    /// shadow observation.
+    #[must_use]
+    pub fn is_confirmed_manager(&self, manager: &str) -> bool {
+        self.confirmed_field_managers.contains(manager)
+            || self.explicit_field_managers.contains(manager)
+    }
+
+    /// Returns `true` if `manager` should be used for co-managed field
+    /// attribution (`confirmed` managers when available, falling back to
+    /// `target_managers`).
+    #[must_use]
+    pub fn matches_attribution_manager(&self, manager: &str) -> bool {
+        if self.has_confirmed_managers() {
+            self.is_confirmed_manager(manager)
+        } else {
+            self.target_managers.contains(manager)
+        }
+    }
+
     fn check_scope(
         scopes: &BTreeMap<GvrSelector, ResourceScope>,
         fallback: &BTreeSet<GvrSelector>,
@@ -331,22 +406,62 @@ impl DiscoveredFootprint {
     }
 }
 
-fn is_builtin_v1_group(group: &str) -> bool {
+fn builtin_group_default_version(group: &str) -> Option<&'static str> {
+    match group {
+        ""
+        | "admissionregistration.k8s.io"
+        | "apiextensions.k8s.io"
+        | "apiregistration.k8s.io"
+        | "apps"
+        | "authentication.k8s.io"
+        | "authorization.k8s.io"
+        | "autoscaling"
+        | "batch"
+        | "certificates.k8s.io"
+        | "coordination.k8s.io"
+        | "discovery.k8s.io"
+        | "events.k8s.io"
+        | "flowcontrol.apiserver.k8s.io"
+        | "networking.k8s.io"
+        | "node.k8s.io"
+        | "policy"
+        | "rbac.authorization.k8s.io"
+        | "scheduling.k8s.io"
+        | "storage.k8s.io" => Some("v1"),
+        "resource.k8s.io" => Some("v1beta1"),
+        "internal.apiserver.k8s.io" | "storagemigration.k8s.io" => Some("v1alpha1"),
+        _ => None,
+    }
+}
+
+/// Returns `true` for standard Kubernetes API resources/subresources that do
+/// not support `list` (e.g., review APIs and `bindings`).
+#[must_use]
+pub fn is_builtin_non_listable_resource(group: &str, resource: &str) -> bool {
     matches!(
-        group,
-        "" | "apps"
-            | "autoscaling"
-            | "batch"
-            | "coordination.k8s.io"
-            | "discovery.k8s.io"
-            | "networking.k8s.io"
-            | "policy"
-            | "rbac.authorization.k8s.io"
-            | "admissionregistration.k8s.io"
-            | "storage.k8s.io"
-            | "apiextensions.k8s.io"
-            | "apiregistration.k8s.io"
+        (group, resource),
+        ("", "bindings")
+            | (
+                "authentication.k8s.io",
+                "tokenreviews" | "selfsubjectreviews"
+            )
+            | (
+                "authorization.k8s.io",
+                "subjectaccessreviews"
+                    | "selfsubjectaccessreviews"
+                    | "selfsubjectrulesreviews"
+                    | "localsubjectaccessreviews"
+            )
+            | ("policy", "evictions")
+            | ("autoscaling", "scales")
     )
+}
+
+fn is_non_listable(target: &ControllerTargetInfo, group: &str, resource: &str) -> bool {
+    is_builtin_non_listable_resource(group, resource)
+        || target
+            .non_listable_resources
+            .contains(&(group.to_string(), resource.to_string()))
 }
 
 fn resolve_versions(
@@ -374,10 +489,7 @@ fn resolve_versions(
     if !spec_versions.is_empty() {
         return Some(spec_versions.into_iter().collect());
     }
-    if is_builtin_v1_group(group) {
-        return Some(vec!["v1".to_string()]);
-    }
-    None
+    builtin_group_default_version(group).map(|v| vec![v.to_string()])
 }
 
 fn has_read_verb(verbs: &[String]) -> bool {
@@ -409,6 +521,7 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
     for mgr in &policy.field_managers {
         if !mgr.is_empty() {
             fp.explicit_field_managers.insert(mgr.clone());
+            fp.confirmed_field_managers.insert(mgr.clone());
             fp.target_managers.insert(mgr.clone());
         }
     }
@@ -450,7 +563,10 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
                         continue;
                     }
                     if let Some(base) = res.strip_suffix("/status") {
-                        if is_write && !is_noise_resource(group, base) {
+                        if is_write
+                            && !is_noise_resource(group, base)
+                            && !is_non_listable(target, group, base)
+                        {
                             match resolve_versions(group, base, &target.served_versions, spec) {
                                 Some(versions) => {
                                     for ver in versions {
@@ -468,7 +584,10 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
                         }
                         continue;
                     }
-                    if res.contains('/') || is_noise_resource(group, res) {
+                    if res.contains('/')
+                        || is_noise_resource(group, res)
+                        || is_non_listable(target, group, res)
+                    {
                         continue;
                     }
                     match resolve_versions(group, res, &target.served_versions, spec) {
@@ -654,6 +773,7 @@ mod tests {
                     resource_names: vec!["only-one".into()],
                 },
             ],
+            ..Default::default()
         };
 
         let policy = DiscoveryPolicy {
@@ -725,6 +845,7 @@ mod tests {
                     resource_names: Vec::new(),
                 },
             ],
+            ..Default::default()
         };
 
         let fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
@@ -790,6 +911,7 @@ mod tests {
                 verbs: vec!["get".into(), "create".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let policy = DiscoveryPolicy {
             auto_rbac: false,
@@ -828,6 +950,7 @@ mod tests {
                     resource_names: Vec::new(),
                 },
             ],
+            ..Default::default()
         };
 
         let fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
@@ -853,5 +976,121 @@ mod tests {
             !fp.input_gvrs
                 .contains(&GvrSelector::new("custom.example.io", "v1", "widgets"))
         );
+    }
+
+    #[test]
+    fn kubebuilder_metrics_auth_and_builtin_groups_resolve_without_false_unversioned_crd() {
+        let target = ControllerTargetInfo {
+            deployment_name: "myapp-controller-manager".into(),
+            namespace: "myapp-system".into(),
+            service_account: "myapp-controller-manager".into(),
+            container_name: "manager".into(),
+            image: "myapp:v1".into(),
+            rbac_rules: vec![
+                // Standard kubebuilder metrics-auth rules (create-only review APIs).
+                RbacRule {
+                    api_groups: vec!["authentication.k8s.io".into()],
+                    resources: vec!["tokenreviews".into()],
+                    verbs: vec!["create".into()],
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["authorization.k8s.io".into()],
+                    resources: vec!["subjectaccessreviews".into()],
+                    verbs: vec!["create".into()],
+                    ..Default::default()
+                },
+                // Additional built-in groups (scheduling, node, certificates) with empty served_versions.
+                RbacRule {
+                    api_groups: vec!["scheduling.k8s.io".into()],
+                    resources: vec!["priorityclasses".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["node.k8s.io".into()],
+                    resources: vec!["runtimeclasses".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["certificates.k8s.io".into()],
+                    resources: vec!["certificatesigningrequests".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let spec = test_spec(DiscoveryPolicy::default());
+        let fp = discover_footprint(&target, &spec);
+        assert!(!fp.has_unversioned_custom_resources);
+        assert!(fp.input_gvrs.contains(&GvrSelector::new(
+            "scheduling.k8s.io",
+            "v1",
+            "priorityclasses"
+        )));
+        assert!(
+            fp.input_gvrs
+                .contains(&GvrSelector::new("node.k8s.io", "v1", "runtimeclasses"))
+        );
+        assert!(fp.input_gvrs.contains(&GvrSelector::new(
+            "certificates.k8s.io",
+            "v1",
+            "certificatesigningrequests"
+        )));
+        assert!(
+            !fp.output_gvrs
+                .iter()
+                .any(|g| g.resource == "tokenreviews" || g.resource == "subjectaccessreviews")
+        );
+        assert!(
+            !fp.creatable_output_scopes
+                .keys()
+                .any(|g| g.resource == "tokenreviews" || g.resource == "subjectaccessreviews")
+        );
+    }
+
+    #[test]
+    fn non_listable_custom_resource_is_skipped_and_rejected_in_explicit_policy() {
+        let mut target = ControllerTargetInfo {
+            deployment_name: "op".into(),
+            namespace: "apps".into(),
+            service_account: "sa".into(),
+            rbac_rules: vec![RbacRule {
+                api_groups: vec!["custom.example.io".into()],
+                resources: vec!["execrequests".into()],
+                verbs: vec!["create".into()],
+                ..Default::default()
+            }],
+            non_listable_resources: BTreeSet::from([(
+                "custom.example.io".into(),
+                "execrequests".into(),
+            )]),
+            ..Default::default()
+        };
+
+        let fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
+        assert!(!fp.has_unversioned_custom_resources);
+        assert!(fp.output_gvrs.is_empty());
+
+        target.rbac_rules.push(RbacRule {
+            api_groups: vec!["authentication.k8s.io".into()],
+            resources: vec!["tokenreviews".into()],
+            verbs: vec!["create".into()],
+            ..Default::default()
+        });
+        let explicit_non_listable = test_spec(DiscoveryPolicy {
+            extra_output_gvrs: vec![GvrSelector::new(
+                "authentication.k8s.io",
+                "v1",
+                "tokenreviews",
+            )],
+            ..DiscoveryPolicy::default()
+        });
+        let errs = validate_discovery_rbac(&target, &explicit_non_listable, "apps")
+            .expect_err("non-listable extraOutputGvr must be rejected");
+        assert!(errs.iter().any(|e| e.contains("non-listable")));
     }
 }

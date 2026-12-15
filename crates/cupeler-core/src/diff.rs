@@ -7,7 +7,7 @@ use cupeler_types::{CupelSpec, DivergenceKind, ObjectKey, ResourceDivergence};
 
 use crate::canonical::canonicalize_child_object_for_target;
 use crate::discovery::DiscoveredFootprint;
-use crate::ownership::{StatusOwnership, is_noise_gvr};
+use crate::ownership::{StatusOwnership, get_path, is_noise_gvr, is_protected_identity_path};
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::{ClusterSnapshot, StoredObject};
 
@@ -44,7 +44,9 @@ fn build_uid_map(prod: &ClusterSnapshot, shadow: &ClusterSnapshot) -> BTreeMap<S
 /// Compares:
 /// 1. Provisioned child outputs (existence + whole canonical object excluding
 ///    `.status`, server-allocated network/port fields, intermediate UID links,
-///    built-in/non-target stamped metadata, and `spec.diff.ignorePaths`).
+///    built-in/non-target stamped metadata, and `spec.diff.ignorePaths`), plus
+///    target-owned non-status fields on surviving co-managed objects (for
+///    example labels patched onto a ReplicaSet-owned `Pod`).
 /// 2. Controller-owned `.status` on input resources (either whole `.status` or
 ///    specific shared slices defined in `spec.statusStrip`).
 #[must_use]
@@ -111,13 +113,61 @@ pub fn diff_observables(
         }
     }
 
+    // 1b. Compare target-owned non-status fields on surviving co-managed objects
+    //     (e.g., labels/annotations patched onto a ReplicaSet-owned Pod).
+    let all_non_child_keys: BTreeSet<ObjectKey> = prod
+        .objects
+        .keys()
+        .chain(shadow.objects.keys())
+        .filter(|key| !child_keys.contains(*key) && !is_noise_gvr(&key.gvr))
+        .cloned()
+        .collect();
+    let check_comanaged_mgrs =
+        footprint.has_confirmed_managers() || !footprint.target_managers.is_empty();
+    for key in &all_non_child_keys {
+        let mut paths: BTreeSet<Vec<String>> = seed
+            .comanaged_field_paths
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        if check_comanaged_mgrs && footprint.allows_output(key) {
+            for obj in [prod.get(key), shadow.get(key)].into_iter().flatten() {
+                for (mgr, path) in obj.managed_non_status_field_paths() {
+                    if !is_protected_identity_path(&path)
+                        && footprint.matches_attribution_manager(&mgr)
+                    {
+                        paths.insert(path);
+                    }
+                }
+            }
+        }
+        paths.retain(|path| {
+            !spec.diff.ignore_paths.iter().any(|rule| {
+                rule.gvr.as_ref().is_none_or(|g| g == &key.gvr)
+                    && !rule.path.is_empty()
+                    && path.starts_with(&rule.path)
+            })
+        });
+        if !paths.is_empty()
+            && paths.iter().any(|path| {
+                prod.get(key).and_then(|o| get_path(&o.raw, path))
+                    != shadow.get(key).and_then(|o| get_path(&o.raw, path))
+            })
+        {
+            divergences.push(ResourceDivergence {
+                key: key.clone(),
+                kind: DivergenceKind::SpecMismatch,
+                detail: "target-owned fields on co-managed object differ between prod and shadow"
+                    .into(),
+                mismatched_status_rules: Vec::new(),
+            });
+        }
+    }
+
     // 2. Compare controller-owned `.status` on non-child input objects.
     let mut all_status_keys = BTreeSet::new();
-    for key in prod.objects.keys().chain(shadow.objects.keys()) {
-        if !child_keys.contains(key)
-            && !is_noise_gvr(&key.gvr)
-            && (footprint.allows_status_output(key)
-                || spec.status_strip.iter().any(|r| r.gvr == key.gvr))
+    for key in &all_non_child_keys {
+        if footprint.allows_status_output(key) || spec.status_strip.iter().any(|r| r.gvr == key.gvr)
         {
             all_status_keys.insert(key.clone());
         }
@@ -698,5 +748,128 @@ mod tests {
         assert!(divs.is_empty(), "expected zero drift, got: {divs:?}");
         assert!(seed.objects.contains_key(&rs_key));
         assert!(seed.objects.contains_key(&pod_key));
+    }
+
+    #[test]
+    fn comanaged_pod_fields_diff_as_spec_mismatch_and_converge_when_reapplied() {
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+
+        let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+        let rs_key = ObjectKey::namespaced(rs_gvr, "apps", "web-dep-rs");
+        let pod_key = ObjectKey::namespaced(pod_gvr.clone(), "apps", "web-dep-pod");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web-dep", "namespace": "apps", "uid": "dep-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            rs_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "web-dep-rs",
+                    "namespace": "apps",
+                    "uid": "rs-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web-dep", "uid": "dep-1", "controller": true}],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "labels": {"pod-template-hash": "abc", "role": "active"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}],
+                    "managedFields": [
+                        {"manager": "kube-controller-manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:pod-template-hash": {}}}}},
+                        {"manager": "manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}}
+                    ]
+                }
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-controller-manager".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-controller-manager".into(),
+            container_name: "manager".into(),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["replicasets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["pods".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "patch".into(),
+                        "delete".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let spec = base_spec();
+        let mut footprint = crate::discovery::discover_footprint(&target, &spec);
+        footprint.add_confirmed_managers(["manager"]);
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        assert!(seed.objects.contains_key(&pod_key));
+        assert!(!seed.stripped_children.contains(&pod_key));
+        assert_eq!(seed.objects[&pod_key].label("role"), None);
+
+        // If shadow does not re-patch `role`, diff reports SpecMismatch (never MissingInShadow).
+        let shadow_missing_label = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        let divs = diff_observables(&prod, &shadow_missing_label, &seed, &footprint, &spec);
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].key, pod_key);
+        assert_eq!(divs[0].kind, DivergenceKind::SpecMismatch);
+
+        // Once shadow patches `role: active`, observables converge completely.
+        let mut shadow_matched = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        shadow_matched.insert(StoredObject::new(
+            pod_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "labels": {"pod-template-hash": "abc", "role": "active"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}],
+                    "managedFields": [
+                        {"manager": "kube-controller-manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:pod-template-hash": {}}}}},
+                        {"manager": "manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}}
+                    ]
+                }
+            }),
+        ));
+        assert!(diff_observables(&prod, &shadow_matched, &seed, &footprint, &spec).is_empty());
     }
 }

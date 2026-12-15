@@ -66,6 +66,12 @@ pub struct PersistedFencePlan {
     pub actions: Vec<PersistedScrubAction>,
     /// True once all `actions` completed cleanly on the cluster.
     pub scrub_completed: bool,
+    /// `Cupel.metadata.generation` that originated this fence plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+    /// Cluster timestamp (epoch seconds) when this fence was placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fenced_at_secs: Option<u64>,
 }
 
 /// Snapshot of a target controller `Deployment`'s annotations, desired replicas,
@@ -78,8 +84,12 @@ pub struct TargetWorkloadStatus {
     pub annotations: BTreeMap<String, String>,
     /// Desired `spec.replicas`.
     pub spec_replicas: i32,
-    /// Observed running pod count (`status.replicas`).
+    /// Observed non-terminating pod count (`status.replicas`).
     pub status_replicas: i32,
+    /// Observed terminating pod count (`status.terminatingReplicas`, when reported).
+    pub terminating_replicas: Option<i32>,
+    /// Live Pods owned by this Deployment / its ReplicaSets (including terminating Pods).
+    pub live_owned_pods: Option<usize>,
     /// Desired `metadata.generation`.
     pub generation: i64,
     /// Observed `status.observedGeneration`.
@@ -99,10 +109,26 @@ impl TargetWorkloadStatus {
             && self.available_replicas >= self.spec_replicas
     }
 
-    /// Returns `true` when both `spec.replicas` and `status.replicas` are `0`.
+    /// Returns `true` when the scale-down generation has been observed, non-terminating
+    /// replica counts are zero, and neither `status.terminatingReplicas` nor owned live
+    /// `Pod`s report any terminating Pods remaining.
     #[must_use]
     pub fn are_pods_terminated(&self) -> bool {
-        self.spec_replicas == 0 && self.status_replicas == 0
+        if self.spec_replicas != 0
+            || self.observed_generation < self.generation
+            || self.status_replicas != 0
+            || self.updated_replicas != 0
+            || self.available_replicas != 0
+        {
+            return false;
+        }
+        if self.terminating_replicas.is_some_and(|t| t > 0) {
+            return false;
+        }
+        if self.live_owned_pods.is_some_and(|n| n > 0) {
+            return false;
+        }
+        self.terminating_replicas == Some(0) || self.live_owned_pods == Some(0)
     }
 }
 
@@ -166,6 +192,11 @@ pub trait ClusterPort {
     ) -> Result<ControllerTargetInfo, PortError>;
 
     /// Reads current target workload annotations, desired replicas, and rollout status.
+    ///
+    /// Implementations MUST populate `terminating_replicas` from
+    /// `DeploymentStatus.terminatingReplicas` when present and verify live owned
+    /// `v1/pods` (`live_owned_pods`, including terminating Pods with
+    /// `deletionTimestamp`) whenever `terminating_replicas` is absent or non-zero.
     fn target_workload_status(
         &self,
         ns: &str,
@@ -303,8 +334,10 @@ pub struct TargetWorkloadState {
     pub uid: String,
     /// Current `spec.replicas`.
     pub replicas: i32,
-    /// When `true`, `status.replicas` stays `1` after scaling desired replicas to `0` until drained.
+    /// When `true`, at least one terminating pod remains after scaling desired replicas to `0`.
     pub fence_drain_pending: bool,
+    /// Explicit simulated `DeploymentStatus.terminatingReplicas` when present.
+    pub terminating_replicas: Option<i32>,
     /// Deployment `metadata.annotations`.
     pub annotations: BTreeMap<String, String>,
     /// Pod template annotations (`spec.template.metadata.annotations`).
@@ -446,6 +479,38 @@ impl InMemoryCluster {
             .get(&(target_ns.to_string(), target_ref.name.clone()))
             .ok_or_else(|| PortError::NotFound(format!("{target_ns}/{}", target_ref.name)))
     }
+
+    fn count_live_owned_pods(&self, target_ns: &str, workload_uid: &str) -> usize {
+        let rs_uids: BTreeSet<&str> = self
+            .objects
+            .objects
+            .iter()
+            .filter(|(k, _)| {
+                k.namespace.as_deref() == Some(target_ns)
+                    && k.gvr.group == "apps"
+                    && k.gvr.resource == "replicasets"
+            })
+            .filter_map(|(_, rs)| {
+                let owned = rs.owner_references().iter().any(|r| r.uid == workload_uid);
+                if owned { rs.uid() } else { None }
+            })
+            .collect();
+
+        self.objects
+            .objects
+            .iter()
+            .filter(|(k, _)| {
+                k.namespace.as_deref() == Some(target_ns)
+                    && k.gvr.group.is_empty()
+                    && k.gvr.resource == "pods"
+            })
+            .filter(|(_, pod)| {
+                pod.owner_references()
+                    .iter()
+                    .any(|r| r.uid == workload_uid || rs_uids.contains(r.uid.as_str()))
+            })
+            .count()
+    }
 }
 
 impl ClusterPort for InMemoryCluster {
@@ -550,6 +615,7 @@ impl ClusterPort for InMemoryCluster {
         ns: &str,
         target_ref: &TargetRef,
     ) -> Result<TargetWorkloadStatus, PortError> {
+        let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
         let w = self.workload(ns, target_ref)?;
         let (generation, observed_generation, updated_replicas, available_replicas) =
             if w.rollout_pending {
@@ -557,16 +623,21 @@ impl ClusterPort for InMemoryCluster {
             } else {
                 (1, 1, w.replicas, w.replicas)
             };
-        let status_replicas = if w.fence_drain_pending && w.replicas == 0 {
-            1
-        } else {
-            w.replicas
-        };
+        // Kubernetes `DeploymentStatus.replicas` counts *non-terminating* pods only;
+        // terminating pods still exist as live owned Pods (or `terminatingReplicas`).
+        let status_replicas = w.replicas;
+        let owned_pod_objects = self.count_live_owned_pods(target_ns, &w.uid);
+        let pending_flag_pods = usize::from(w.fence_drain_pending && w.replicas == 0);
+        let live_owned_pods = Some(
+            usize::try_from(w.replicas.max(0)).unwrap_or(0) + owned_pod_objects + pending_flag_pods,
+        );
         Ok(TargetWorkloadStatus {
             uid: w.uid.clone(),
             annotations: w.annotations.clone(),
             spec_replicas: w.replicas,
             status_replicas,
+            terminating_replicas: w.terminating_replicas,
+            live_owned_pods,
             generation,
             observed_generation,
             updated_replicas,
@@ -775,6 +846,8 @@ impl ClusterPort for InMemoryCluster {
             .unwrap_or(PersistedFencePlan {
                 actions: Vec::new(),
                 scrub_completed: true,
+                generation: None,
+                fenced_at_secs: None,
             });
         plan.scrub_completed = true;
         if let Ok(encoded) = serde_json::to_string(&plan) {
@@ -808,6 +881,7 @@ impl ClusterPort for InMemoryCluster {
             w.replicas = 1;
         }
         w.fence_drain_pending = false;
+        w.terminating_replicas = None;
         if w.replicas > 0 {
             w.template_annotations
                 .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
@@ -1000,5 +1074,52 @@ impl ClusterPort for InMemoryCluster {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_zero() -> TargetWorkloadStatus {
+        TargetWorkloadStatus {
+            uid: "dep-1".into(),
+            annotations: BTreeMap::new(),
+            spec_replicas: 0,
+            status_replicas: 0,
+            terminating_replicas: None,
+            live_owned_pods: Some(0),
+            generation: 2,
+            observed_generation: 2,
+            updated_replicas: 0,
+            available_replicas: 0,
+        }
+    }
+
+    #[test]
+    fn are_pods_terminated_checks_generation_terminating_replicas_and_owned_pods() {
+        let mut st = status_zero();
+        assert!(st.are_pods_terminated());
+
+        // Scale-down generation not yet observed by deployment controller.
+        st.observed_generation = 1;
+        assert!(!st.are_pods_terminated());
+        st.observed_generation = 2;
+
+        // status.replicas == 0, terminatingReplicas absent, but live owned Pod still present.
+        st.live_owned_pods = Some(1);
+        assert!(!st.are_pods_terminated());
+        st.live_owned_pods = None;
+
+        // Fail closed when neither terminatingReplicas nor live_owned_pods confirms 0.
+        assert!(!st.are_pods_terminated());
+
+        // terminatingReplicas == Some(1) waits even when owned Pods are not separately listed.
+        st.terminating_replicas = Some(1);
+        assert!(!st.are_pods_terminated());
+
+        // terminatingReplicas == Some(0) confirms drain with live_owned_pods == None.
+        st.terminating_replicas = Some(0);
+        assert!(st.are_pods_terminated());
     }
 }

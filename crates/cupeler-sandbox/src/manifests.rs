@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use cupeler_types::{PodOverrides, SandboxImages};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EnvVar, KeyToPath, LocalObjectReference, Namespace, Pod,
-    PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements, SeccompProfile,
-    SecretProjection, SecurityContext, Volume, VolumeMount, VolumeProjection,
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, KeyToPath, LocalObjectReference,
+    Namespace, Pod, PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements,
+    SeccompProfile, SecretProjection, SecurityContext, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -22,10 +22,17 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use crate::backend::SandboxError;
 
-const LEADER_ELECT_FLAGS: &[&str] = &["--leader-elect", "--enable-leader-election"];
-const KUBECONFIG_FLAGS: &[&str] = &["--kubeconfig", "--master"];
+const LEADER_ELECT_FLAG_NAMES: &[&str] = &["leader-elect", "enable-leader-election"];
+const KUBECONFIG_FLAG_NAMES: &[&str] = &["kubeconfig", "master"];
 const SANDBOX_SCRATCH_UID_GID: i64 = 65534;
 const DEFAULT_SHADOW_UID: i64 = 65532;
+
+fn bounded_empty_dir(size_limit: &str) -> EmptyDirVolumeSource {
+    EmptyDirVolumeSource {
+        size_limit: Some(Quantity(size_limit.into())),
+        ..Default::default()
+    }
+}
 
 /// Maximum byte size per seed chunk `Secret` before projecting into `kine`.
 pub const MAX_SEED_SECRET_CHUNK_BYTES: usize = 700 * 1024;
@@ -497,12 +504,12 @@ pub fn build_scratch_apiserver_pod(
             volumes: Some(vec![
                 Volume {
                     name: "kine-data".into(),
-                    empty_dir: Some(Default::default()),
+                    empty_dir: Some(bounded_empty_dir("512Mi")),
                     ..Default::default()
                 },
                 Volume {
                     name: "scratch-tmp".into(),
-                    empty_dir: Some(Default::default()),
+                    empty_dir: Some(bounded_empty_dir("64Mi")),
                     ..Default::default()
                 },
                 Volume {
@@ -528,6 +535,17 @@ pub fn build_scratch_apiserver_pod(
     }
 }
 
+fn split_cli_flag(arg: &str) -> Option<(&str, Option<&str>)> {
+    let stripped = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if stripped.is_empty() || stripped.starts_with('-') {
+        return None;
+    }
+    Some(match stripped.split_once('=') {
+        Some((name, val)) => (name, Some(val)),
+        None => (stripped, None),
+    })
+}
+
 fn filter_flag_slice(
     items: Vec<String>,
     overrides: &PodOverrides,
@@ -539,34 +557,31 @@ fn filter_flag_slice(
     while i < items.len() {
         let item = &items[i];
 
-        if overrides.strip_leader_elect_flags
-            && let Some(&flag) = LEADER_ELECT_FLAGS
-                .iter()
-                .find(|f| item == *f || item.starts_with(&format!("{f}=")))
-        {
-            *matched_leader_flag = Some(flag);
-            if item == flag
-                && items
-                    .get(i + 1)
-                    .is_some_and(|next| next == "true" || next == "false")
+        if let Some((name, val)) = split_cli_flag(item) {
+            if overrides.strip_leader_elect_flags
+                && let Some(&flag_name) = LEADER_ELECT_FLAG_NAMES.iter().find(|f| **f == name)
             {
-                i += 2;
+                *matched_leader_flag = Some(flag_name);
+                if val.is_none()
+                    && items
+                        .get(i + 1)
+                        .is_some_and(|next| next == "true" || next == "false")
+                {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
                 continue;
             }
-            i += 1;
-            continue;
-        }
 
-        if let Some(&kc_flag) = KUBECONFIG_FLAGS
-            .iter()
-            .find(|f| item == *f || item.starts_with(&format!("{f}=")))
-        {
-            if item == kc_flag && items.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
-                i += 2;
+            if KUBECONFIG_FLAG_NAMES.contains(&name) {
+                if val.is_none() && items.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
                 continue;
             }
-            i += 1;
-            continue;
         }
 
         if overrides
@@ -594,13 +609,13 @@ fn rewrite_command_and_args(
     let new_cmd = filter_flag_slice(command, overrides, &mut matched_leader_flag);
     let mut new_args = filter_flag_slice(args, overrides, &mut matched_leader_flag);
 
-    if let Some(flag) = matched_leader_flag {
+    if let Some(flag_name) = matched_leader_flag {
         let already_overridden = overrides
             .extra_args
             .iter()
-            .any(|a| a.starts_with(&format!("{flag}=")));
+            .any(|a| split_cli_flag(a).is_some_and(|(n, _)| n == flag_name));
         if !already_overridden {
-            new_args.push(format!("{flag}=false"));
+            new_args.push(format!("--{flag_name}=false"));
         }
     }
 
@@ -668,65 +683,70 @@ fn select_target_container(
     ))
 }
 
-fn overlay_shadow_container_security_context(orig: Option<&SecurityContext>) -> SecurityContext {
-    let mut ctx = orig.cloned().unwrap_or_default();
-    if ctx.run_as_user == Some(0) {
-        ctx.run_as_user = None;
-    }
-    ctx.run_as_non_root = Some(true);
-    ctx.privileged = Some(false);
-    ctx.allow_privilege_escalation = Some(false);
-    ctx.read_only_root_filesystem = Some(true);
-    ctx.capabilities = Some(Capabilities {
-        drop: Some(vec!["ALL".into()]),
-        add: None,
-    });
-    if ctx
-        .seccomp_profile
-        .as_ref()
-        .is_none_or(|p| p.type_ != "Localhost")
-    {
-        ctx.seccomp_profile = Some(SeccompProfile {
+fn allowlisted_seccomp_profile(orig: Option<&SeccompProfile>) -> SeccompProfile {
+    orig.filter(|p| p.type_ == "Localhost")
+        .cloned()
+        .unwrap_or_else(|| SeccompProfile {
             type_: "RuntimeDefault".into(),
             localhost_profile: None,
-        });
-    }
-    ctx
+        })
 }
 
-fn overlay_shadow_pod_security_context(
+fn build_shadow_container_security_context(orig: Option<&SecurityContext>) -> SecurityContext {
+    SecurityContext {
+        run_as_user: orig.and_then(|c| c.run_as_user).filter(|&u| u > 0),
+        run_as_group: orig.and_then(|c| c.run_as_group).filter(|&g| g > 0),
+        run_as_non_root: Some(true),
+        privileged: Some(false),
+        allow_privilege_escalation: Some(false),
+        read_only_root_filesystem: Some(true),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".into()]),
+            add: None,
+        }),
+        seccomp_profile: Some(allowlisted_seccomp_profile(
+            orig.and_then(|c| c.seccomp_profile.as_ref()),
+        )),
+        ..Default::default()
+    }
+}
+
+fn build_shadow_pod_security_context(
     orig: Option<&PodSecurityContext>,
     container_uid: Option<i64>,
 ) -> PodSecurityContext {
-    let mut ctx = orig.cloned().unwrap_or_default();
-    if ctx.run_as_user == Some(0) {
-        ctx.run_as_user = None;
+    let run_as_user = orig
+        .and_then(|p| p.run_as_user)
+        .filter(|&u| u > 0)
+        .or_else(|| container_uid.is_none().then_some(DEFAULT_SHADOW_UID));
+    let run_as_group = orig.and_then(|p| p.run_as_group).filter(|&g| g > 0);
+    let fs_group = orig.and_then(|p| p.fs_group).filter(|&g| g > 0);
+    let supplemental_groups = orig
+        .and_then(|p| p.supplemental_groups.as_ref())
+        .map(|gs| gs.iter().copied().filter(|&g| g > 0).collect::<Vec<_>>())
+        .filter(|gs| !gs.is_empty());
+
+    PodSecurityContext {
+        run_as_user,
+        run_as_group,
+        fs_group,
+        supplemental_groups,
+        run_as_non_root: Some(true),
+        seccomp_profile: Some(allowlisted_seccomp_profile(
+            orig.and_then(|p| p.seccomp_profile.as_ref()),
+        )),
+        ..Default::default()
     }
-    if ctx.run_as_user.is_none() && container_uid.is_none() {
-        ctx.run_as_user = Some(DEFAULT_SHADOW_UID);
-    }
-    ctx.run_as_non_root = Some(true);
-    if ctx
-        .seccomp_profile
-        .as_ref()
-        .is_none_or(|p| p.type_ != "Localhost")
-    {
-        ctx.seccomp_profile = Some(SeccompProfile {
-            type_: "RuntimeDefault".into(),
-            localhost_profile: None,
-        });
-    }
-    ctx
 }
 
 /// Clones the target `Deployment`'s primary container into an isolated shadow
 /// `Pod` connected solely to the scratch `kube-apiserver`.
 ///
 /// Strips production `envFrom`, non-allowlisted `env`, non-allowlisted
-/// `volumes`/`volumeMounts`, `imagePullSecrets` (unless explicitly opted in via
-/// `podOverrides.imagePullSecrets`), and `priorityClassName`, while overlaying
-/// hardened non-root security settings onto any non-zero UID/fsGroup from the
-/// target workload.
+/// `volumes`/`volumeMounts`, `ports`, `volumeDevices`, `imagePullSecrets`
+/// (unless explicitly opted in via `podOverrides.imagePullSecrets`), and
+/// `priorityClassName`, while constructing allowlist-hardened `SecurityContext`
+/// settings (preserving only non-zero numeric IDs and `Localhost` seccomp profiles).
 pub fn build_shadow_pod(
     prod_deployment: &Deployment,
     sandbox_ns: &str,
@@ -739,6 +759,8 @@ pub fn build_shadow_pod(
     })?;
 
     let mut container = select_target_container(prod_deployment, pod_tpl, overrides)?;
+    container.ports = None;
+    container.volume_devices = None;
 
     let (new_cmd, new_args) = rewrite_command_and_args(
         container.command.take().unwrap_or_default(),
@@ -763,7 +785,7 @@ pub fn build_shadow_pod(
         .volume_mounts
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| allowed_volumes.contains(m.name.as_str()))
+        .filter(|m| m.name != "cupeler-kubeconfig" && allowed_volumes.contains(m.name.as_str()))
         .collect();
     mounts.push(VolumeMount {
         name: "cupeler-kubeconfig".into(),
@@ -772,14 +794,6 @@ pub fn build_shadow_pod(
         ..Default::default()
     });
     let need_tmp_mount = !mounts.iter().any(|m| m.mount_path == "/tmp");
-    if need_tmp_mount {
-        mounts.push(VolumeMount {
-            name: "cupeler-tmp".into(),
-            mount_path: "/tmp".into(),
-            ..Default::default()
-        });
-    }
-    container.volume_mounts = Some(mounts);
 
     container.env_from = None;
     let mut env_map: BTreeMap<String, EnvVar> = container
@@ -815,10 +829,10 @@ pub fn build_shadow_pod(
     }
     container.env = Some(env_map.into_values().collect());
 
-    let overlaid_container_sc =
-        overlay_shadow_container_security_context(container.security_context.as_ref());
-    let container_uid = overlaid_container_sc.run_as_user.filter(|&u| u > 0);
-    container.security_context = Some(overlaid_container_sc);
+    let hardened_container_sc =
+        build_shadow_container_security_context(container.security_context.as_ref());
+    let container_uid = hardened_container_sc.run_as_user.filter(|&u| u > 0);
+    container.security_context = Some(hardened_container_sc);
 
     let mut volumes: Vec<Volume> = pod_tpl
         .volumes
@@ -836,12 +850,34 @@ pub fn build_shadow_pod(
         ..Default::default()
     });
     if need_tmp_mount {
+        let mut tmp_vol_name = "cupeler-tmp".to_string();
+        if volumes.iter().any(|v| v.name == tmp_vol_name)
+            || mounts.iter().any(|m| m.name == tmp_vol_name)
+        {
+            let mut idx = 1usize;
+            loop {
+                let candidate = format!("cupeler-tmp-{idx}");
+                if !volumes.iter().any(|v| v.name == candidate)
+                    && !mounts.iter().any(|m| m.name == candidate)
+                {
+                    tmp_vol_name = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        mounts.push(VolumeMount {
+            name: tmp_vol_name.clone(),
+            mount_path: "/tmp".into(),
+            ..Default::default()
+        });
         volumes.push(Volume {
-            name: "cupeler-tmp".into(),
-            empty_dir: Some(Default::default()),
+            name: tmp_vol_name,
+            empty_dir: Some(bounded_empty_dir("64Mi")),
             ..Default::default()
         });
     }
+    container.volume_mounts = Some(mounts);
 
     let image_pull_secrets = if overrides.image_pull_secrets.is_empty() {
         None
@@ -874,7 +910,7 @@ pub fn build_shadow_pod(
             automount_service_account_token: Some(false),
             service_account_name: None,
             service_account: None,
-            security_context: Some(overlay_shadow_pod_security_context(
+            security_context: Some(build_shadow_pod_security_context(
                 pod_tpl.security_context.as_ref(),
                 container_uid,
             )),
@@ -1447,6 +1483,186 @@ mod tests {
                 .as_ref()
                 .and_then(|s| s.run_as_user),
             None
+        );
+    }
+
+    #[test]
+    fn strip_single_dash_flags_host_ports_unsafe_contexts_and_enforce_size_limits() {
+        use k8s_openapi::api::core::v1::{
+            AppArmorProfile, ContainerPort, EmptyDirVolumeSource, SELinuxOptions, Sysctl,
+            VolumeDevice,
+        };
+
+        // Scratch apiserver pod bounds emptyDirs with sizeLimit.
+        let api_pod = build_scratch_apiserver_pod(
+            "cupeler-assay-limits",
+            &["seed-sec-0".into()],
+            "tls-sec",
+            &SandboxImages::default(),
+        );
+        let api_vols = api_pod.spec.expect("api spec").volumes.expect("api vols");
+        for vol_name in ["kine-data", "scratch-tmp"] {
+            let vol = api_vols
+                .iter()
+                .find(|v| v.name == vol_name)
+                .expect(vol_name);
+            assert!(
+                vol.empty_dir
+                    .as_ref()
+                    .and_then(|e| e.size_limit.as_ref())
+                    .is_some(),
+                "{vol_name} emptyDir must set sizeLimit"
+            );
+        }
+
+        // Production Deployment with single-dash flags, unsafe security context fields,
+        // hostPort, volumeDevices, and a volume already named `cupeler-tmp`.
+        let unsafe_dep = Deployment {
+            metadata: ObjectMeta {
+                name: Some("unsafe-op".into()),
+                namespace: Some("apps".into()),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                template: PodTemplateSpec {
+                    spec: Some(PodSpec {
+                        security_context: Some(PodSecurityContext {
+                            run_as_user: Some(1001),
+                            run_as_group: Some(0),
+                            fs_group: Some(0),
+                            supplemental_groups: Some(vec![0, 3000]),
+                            se_linux_options: Some(SELinuxOptions {
+                                type_: Some("spc_t".into()),
+                                ..Default::default()
+                            }),
+                            app_armor_profile: Some(AppArmorProfile {
+                                type_: "Unconfined".into(),
+                                ..Default::default()
+                            }),
+                            sysctls: Some(vec![Sysctl {
+                                name: "net.ipv4.ip_unprivileged_port_start".into(),
+                                value: "0".into(),
+                            }]),
+                            seccomp_profile: Some(SeccompProfile {
+                                type_: "Localhost".into(),
+                                localhost_profile: Some("profiles/custom.json".into()),
+                            }),
+                            ..Default::default()
+                        }),
+                        volumes: Some(vec![Volume {
+                            name: "cupeler-tmp".into(),
+                            empty_dir: Some(EmptyDirVolumeSource::default()),
+                            ..Default::default()
+                        }]),
+                        containers: vec![Container {
+                            name: "manager".into(),
+                            image: Some("op:v1".into()),
+                            args: Some(vec![
+                                "-kubeconfig=/etc/prod/kubeconfig".into(),
+                                "-master".into(),
+                                "https://prod.internal:6443".into(),
+                                "-leader-elect".into(),
+                            ]),
+                            ports: Some(vec![ContainerPort {
+                                container_port: 8080,
+                                host_port: Some(8080),
+                                ..Default::default()
+                            }]),
+                            volume_mounts: Some(vec![VolumeMount {
+                                name: "cupeler-tmp".into(),
+                                mount_path: "/cache".into(),
+                                ..Default::default()
+                            }]),
+                            volume_devices: Some(vec![VolumeDevice {
+                                name: "stripped-block".into(),
+                                device_path: "/dev/xvda".into(),
+                            }]),
+                            security_context: Some(SecurityContext {
+                                run_as_user: Some(1001),
+                                run_as_group: Some(2002),
+                                proc_mount: Some("Unmasked".into()),
+                                se_linux_options: Some(SELinuxOptions {
+                                    type_: Some("spc_t".into()),
+                                    ..Default::default()
+                                }),
+                                app_armor_profile: Some(AppArmorProfile {
+                                    type_: "Unconfined".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let overrides = PodOverrides {
+            allowed_volume_names: vec!["cupeler-tmp".into()],
+            ..PodOverrides::default()
+        };
+        let shadow = build_shadow_pod(
+            &unsafe_dep,
+            "cupeler-assay-1",
+            "kc",
+            "10.96.0.10",
+            &overrides,
+        )
+        .expect("shadow pod");
+        let spec = shadow.spec.expect("spec");
+
+        // PodSecurityContext is rebuilt from allowlist: zeroes and unconfined fields dropped,
+        // valid non-zero supplementalGroups and Localhost seccomp kept.
+        let psc = spec.security_context.expect("pod sc");
+        assert_eq!(psc.run_as_user, Some(1001));
+        assert_eq!(psc.run_as_group, None);
+        assert_eq!(psc.fs_group, None);
+        assert_eq!(psc.supplemental_groups, Some(vec![3000]));
+        assert!(psc.se_linux_options.is_none());
+        assert!(psc.app_armor_profile.is_none());
+        assert!(psc.sysctls.is_none());
+        assert_eq!(
+            psc.seccomp_profile.as_ref().map(|p| p.type_.as_str()),
+            Some("Localhost")
+        );
+
+        let c = &spec.containers[0];
+        let csc = c.security_context.as_ref().expect("container sc");
+        assert_eq!(csc.run_as_user, Some(1001));
+        assert_eq!(csc.run_as_group, Some(2002));
+        assert!(csc.se_linux_options.is_none());
+        assert!(csc.app_armor_profile.is_none());
+        assert!(csc.proc_mount.is_none());
+
+        // hostPort and stripped-volume volumeDevices are cleared.
+        assert!(c.ports.is_none());
+        assert!(c.volume_devices.is_none());
+
+        // Single-dash -kubeconfig, -master, -leader-elect stripped and --leader-elect=false added.
+        assert_eq!(c.args, Some(vec!["--leader-elect=false".to_string()]));
+
+        // Disambiguated /tmp volume name has no duplicate and enforces sizeLimit.
+        let vols = spec.volumes.expect("volumes");
+        let vol_names: Vec<&str> = vols.iter().map(|v| v.name.as_str()).collect();
+        let unique_names: BTreeSet<&str> = vol_names.iter().copied().collect();
+        assert_eq!(vol_names.len(), unique_names.len());
+        assert!(vol_names.contains(&"cupeler-tmp"));
+        assert!(vol_names.contains(&"cupeler-tmp-1"));
+        let generated_tmp = vols
+            .iter()
+            .find(|v| v.name == "cupeler-tmp-1")
+            .expect("generated tmp");
+        assert!(
+            generated_tmp
+                .empty_dir
+                .as_ref()
+                .and_then(|e| e.size_limit.as_ref())
+                .is_some()
         );
     }
 }

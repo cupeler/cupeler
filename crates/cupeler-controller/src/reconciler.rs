@@ -12,6 +12,7 @@ use cupeler_core::diff::diff_observables;
 use cupeler_core::discovery::{
     ControllerTargetInfo, DiscoveredFootprint, discover_footprint, validate_discovery_rbac,
 };
+use cupeler_core::ownership::learn_shadow_field_managers;
 use cupeler_core::quiescence::{QuiescenceVerdict, evaluate_quiescence};
 use cupeler_core::remediate::{
     RemediationStep, plan_divergence_remediation, plan_oscillation_remediation,
@@ -41,6 +42,8 @@ pub const FINALIZER_NAME: &str = "cupeler.org/finalizer";
 pub const PROD_OSCILLATION_CHURN_THRESHOLD: usize = 3;
 /// Maximum consecutive snapshot-changed invalidations before backing off cleanly.
 pub const MAX_SNAPSHOT_INVALIDATIONS: u32 = 3;
+/// Maximum seconds to wait for fenced target Pods to terminate before aborting scrub and unfencing.
+pub const MAX_FENCE_DRAIN_WAIT_SECS: u64 = 120;
 
 /// Scheduling outcome returned by [`reconcile_cupel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,29 +73,31 @@ struct ReconcileCtx<'a> {
     prev_last_rem_at: Option<u64>,
     prev_active_assay: Option<&'a ActiveAssayStatus>,
     prev_target_lock: Option<&'a ActiveTargetLock>,
+    lock_verified_absent: bool,
     prev_snapshot_invalidations: u32,
+    prev_observed_managers: Vec<String>,
     prev_has_wildcard_rbac: bool,
     prev_has_unversioned_crd: bool,
 }
 
 impl<'a> ReconcileCtx<'a> {
     fn from_cupel(cupel: &'a Cupel, ns: &'a str, name: &'a str, now: u64) -> Self {
+        let generation = cupel.metadata.generation.unwrap_or(1);
         let prev_status = cupel.status.as_ref();
-        let prev_has_wildcard_rbac = prev_status.is_some_and(|s| {
-            s.conditions.iter().any(|c| {
-                c.type_ == "DiscoveryIncomplete"
-                    && c.status == "True"
-                    && c.reason == "WildcardRbacSkipped"
-            })
-        });
-        let prev_has_unversioned_crd = prev_status.is_some_and(|s| {
-            s.conditions.iter().any(|c| {
-                c.type_ == "DiscoveryIncomplete"
-                    && c.status == "True"
-                    && (c.reason == "UnversionedCustomResource"
-                        || c.message.contains("unversioned custom resource"))
-            })
-        });
+        let prev_active_assay = prev_status.and_then(|s| s.active_assay.as_ref());
+        let same_gen = prev_status
+            .and_then(|s| s.observed_generation)
+            .is_none_or(|g| g == generation)
+            && prev_active_assay.is_none_or(|a| a.started_generation == generation);
+        let prev_has_wildcard_rbac = prev_status.is_some_and(|s| s.discovery_has_wildcard_rbac);
+        let prev_has_unversioned_crd = prev_status.is_some_and(|s| s.discovery_has_unversioned_crd);
+        let prev_observed_managers =
+            prev_status.map_or_else(Vec::new, |s| s.observed_field_managers.clone());
+        let prev_snapshot_invalidations = if same_gen {
+            prev_status.map_or(0, |s| s.snapshot_invalidation_count)
+        } else {
+            0
+        };
         Self {
             cupel,
             ns,
@@ -100,7 +105,7 @@ impl<'a> ReconcileCtx<'a> {
             owner_tag: format!("{ns}/{name}"),
             target_ns: cupel.spec.target_ref.namespace.as_deref().unwrap_or(ns),
             rv: cupel.metadata.resource_version.as_deref(),
-            generation: cupel.metadata.generation.unwrap_or(1),
+            generation,
             pause_annotation: &cupel.spec.remediation.pause_annotation,
             now,
             prev_status,
@@ -108,9 +113,11 @@ impl<'a> ReconcileCtx<'a> {
             prev_rem_gen: prev_status.and_then(|s| s.remediation_generation),
             prev_rem_attempts: prev_status.map_or(0, |s| s.remediation_attempts),
             prev_last_rem_at: prev_status.and_then(|s| s.last_remediation_at_secs),
-            prev_active_assay: prev_status.and_then(|s| s.active_assay.as_ref()),
+            prev_active_assay,
             prev_target_lock: prev_status.and_then(|s| s.active_target_lock.as_ref()),
-            prev_snapshot_invalidations: prev_status.map_or(0, |s| s.snapshot_invalidation_count),
+            lock_verified_absent: false,
+            prev_snapshot_invalidations,
+            prev_observed_managers,
             prev_has_wildcard_rbac,
             prev_has_unversioned_crd,
         }
@@ -135,14 +142,20 @@ impl<'a> ReconcileCtx<'a> {
     }
 
     fn status(&'a self, phase: CupelPhase) -> StatusBuilder<'a> {
+        let default_lock = if self.lock_verified_absent {
+            None
+        } else {
+            self.prev_target_lock.cloned()
+        };
         StatusBuilder {
             ctx: self,
             phase,
             observed_generation: None,
             assay_run_counter: self.prev_counter,
             active_assay: None,
-            active_target_lock: None,
-            snapshot_invalidation_count: 0,
+            active_target_lock: default_lock,
+            snapshot_invalidation_count: self.prev_snapshot_invalidations,
+            observed_field_managers: self.prev_observed_managers.clone(),
             last_assay: self.last_assay(),
             next_assay_at_secs: None,
             last_remediation_at_secs: self.prev_last_rem_at,
@@ -253,6 +266,7 @@ struct StatusBuilder<'a> {
     active_assay: Option<ActiveAssayStatus>,
     active_target_lock: Option<ActiveTargetLock>,
     snapshot_invalidation_count: u32,
+    observed_field_managers: Vec<String>,
     last_assay: Option<AssaySummary>,
     next_assay_at_secs: Option<u64>,
     last_remediation_at_secs: Option<u64>,
@@ -289,6 +303,11 @@ impl<'a> StatusBuilder<'a> {
 
     fn snapshot_invalidations(mut self, count: u32) -> Self {
         self.snapshot_invalidation_count = count;
+        self
+    }
+
+    fn observed_field_managers(mut self, managers: Vec<String>) -> Self {
+        self.observed_field_managers = managers;
         self
     }
 
@@ -398,6 +417,9 @@ impl<'a> StatusBuilder<'a> {
             active_assay: self.active_assay,
             active_target_lock: self.active_target_lock,
             snapshot_invalidation_count: self.snapshot_invalidation_count,
+            observed_field_managers: self.observed_field_managers,
+            discovery_has_wildcard_rbac: self.has_wildcard_rbac,
+            discovery_has_unversioned_crd: self.has_unversioned_crd,
             last_assay: self.last_assay,
             next_assay_at_secs: self.next_assay_at_secs,
             last_remediation_at_secs: self.last_remediation_at_secs,
@@ -556,7 +578,8 @@ fn handle_circuit_breaker(
         .get(CIRCUIT_BROKEN_GEN_ANNOTATION)
         .and_then(|s| s.parse::<i64>().ok());
 
-    let can_rearm = broken_by.is_none_or(|o| o == ctx.owner_tag)
+    let owned_by_self = broken_by.is_none_or(|o| o == ctx.owner_tag);
+    let can_rearm = owned_by_self
         && (ctx.cupel.spec.mode == AssayMode::Audit
             || broken_gen.is_some_and(|g| ctx.generation > g));
 
@@ -574,6 +597,8 @@ fn handle_circuit_breaker(
             .remediation_generation(None)
             .remediation_attempts(0)
             .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
             .wildcard_rbac(false)
             .unversioned_crd(false)
             .ready(
@@ -610,7 +635,9 @@ fn handle_circuit_breaker(
         .status(CupelPhase::CircuitBroken)
         .observed_generation(Some(ctx.generation))
         .last_assay(Some(summary))
-        .target_lock(Some(ctx.current_target_lock()))
+        .target_lock(owned_by_self.then(|| ctx.current_target_lock()))
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
         .last_remediation_at(None)
         .ready(
             "False",
@@ -621,6 +648,49 @@ fn handle_circuit_breaker(
     cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
     teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     Ok(Some(ReconcileOutcome::AwaitChange))
+}
+
+fn abort_fence_scrub(
+    ctx: &ReconcileCtx<'_>,
+    restart_token: &str,
+    summary_detail: String,
+    ready_msg: String,
+    next_attempts: u32,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    cluster.unfence_and_restart_target(
+        ctx.target_ns,
+        &ctx.cupel.spec.target_ref,
+        ctx.pause_annotation,
+        Some(&ctx.owner_tag),
+        restart_token,
+    )?;
+    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+    let updated_assay = ctx.last_assay().map(|mut summary| {
+        summary.message = Some(summary_detail);
+        summary
+    });
+    let status = ctx
+        .status(CupelPhase::Diverged)
+        .observed_generation(Some(ctx.generation))
+        .last_assay(updated_assay)
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .next_assay_at(deadline)
+        .last_remediation_at(Some(ctx.now))
+        .remediation_generation(Some(ctx.generation))
+        .remediation_attempts(next_attempts)
+        .ready("False", "ScrubAbandoned", ready_msg)
+        .build();
+    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(periodic(
+        ctx.now,
+        deadline,
+        ctx.cupel.spec.schedule_interval_seconds,
+    ))
 }
 
 fn drive_active_fence(
@@ -638,18 +708,48 @@ fn drive_active_fence(
         return Ok(None);
     }
 
-    if !target_st.are_pods_terminated() {
+    let parsed_plan = target_st
+        .annotations
+        .get(FENCE_PLAN_ANNOTATION)
+        .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok());
+
+    let plan_obsolete = ctx.cupel.spec.mode != AssayMode::Remediate
+        || parsed_plan
+            .as_ref()
+            .and_then(|p| p.generation)
+            .is_some_and(|g| g != ctx.generation);
+    if plan_obsolete {
+        cluster.unfence_and_restart_target(
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            ctx.pause_annotation,
+            Some(&ctx.owner_tag),
+            &format!("cancel-g{}", ctx.generation),
+        )?;
+        let (rem_gen, rem_attempts) = if ctx.prev_rem_gen == Some(ctx.generation) {
+            (Some(ctx.generation), ctx.prev_rem_attempts)
+        } else {
+            (None, 0)
+        };
         let status = ctx
-            .status(CupelPhase::Remediating)
-            .target_lock(Some(ctx.current_target_lock()))
+            .status(CupelPhase::WaitingProdQuiescent)
+            .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_remediation_at(Some(ctx.now))
+            .remediation_generation(rem_gen)
+            .remediation_attempts(rem_attempts)
             .ready(
                 "False",
-                "WaitingTargetFenceDrain",
-                "waiting for fenced target Deployment pods to terminate (status.replicas == 0)",
+                "FenceCancelled",
+                "cancelled obsolete fence after Cupel generation or mode change; waiting for target settle",
             )
             .build();
         cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(2)));
+        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+        )));
     }
 
     let attempts_for_gen = if ctx.prev_rem_gen == Some(ctx.generation) {
@@ -659,8 +759,37 @@ fn drive_active_fence(
     };
     let next_attempts = attempts_for_gen.saturating_add(1);
 
-    if let Some(raw_plan) = target_st.annotations.get(FENCE_PLAN_ANNOTATION)
-        && let Ok(plan) = serde_json::from_str::<PersistedFencePlan>(raw_plan)
+    if !target_st.are_pods_terminated() {
+        let drain_timed_out = parsed_plan
+            .as_ref()
+            .and_then(|p| p.fenced_at_secs)
+            .is_some_and(|t0| ctx.now.saturating_sub(t0) >= MAX_FENCE_DRAIN_WAIT_SECS);
+        if drain_timed_out {
+            return abort_fence_scrub(
+                ctx,
+                &format!("drain-timeout-g{}-r{}", ctx.generation, ctx.prev_counter),
+                "aborted scrub plan after pod termination drain timeout".into(),
+                "timed out waiting for fenced target pods to terminate; unfenced target and scheduled fresh assessment".into(),
+                next_attempts,
+                cluster,
+                sandboxes,
+            )
+            .map(Some);
+        }
+        let status = ctx
+            .status(CupelPhase::Remediating)
+            .target_lock(Some(ctx.current_target_lock()))
+            .ready(
+                "False",
+                "WaitingTargetFenceDrain",
+                "waiting for fenced target Deployment pods to terminate",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(2)));
+    }
+
+    if let Some(plan) = parsed_plan
         && !plan.scrub_completed
     {
         for action in plan.actions {
@@ -688,44 +817,18 @@ fn drive_active_fence(
                 Err(
                     PortError::Forbidden(msg) | PortError::Conflict(msg) | PortError::Invalid(msg),
                 ) => {
-                    cluster.unfence_and_restart_target(
-                        ctx.target_ns,
-                        &ctx.cupel.spec.target_ref,
-                        ctx.pause_annotation,
-                        Some(&ctx.owner_tag),
+                    return abort_fence_scrub(
+                        ctx,
                         &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
-                    )?;
-                    let deadline =
-                        next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
-                    let updated_assay = ctx.last_assay().map(|mut summary| {
-                        summary.message =
-                            Some(format!("aborted scrub plan and restored target: {msg}"));
-                        summary
-                    });
-                    let status = ctx
-                        .status(CupelPhase::Diverged)
-                        .observed_generation(Some(ctx.generation))
-                        .last_assay(updated_assay)
-                        .target_lock(None)
-                        .next_assay_at(deadline)
-                        .last_remediation_at(Some(ctx.now))
-                        .remediation_generation(Some(ctx.generation))
-                        .remediation_attempts(next_attempts)
-                        .ready(
-                            "False",
-                            "ScrubAbandoned",
-                            format!(
-                                "scrub aborted ({msg}); unfenced target and scheduled fresh assessment"
-                            ),
-                        )
-                        .build();
-                    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-                    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-                    return Ok(Some(periodic(
-                        ctx.now,
-                        deadline,
-                        ctx.cupel.spec.schedule_interval_seconds,
-                    )));
+                        format!("aborted scrub plan and restored target: {msg}"),
+                        format!(
+                            "scrub aborted ({msg}); unfenced target and scheduled fresh assessment"
+                        ),
+                        next_attempts,
+                        cluster,
+                        sandboxes,
+                    )
+                    .map(Some);
                 }
                 Err(other) => return Err(other),
             }
@@ -747,6 +850,8 @@ fn drive_active_fence(
     let next_status = ctx
         .status(CupelPhase::Remediating)
         .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
         .last_remediation_at(Some(ctx.now))
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(next_attempts)
@@ -771,13 +876,15 @@ fn has_ready_reason(st: &CupelStatus, reasons: &[&str]) -> bool {
 
 fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64) -> bool {
     match st.phase {
-        CupelPhase::Converged | CupelPhase::CircuitBroken => true,
+        CupelPhase::Converged | CupelPhase::Inconclusive => true,
         CupelPhase::Diverged => {
             spec.mode == AssayMode::Audit
                 || st.last_assay.as_ref().is_some_and(|a| {
                     matches!(
                         a.verdict,
-                        AssayVerdict::ShadowTimedOut | AssayVerdict::SandboxFailed
+                        AssayVerdict::ShadowTimedOut
+                            | AssayVerdict::SandboxFailed
+                            | AssayVerdict::Inconclusive
                     ) || a.recommended_action == Some(RemediationActionKind::None)
                 })
                 || (st.remediation_generation == Some(generation)
@@ -806,7 +913,8 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
         CupelPhase::Pending
         | CupelPhase::WaitingProdQuiescent
         | CupelPhase::RunningShadow
-        | CupelPhase::Remediating => false,
+        | CupelPhase::Remediating
+        | CupelPhase::CircuitBroken => false,
     }
 }
 
@@ -819,10 +927,12 @@ fn target_not_found_outcome(
     teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
     let status = ctx
-        .status(CupelPhase::Diverged)
+        .status(CupelPhase::Inconclusive)
         .observed_generation(Some(ctx.generation))
         .last_assay(None)
         .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
         .next_assay_at(deadline)
         .last_remediation_at(None)
         .remediation_generation(None)
@@ -859,10 +969,12 @@ fn inspect_and_discover(
     };
     if let Err(errs) = validate_discovery_rbac(&target_info, &ctx.cupel.spec, ctx.ns) {
         let status = ctx
-            .status(CupelPhase::Diverged)
+            .status(CupelPhase::Inconclusive)
             .observed_generation(Some(ctx.generation))
             .last_assay(None)
             .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
             .last_remediation_at(None)
             .remediation_generation(None)
             .remediation_attempts(0)
@@ -882,10 +994,12 @@ fn inspect_and_discover(
         && ctx.cupel.spec.status_strip.is_empty()
     {
         let status = ctx
-            .status(CupelPhase::Diverged)
+            .status(CupelPhase::Inconclusive)
             .observed_generation(Some(ctx.generation))
             .last_assay(None)
             .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
             .last_remediation_at(None)
             .remediation_generation(None)
             .remediation_attempts(0)
@@ -923,6 +1037,10 @@ fn finish_timeout_or_failure(
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
     let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+    let phase = match outcome.verdict {
+        AssayVerdict::ShadowTimedOut => CupelPhase::Diverged,
+        _ => CupelPhase::Inconclusive,
+    };
     let summary = AssaySummary::new(
         outcome.assay_id,
         ctx.generation,
@@ -933,9 +1051,11 @@ fn finish_timeout_or_failure(
         Some(outcome.message.clone()),
     );
     let status = ctx
-        .status(CupelPhase::Diverged)
+        .status(phase)
         .observed_generation(Some(ctx.generation))
         .run_seq(outcome.run_seq)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
         .last_assay(Some(summary))
         .next_assay_at(deadline)
         .last_remediation_at(None)
@@ -960,6 +1080,7 @@ struct QuiescentAssayData<'a> {
     seed: &'a SanitizedSeed,
     target_info: &'a ControllerTargetInfo,
     footprint: &'a DiscoveredFootprint,
+    observed_managers: Vec<String>,
 }
 
 fn find_unauthorized_scrub_step(
@@ -1030,6 +1151,8 @@ fn finish_quiescent_assay(
             .status(CupelPhase::Converged)
             .observed_generation(Some(ctx.generation))
             .run_seq(data.run_seq)
+            .snapshot_invalidations(0)
+            .observed_field_managers(data.observed_managers)
             .last_assay(Some(summary))
             .next_assay_at(deadline)
             .last_remediation_at(None)
@@ -1122,6 +1245,8 @@ fn finish_quiescent_assay(
             .status(CupelPhase::Diverged)
             .observed_generation(Some(ctx.generation))
             .run_seq(data.run_seq)
+            .snapshot_invalidations(0)
+            .observed_field_managers(data.observed_managers)
             .last_assay(Some(summary))
             .next_assay_at(deadline)
             .last_remediation_at(None)
@@ -1170,6 +1295,8 @@ fn finish_quiescent_assay(
         let fence_plan_json = serde_json::to_string(&PersistedFencePlan {
             scrub_completed: scrub_actions.is_empty(),
             actions: scrub_actions,
+            generation: Some(ctx.generation),
+            fenced_at_secs: Some(ctx.now),
         })
         .ok();
         let summary = AssaySummary::new(
@@ -1184,6 +1311,8 @@ fn finish_quiescent_assay(
         let status = ctx
             .status(CupelPhase::Remediating)
             .run_seq(data.run_seq)
+            .snapshot_invalidations(0)
+            .observed_field_managers(data.observed_managers)
             .last_assay(Some(summary))
             .target_lock(Some(ctx.current_target_lock()))
             .last_remediation_at(None)
@@ -1210,25 +1339,12 @@ fn finish_quiescent_assay(
     }
 
     for step in &plan.executable_steps {
-        match step {
-            RemediationStep::BounceTargetPods => {
-                cluster.bounce_target_pods(
-                    ctx.target_ns,
-                    &ctx.cupel.spec.target_ref,
-                    &data.assay_id,
-                )?;
-            }
-            RemediationStep::CircuitBreakScaleZero { pause_annotation } => {
-                cluster.circuit_break_target(
-                    ctx.target_ns,
-                    &ctx.cupel.spec.target_ref,
-                    pause_annotation,
-                    &ctx.owner_tag,
-                    ctx.generation,
-                    ctx.cupel.spec.remediation.allow_scale_to_zero_circuit_break,
-                )?;
-            }
-            _ => {}
+        if let RemediationStep::BounceTargetPods = step {
+            cluster.bounce_target_pods(
+                ctx.target_ns,
+                &ctx.cupel.spec.target_ref,
+                &data.assay_id,
+            )?;
         }
     }
 
@@ -1245,6 +1361,8 @@ fn finish_quiescent_assay(
     let status = ctx
         .status(CupelPhase::Remediating)
         .run_seq(data.run_seq)
+        .snapshot_invalidations(0)
+        .observed_field_managers(data.observed_managers)
         .last_assay(Some(summary))
         .target_lock(None)
         .last_remediation_at(Some(ctx.now))
@@ -1280,7 +1398,7 @@ fn invalidate_active_sandbox(
         let summary = AssaySummary::new(
             assay_id.to_string(),
             ctx.generation,
-            AssayVerdict::SandboxFailed,
+            AssayVerdict::Inconclusive,
             None,
             Some(RemediationActionKind::None),
             Vec::new(),
@@ -1289,11 +1407,12 @@ fn invalidate_active_sandbox(
             )),
         );
         let status = ctx
-            .status(CupelPhase::Diverged)
+            .status(CupelPhase::Inconclusive)
             .observed_generation(Some(ctx.generation))
             .run_seq(run_seq)
             .last_assay(Some(summary))
             .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
             .snapshot_changed(Some((count, detail.to_string())))
             .next_assay_at(deadline)
             .last_remediation_at(None)
@@ -1311,11 +1430,92 @@ fn invalidate_active_sandbox(
         .status(CupelPhase::WaitingProdQuiescent)
         .run_seq(run_seq)
         .snapshot_invalidations(count)
+        .observed_field_managers(Vec::new())
         .snapshot_changed(Some((count, detail.to_string())))
         .ready("False", "SnapshotChanged", detail)
         .build();
     cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
     Ok(ReconcileOutcome::RequeueImmediate)
+}
+
+struct QuiescentShadowCtx<'a> {
+    ctx: &'a ReconcileCtx<'a>,
+    assay_id: String,
+    run_seq: u64,
+    prod: ClusterSnapshot,
+    shadow_snap: ClusterSnapshot,
+    seed: SanitizedSeed,
+    target_info: ControllerTargetInfo,
+    footprint: DiscoveredFootprint,
+}
+
+fn handle_quiescent_shadow(
+    q: QuiescentShadowCtx<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    let QuiescentShadowCtx {
+        ctx,
+        assay_id,
+        run_seq,
+        prod,
+        shadow_snap,
+        seed,
+        target_info,
+        footprint,
+    } = q;
+
+    let learned = learn_shadow_field_managers(&seed, &shadow_snap);
+    let has_new_confirmed = learned
+        .iter()
+        .any(|mgr| !footprint.confirmed_field_managers.contains(mgr));
+    let mut effective_footprint = footprint;
+    effective_footprint.add_confirmed_managers(&learned);
+
+    if has_new_confirmed {
+        let refined_seed =
+            sanitize_snapshot(&prod, &effective_footprint, &ctx.cupel.spec, ctx.target_ns);
+        if refined_seed != seed {
+            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+            let confirmed_list: Vec<String> = effective_footprint
+                .confirmed_field_managers
+                .iter()
+                .cloned()
+                .collect();
+            let status = ctx
+                .status(CupelPhase::WaitingProdQuiescent)
+                .run_seq(run_seq)
+                .snapshot_invalidations(ctx.prev_snapshot_invalidations)
+                .observed_field_managers(confirmed_list)
+                .wildcard_rbac(effective_footprint.has_wildcard_rbac)
+                .unversioned_crd(effective_footprint.has_unversioned_custom_resources)
+                .ready(
+                    "False",
+                    "RefiningFieldManagers",
+                    "confirmed shadow field managers; re-sanitizing inputs and re-running oracle",
+                )
+                .build();
+            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+            return Ok(ReconcileOutcome::RequeueImmediate);
+        }
+    }
+
+    let observed_managers: Vec<String> = learned.into_iter().collect();
+    finish_quiescent_assay(
+        ctx,
+        QuiescentAssayData {
+            assay_id,
+            run_seq,
+            prod: &prod,
+            shadow_snap: &shadow_snap,
+            seed: &seed,
+            target_info: &target_info,
+            footprint: &effective_footprint,
+            observed_managers,
+        },
+        cluster,
+        sandboxes,
+    )
 }
 
 fn poll_active_assay(
@@ -1423,10 +1623,12 @@ fn poll_active_assay(
                 )
                 .map(Some);
             }
-            let (target_info, footprint) = match inspect_and_discover(ctx, cluster, sandboxes)? {
+            let (target_info, mut footprint) = match inspect_and_discover(ctx, cluster, sandboxes)?
+            {
                 Ok(pair) => pair,
                 Err(early) => return Ok(Some(early)),
             };
+            footprint.add_confirmed_managers(&active.confirmed_field_managers);
             let prod = cluster.snapshot_cluster(&footprint, ctx.target_ns)?;
             let seed = sanitize_snapshot(&prod, &footprint, &ctx.cupel.spec, ctx.target_ns);
             if seed.digest() != active.snapshot_digest {
@@ -1440,16 +1642,16 @@ fn poll_active_assay(
                 )
                 .map(Some);
             }
-            finish_quiescent_assay(
-                ctx,
-                QuiescentAssayData {
+            handle_quiescent_shadow(
+                QuiescentShadowCtx {
+                    ctx,
                     assay_id: active.assay_id,
                     run_seq,
-                    prod: &prod,
-                    shadow_snap: &shadow_snap,
-                    seed: &seed,
-                    target_info: &target_info,
-                    footprint: &footprint,
+                    prod,
+                    shadow_snap,
+                    seed,
+                    target_info,
+                    footprint,
                 },
                 cluster,
                 sandboxes,
@@ -1502,6 +1704,8 @@ fn handle_oscillation(
             let status = ctx
                 .status(CupelPhase::Oscillating)
                 .observed_generation(Some(ctx.generation))
+                .snapshot_invalidations(0)
+                .observed_field_managers(Vec::new())
                 .last_assay(Some(summary))
                 .next_assay_at(deadline)
                 .last_remediation_at(None)
@@ -1521,22 +1725,14 @@ fn handle_oscillation(
             key, rv_changes, ..
         } => {
             let plan = plan_oscillation_remediation(&ctx.cupel.spec);
-            let mut circuit_broken = false;
-            for step in &plan.executable_steps {
-                if let RemediationStep::CircuitBreakScaleZero { pause_annotation } = step {
-                    cluster.circuit_break_target(
-                        ctx.target_ns,
-                        &ctx.cupel.spec.target_ref,
-                        pause_annotation,
-                        &ctx.owner_tag,
-                        ctx.generation,
-                        ctx.cupel.spec.remediation.allow_scale_to_zero_circuit_break,
-                    )?;
-                    circuit_broken = true;
+            let breaker_pause = plan.executable_steps.iter().find_map(|step| match step {
+                RemediationStep::CircuitBreakScaleZero { pause_annotation } => {
+                    Some(pause_annotation.as_str())
                 }
-            }
+                _ => None,
+            });
 
-            if circuit_broken {
+            if let Some(pause_annotation) = breaker_pause {
                 let summary = AssaySummary::new(
                     assay_id,
                     ctx.generation,
@@ -1546,11 +1742,48 @@ fn handle_oscillation(
                     Vec::new(),
                     Some("target circuit-broken due to multi-controller write war".into()),
                 );
+                let target_lock = ctx.current_target_lock();
+                let mut next_rv = ctx.cupel.metadata.resource_version.clone();
+                if ctx.prev_target_lock != Some(&target_lock)
+                    || ctx.prev_status.map(|s| s.phase) != Some(CupelPhase::Remediating)
+                {
+                    let pre_status = ctx
+                        .status(CupelPhase::Remediating)
+                        .last_assay(Some(summary.clone()))
+                        .target_lock(Some(target_lock.clone()))
+                        .snapshot_invalidations(0)
+                        .observed_field_managers(Vec::new())
+                        .last_remediation_at(None)
+                        .wildcard_rbac(has_wildcard_rbac)
+                        .unversioned_crd(has_unversioned_crd)
+                        .ready(
+                            "False",
+                            "CircuitBreakingTarget",
+                            "persisting target lock before applying circuit-breaker latch",
+                        )
+                        .build();
+                    let updated =
+                        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, pre_status)?;
+                    next_rv = updated.metadata.resource_version;
+                }
+
+                cluster.circuit_break_target(
+                    ctx.target_ns,
+                    &ctx.cupel.spec.target_ref,
+                    pause_annotation,
+                    &ctx.owner_tag,
+                    ctx.generation,
+                    ctx.cupel.spec.remediation.allow_scale_to_zero_circuit_break,
+                )?;
+                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+
                 let status = ctx
                     .status(CupelPhase::CircuitBroken)
                     .observed_generation(Some(ctx.generation))
                     .last_assay(Some(summary))
-                    .target_lock(Some(ctx.current_target_lock()))
+                    .target_lock(Some(target_lock))
+                    .snapshot_invalidations(0)
+                    .observed_field_managers(Vec::new())
                     .last_remediation_at(None)
                     .wildcard_rbac(has_wildcard_rbac)
                     .unversioned_crd(has_unversioned_crd)
@@ -1560,8 +1793,7 @@ fn handle_oscillation(
                         "target scaled to 0 after write war",
                     )
                     .build();
-                cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+                cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
                 Ok(ReconcileOutcome::AwaitChange)
             } else {
                 let deadline =
@@ -1585,6 +1817,8 @@ fn handle_oscillation(
                 let status = ctx
                     .status(CupelPhase::Oscillating)
                     .observed_generation(Some(ctx.generation))
+                    .snapshot_invalidations(0)
+                    .observed_field_managers(Vec::new())
                     .last_assay(Some(summary))
                     .next_assay_at(deadline)
                     .last_remediation_at(None)
@@ -1625,7 +1859,7 @@ pub fn reconcile_cupel(
     };
 
     let now = cluster.now_secs();
-    let ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now);
+    let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now);
 
     // 1. Finalizer deletion path: guarantee zero leaked sandboxes, fences, or circuit-breakers.
     if cupel.metadata.deletion_timestamp.is_some() {
@@ -1671,10 +1905,12 @@ pub fn reconcile_cupel(
             )?;
         }
         let status = ctx
-            .status(CupelPhase::Diverged)
+            .status(CupelPhase::Inconclusive)
             .observed_generation(Some(ctx.generation))
             .last_assay(None)
             .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
             .last_remediation_at(None)
             .remediation_generation(None)
             .remediation_attempts(0)
@@ -1719,10 +1955,11 @@ pub fn reconcile_cupel(
         return Ok(outcome);
     }
 
-    // 6. Drive active fence: wait for pod termination drain, execute persisted plan, and unfence.
+    // 6. Drive active fence: cancel obsolete plans, wait for drain, scrub, and unfence.
     if let Some(outcome) = drive_active_fence(&ctx, &target_st, cluster, sandboxes)? {
         return Ok(outcome);
     }
+    ctx.lock_verified_absent = true;
 
     // 7. Terminal state idempotency while waiting for periodic re-assay deadline.
     let active_sandboxes = sandboxes.active_sandboxes(ns, name);
@@ -1733,8 +1970,7 @@ pub fn reconcile_cupel(
         && active_sandboxes.is_empty()
         && is_settled_for_generation(st, &cupel.spec, ctx.generation)
     {
-        if st.phase == CupelPhase::CircuitBroken
-            || cupel.spec.schedule_interval_seconds == 0
+        if cupel.spec.schedule_interval_seconds == 0
             || has_ready_reason(
                 st,
                 &[
@@ -1795,10 +2031,16 @@ pub fn reconcile_cupel(
     }
 
     // 10. Inspect target, validate RBAC bounds, and guard against empty discovery footprint.
-    let (target_info, footprint) = match inspect_and_discover(&ctx, cluster, sandboxes)? {
+    let (target_info, mut footprint) = match inspect_and_discover(&ctx, cluster, sandboxes)? {
         Ok(pair) => pair,
         Err(early) => return Ok(early),
     };
+    if ctx
+        .prev_status
+        .is_some_and(|s| has_ready_reason(s, &["RefiningFieldManagers"]))
+    {
+        footprint.add_confirmed_managers(&ctx.prev_observed_managers);
+    }
 
     // 11. Evaluate production quiescence and oscillation/write wars.
     let frames = cluster.observation_frames(
@@ -1853,6 +2095,8 @@ pub fn reconcile_cupel(
                 ctx.target_ns,
             ));
             let snapshot_digest = seed.digest();
+            let confirmed_field_managers: Vec<String> =
+                footprint.confirmed_field_managers.iter().cloned().collect();
 
             let existing_match = sandboxes.active_sandboxes(ns, name).into_iter().find(|sb| {
                 sb.started_generation == ctx.generation
@@ -1922,6 +2166,7 @@ pub fn reconcile_cupel(
                             target_uid: target_st.uid.clone(),
                             target_generation: target_st.generation,
                             snapshot_digest,
+                            confirmed_field_managers,
                             remediating: false,
                         }))
                         .wildcard_rbac(footprint.has_wildcard_rbac)
@@ -1969,16 +2214,16 @@ pub fn reconcile_cupel(
                     cluster,
                     sandboxes,
                 ),
-                ShadowPollStatus::Quiescent(shadow_snap) => finish_quiescent_assay(
-                    &ctx,
-                    QuiescentAssayData {
+                ShadowPollStatus::Quiescent(shadow_snap) => handle_quiescent_shadow(
+                    QuiescentShadowCtx {
+                        ctx: &ctx,
                         assay_id,
                         run_seq,
-                        prod: &prod,
-                        shadow_snap: &shadow_snap,
-                        seed: &seed,
-                        target_info: &target_info,
-                        footprint: &footprint,
+                        prod,
+                        shadow_snap,
+                        seed: Arc::try_unwrap(seed).unwrap_or_else(|arc| (*arc).clone()),
+                        target_info,
+                        footprint,
                     },
                     cluster,
                     sandboxes,
@@ -2093,10 +2338,12 @@ mod tests {
                             "v1".into(),
                         ),
                     ]),
+                    ..ControllerTargetInfo::default()
                 },
                 uid: "deploy-uid-1".into(),
                 replicas: 1,
                 fence_drain_pending: false,
+                terminating_replicas: None,
                 annotations: BTreeMap::new(),
                 template_annotations: BTreeMap::new(),
                 write_war_active: false,
@@ -3372,7 +3619,7 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st.phase, CupelPhase::Diverged);
+        assert_eq!(st.phase, CupelPhase::Inconclusive);
         assert_eq!(st.conditions[0].reason, "InvalidSpec");
 
         // Case B: unauthorized cross-namespace selector in kube-system (target SA only has namespaced minkgw-system RBAC).
@@ -3403,6 +3650,7 @@ mod tests {
                 uid: "deploy-uid-case-b".into(),
                 replicas: 1,
                 fence_drain_pending: false,
+                terminating_replicas: None,
                 annotations: BTreeMap::new(),
                 template_annotations: BTreeMap::new(),
                 write_war_active: false,
@@ -3422,7 +3670,7 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st2.phase, CupelPhase::Diverged);
+        assert_eq!(st2.phase, CupelPhase::Inconclusive);
         assert_eq!(st2.conditions[0].reason, "UnauthorizedDiscoveryPolicy");
     }
 
@@ -3791,7 +4039,7 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st.phase, CupelPhase::Diverged);
+        assert_eq!(st.phase, CupelPhase::Inconclusive);
         assert_eq!(st.conditions[0].reason, "SandboxFailed");
         assert_eq!(
             st.last_assay.expect("last").verdict,
@@ -3830,7 +4078,7 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st_wc.phase, CupelPhase::Diverged);
+        assert_eq!(st_wc.phase, CupelPhase::Inconclusive);
         assert_eq!(st_wc.conditions[0].reason, "DiscoveryIncomplete");
         assert!(
             st_wc
@@ -4287,17 +4535,67 @@ mod tests {
 
     #[test]
     fn fence_waits_for_pod_termination_drain_before_scrubbing() {
-        let mut cluster = setup_cluster(AssayMode::Remediate);
-        {
-            let w = cluster
-                .workloads
-                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
-                .expect("w");
-            w.replicas = 3;
-            w.fence_drain_pending = true;
-        }
+        let rs_key = ObjectKey::namespaced(
+            GvrSelector::new("apps", "v1", "replicasets"),
+            "minkgw-system",
+            "minkgw-rs-1",
+        );
+        let pod_key = ObjectKey::namespaced(
+            GvrSelector::core("v1", "pods"),
+            "minkgw-system",
+            "minkgw-pod-terminating",
+        );
         let orphan_key =
             ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "leak");
+
+        // Part A: Deployment reports status.replicas == 0 and terminatingReplicas == None,
+        // while a terminating owned Pod still exists via ReplicaSet -> waits until both Pod
+        // and terminatingReplicas drain before scrubbing.
+        let mut cluster = setup_cluster(AssayMode::Remediate);
+        cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w")
+            .replicas = 3;
+        cluster.objects.insert(StoredObject::new(
+            rs_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "minkgw-rs-1",
+                    "namespace": "minkgw-system",
+                    "uid": "rs-uid-1",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "minkgw-controller",
+                        "uid": "deploy-uid-1",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "minkgw-pod-terminating",
+                    "namespace": "minkgw-system",
+                    "uid": "pod-term-1",
+                    "deletionTimestamp": "2026-12-14T12:00:00Z",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "ReplicaSet",
+                        "name": "minkgw-rs-1",
+                        "uid": "rs-uid-1",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
         cluster.objects.insert(StoredObject::new(
             orphan_key.clone(),
             json!({
@@ -4329,9 +4627,21 @@ mod tests {
             ReconcileOutcome::RequeueImmediate
         );
 
-        // Old pod still terminating (status.replicas == 1): scrub MUST wait without deleting orphan.
+        // Even though status.replicas == 0, live owned terminating Pod still exists -> wait!
+        let st_check = cluster
+            .target_workload_status(
+                "minkgw-system",
+                &sample_cupel(AssayMode::Remediate).spec.target_ref,
+            )
+            .expect("target status");
+        assert_eq!(st_check.status_replicas, 0);
+        assert_eq!(st_check.terminating_replicas, None);
+        assert_eq!(st_check.live_owned_pods, Some(1));
+        assert!(!st_check.are_pods_terminated());
+
         assert_eq!(
-            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("drain"),
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes)
+                .expect("drain-pod"),
             ReconcileOutcome::RequeueAfterSecs(2)
         );
         assert!(cluster.objects.get(&orphan_key).is_some());
@@ -4345,12 +4655,26 @@ mod tests {
         assert_eq!(st_drain.conditions[0].reason, "WaitingTargetFenceDrain");
         assert!(st_drain.active_target_lock.is_some());
 
-        // Pods finish terminating -> scrub runs and unfences back to 3 replicas.
+        // Even if Pod disappears from list, terminatingReplicas == Some(1) still waits.
+        cluster.objects.remove(&pod_key);
         cluster
             .workloads
             .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
             .expect("w")
-            .fence_drain_pending = false;
+            .terminating_replicas = Some(1);
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes)
+                .expect("drain-term"),
+            ReconcileOutcome::RequeueAfterSecs(2)
+        );
+        assert!(cluster.objects.get(&orphan_key).is_some());
+
+        // Both Pod and terminatingReplicas reach 0 -> scrub runs and unfences back to 3 replicas.
+        cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w")
+            .terminating_replicas = Some(0);
         assert_eq!(
             reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("scrub"),
             ReconcileOutcome::RequeueAfterSecs(30)
@@ -4359,6 +4683,66 @@ mod tests {
         let w_after = &cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
         assert_eq!(w_after.replicas, 3);
         assert!(!w_after.annotations.contains_key(FENCED_BY_ANNOTATION));
+
+        // Part B: If a terminating Pod stalls past MAX_FENCE_DRAIN_WAIT_SECS, abort scrub & unfence.
+        let mut cluster_to = setup_cluster(AssayMode::Remediate);
+        cluster_to.now_secs = 1_000;
+        {
+            let w = cluster_to
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.terminating_replicas = Some(1);
+        }
+        cluster_to.objects.insert(StoredObject::new(
+            orphan_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "leak",
+                    "namespace": "infra",
+                    "uid": "svc-leak-timeout",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "TCPRoute",
+                        "name": "gone",
+                        "uid": "gone-uid",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        let mut sb_to = InMemorySandboxBackend {
+            default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+            ..Default::default()
+        };
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_to, &mut sb_to).expect("fin");
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_to, &mut sb_to).expect("fence"),
+            ReconcileOutcome::RequeueImmediate
+        );
+        cluster_to.now_secs += MAX_FENCE_DRAIN_WAIT_SECS;
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_to, &mut sb_to).expect("timeout"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let w_to = &cluster_to.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+        assert_eq!(w_to.replicas, 3);
+        assert!(!w_to.annotations.contains_key(FENCED_BY_ANNOTATION));
+        assert!(cluster_to.objects.get(&orphan_key).is_some());
+        let st_to = cluster_to
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st_to.phase, CupelPhase::Diverged);
+        assert_eq!(st_to.conditions[0].reason, "ScrubAbandoned");
+        assert_eq!(st_to.remediation_attempts, 1);
+        assert!(st_to.active_target_lock.is_none());
     }
 
     #[test]
@@ -4594,7 +4978,11 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st_lim.phase, CupelPhase::Diverged);
+        assert_eq!(st_lim.phase, CupelPhase::Inconclusive);
+        assert_eq!(
+            st_lim.last_assay.expect("last").verdict,
+            AssayVerdict::Inconclusive
+        );
         assert_eq!(
             st_lim.conditions[0].reason,
             "SnapshotInvalidationLimitReached"
@@ -4672,12 +5060,828 @@ mod tests {
             .expect("cpl")
             .status
             .expect("st");
-        assert_eq!(st.phase, CupelPhase::Diverged);
+        assert_eq!(st.phase, CupelPhase::Inconclusive);
         assert_eq!(st.conditions[0].reason, "SandboxFailed");
         assert_eq!(
             st.last_assay.expect("last").verdict,
             AssayVerdict::SandboxFailed
         );
         assert!(st.next_assay_at_secs.is_some());
+    }
+
+    #[test]
+    fn mode_switch_or_generation_change_during_fence_drain_cancels_scrub_and_restores_replicas() {
+        let orphan_key =
+            ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "leak");
+
+        // Part A: Switch to Audit while old pod is draining -> restores 3 replicas WITHOUT deleting Service.
+        let mut cluster_a = setup_cluster(AssayMode::Remediate);
+        cluster_a.now_secs = 1_000;
+        {
+            let w = cluster_a
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.terminating_replicas = Some(1);
+        }
+        cluster_a.objects.insert(StoredObject::new(
+            orphan_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "leak",
+                    "namespace": "infra",
+                    "uid": "svc-cancel-a",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "TCPRoute",
+                        "name": "gone",
+                        "uid": "gone-uid",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        let mut sb_a = InMemorySandboxBackend {
+            default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+            ..Default::default()
+        };
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_a, &mut sb_a).expect("fin");
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_a, &mut sb_a).expect("fence"),
+            ReconcileOutcome::RequeueImmediate
+        );
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_a, &mut sb_a).expect("drain"),
+            ReconcileOutcome::RequeueAfterSecs(2)
+        );
+
+        let audit_cpl = sample_cupel(AssayMode::Audit);
+        cluster_a.upsert_cupel(audit_cpl);
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_a, &mut sb_a).expect("cancel"),
+            ReconcileOutcome::RequeueAfterSecs(30)
+        );
+        let wa = &cluster_a.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+        assert_eq!(wa.replicas, 3);
+        assert!(!wa.annotations.contains_key(FENCED_BY_ANNOTATION));
+        assert!(!wa.annotations.contains_key(FENCE_PLAN_ANNOTATION));
+        assert!(cluster_a.objects.get(&orphan_key).is_some());
+        let st_a = cluster_a
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st_a.phase, CupelPhase::WaitingProdQuiescent);
+        assert_eq!(st_a.conditions[0].reason, "FenceCancelled");
+        assert!(st_a.active_target_lock.is_none());
+
+        // Part B: Spec generation advance in Remediate while draining also cancels obsolete scrub.
+        let mut cluster_b = setup_cluster(AssayMode::Remediate);
+        cluster_b.now_secs = 2_000;
+        {
+            let w = cluster_b
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.terminating_replicas = Some(1);
+        }
+        cluster_b.objects.insert(StoredObject::new(
+            orphan_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "leak",
+                    "namespace": "infra",
+                    "uid": "svc-cancel-b",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "TCPRoute",
+                        "name": "gone",
+                        "uid": "gone-uid",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        let mut sb_b = InMemorySandboxBackend {
+            default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+            ..Default::default()
+        };
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("fin");
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("fence");
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("drain");
+
+        let mut updated = sample_cupel(AssayMode::Remediate);
+        updated.spec.schedule_interval_seconds = 600;
+        cluster_b.upsert_cupel(updated);
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("cancel-gen"),
+            ReconcileOutcome::RequeueAfterSecs(30)
+        );
+        let wb = &cluster_b.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+        assert_eq!(wb.replicas, 3);
+        assert!(cluster_b.objects.get(&orphan_key).is_some());
+    }
+
+    #[test]
+    fn circuit_breaker_persists_lock_ahead_of_scale_down_and_recovers_after_status_conflict() {
+        struct BreakerFaultCluster {
+            inner: InMemoryCluster,
+            fail_phase_status_once: Option<CupelPhase>,
+            fail_circuit_break_once: bool,
+        }
+        impl ClusterPort for BreakerFaultCluster {
+            fn now_secs(&self) -> u64 {
+                self.inner.now_secs()
+            }
+            fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+                self.inner.get_cupel(ns, name)
+            }
+            fn patch_cupel_finalizers(
+                &mut self,
+                ns: &str,
+                name: &str,
+                resource_version: Option<&str>,
+                finalizers: Vec<String>,
+            ) -> Result<Cupel, PortError> {
+                self.inner
+                    .patch_cupel_finalizers(ns, name, resource_version, finalizers)
+            }
+            fn update_cupel_status(
+                &mut self,
+                ns: &str,
+                name: &str,
+                resource_version: Option<&str>,
+                status: CupelStatus,
+            ) -> Result<Cupel, PortError> {
+                if self.fail_phase_status_once == Some(status.phase) {
+                    self.fail_phase_status_once = None;
+                    return Err(PortError::Conflict("injected post-break conflict".into()));
+                }
+                self.inner
+                    .update_cupel_status(ns, name, resource_version, status)
+            }
+            fn inspect_target(
+                &self,
+                ns: &str,
+                target_ref: &TargetRef,
+            ) -> Result<ControllerTargetInfo, PortError> {
+                self.inner.inspect_target(ns, target_ref)
+            }
+            fn target_workload_status(
+                &self,
+                ns: &str,
+                target_ref: &TargetRef,
+            ) -> Result<TargetWorkloadStatus, PortError> {
+                self.inner.target_workload_status(ns, target_ref)
+            }
+            fn observation_frames(
+                &self,
+                ns: &str,
+                target_ref: &TargetRef,
+                footprint: &DiscoveredFootprint,
+                since_ts: Option<u64>,
+            ) -> Result<Vec<cupeler_core::quiescence::ObservationFrame>, PortError> {
+                self.inner
+                    .observation_frames(ns, target_ref, footprint, since_ts)
+            }
+            fn snapshot_cluster(
+                &self,
+                footprint: &DiscoveredFootprint,
+                target_ns: &str,
+            ) -> Result<ClusterSnapshot, PortError> {
+                self.inner.snapshot_cluster(footprint, target_ns)
+            }
+            fn apply_target_fence(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                pause_annotation: &str,
+                fenced_by: Option<&str>,
+                fence_plan_json: Option<&str>,
+            ) -> Result<(), PortError> {
+                self.inner.apply_target_fence(
+                    ns,
+                    target_ref,
+                    pause_annotation,
+                    fenced_by,
+                    fence_plan_json,
+                )
+            }
+            fn mark_target_scrub_completed(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                fenced_by: Option<&str>,
+            ) -> Result<(), PortError> {
+                self.inner
+                    .mark_target_scrub_completed(ns, target_ref, fenced_by)
+            }
+            fn unfence_and_restart_target(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                pause_annotation: &str,
+                fenced_by: Option<&str>,
+                restart_token: &str,
+            ) -> Result<(), PortError> {
+                self.inner.unfence_and_restart_target(
+                    ns,
+                    target_ref,
+                    pause_annotation,
+                    fenced_by,
+                    restart_token,
+                )
+            }
+            fn bounce_target_pods(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                restart_token: &str,
+            ) -> Result<(), PortError> {
+                self.inner.bounce_target_pods(ns, target_ref, restart_token)
+            }
+            fn circuit_break_target(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                pause_annotation: &str,
+                owner: &str,
+                generation: i64,
+                allow_scale_zero: bool,
+            ) -> Result<(), PortError> {
+                if self.fail_circuit_break_once {
+                    self.fail_circuit_break_once = false;
+                    return Err(PortError::Transport("injected breaker RPC error".into()));
+                }
+                self.inner.circuit_break_target(
+                    ns,
+                    target_ref,
+                    pause_annotation,
+                    owner,
+                    generation,
+                    allow_scale_zero,
+                )
+            }
+            fn clear_circuit_breaker(
+                &mut self,
+                ns: &str,
+                target_ref: &TargetRef,
+                pause_annotation: &str,
+                expected_owner: &str,
+                restart_token: &str,
+            ) -> Result<(), PortError> {
+                self.inner.clear_circuit_breaker(
+                    ns,
+                    target_ref,
+                    pause_annotation,
+                    expected_owner,
+                    restart_token,
+                )
+            }
+            fn delete_object(
+                &mut self,
+                target_ns: &str,
+                target_ref: &TargetRef,
+                key: &ObjectKey,
+                preconditions: &ObjectPreconditions,
+            ) -> Result<(), PortError> {
+                self.inner
+                    .delete_object(target_ns, target_ref, key, preconditions)
+            }
+            fn strip_object_status(
+                &mut self,
+                target_ns: &str,
+                target_ref: &TargetRef,
+                key: &ObjectKey,
+                rules: &[StatusStripRule],
+                preconditions: &ObjectPreconditions,
+            ) -> Result<(), PortError> {
+                self.inner
+                    .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+            }
+        }
+
+        let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "war");
+        let mut inner = setup_cluster(AssayMode::Remediate);
+        {
+            let w = inner
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.write_war_active = true;
+            w.contested_key = Some(svc_key.clone());
+        }
+        let mut cluster = BreakerFaultCluster {
+            inner,
+            fail_phase_status_once: Some(CupelPhase::CircuitBroken),
+            fail_circuit_break_once: false,
+        };
+        let mut sb = InMemorySandboxBackend::default();
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin");
+
+        // Post-break status write conflicts, but write-ahead activeTargetLock ALREADY persisted.
+        assert!(matches!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb),
+            Err(PortError::Conflict(_))
+        ));
+        assert_eq!(
+            cluster.inner.workloads[&("minkgw-system".into(), "minkgw-controller".into())].replicas,
+            0
+        );
+        let st_mid = cluster
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert!(st_mid.active_target_lock.is_some());
+
+        // Retarget to missing Deployment and immediately delete Cupel -> original target restores to 3 replicas!
+        let mut missing_target = sample_cupel(AssayMode::Remediate);
+        missing_target.spec.target_ref.name = "missing-controller".into();
+        cluster.inner.upsert_cupel(missing_target);
+        cluster.inner.request_delete_cupel("minkgw-system", "cpl");
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("finalize"),
+            ReconcileOutcome::AwaitChange
+        );
+        assert!(
+            cluster
+                .get_cupel("minkgw-system", "cpl")
+                .expect("get")
+                .is_none()
+        );
+        let w_restored =
+            &cluster.inner.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+        assert_eq!(w_restored.replicas, 3);
+        assert!(
+            !w_restored
+                .annotations
+                .contains_key(CIRCUIT_BROKEN_ANNOTATION)
+        );
+
+        // Also test transient circuit_break_target failure retries from Remediating cleanly.
+        let mut inner2 = setup_cluster(AssayMode::Remediate);
+        {
+            let w = inner2
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.write_war_active = true;
+            w.contested_key = Some(svc_key);
+        }
+        let mut cluster2 = BreakerFaultCluster {
+            inner: inner2,
+            fail_phase_status_once: None,
+            fail_circuit_break_once: true,
+        };
+        let mut sb2 = InMemorySandboxBackend::default();
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster2, &mut sb2).expect("fin");
+        assert!(matches!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster2, &mut sb2),
+            Err(PortError::Transport(_))
+        ));
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster2, &mut sb2).expect("retry-cb"),
+            ReconcileOutcome::AwaitChange
+        );
+        let st2 = cluster2
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st2.phase, CupelPhase::CircuitBroken);
+        assert_eq!(
+            cluster2.inner.workloads[&("minkgw-system".into(), "minkgw-controller".into())]
+                .replicas,
+            0
+        );
+    }
+
+    #[test]
+    fn sibling_audit_cupel_recovers_after_breaker_owner_deletes_latch() {
+        let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "war");
+        let mut cluster = setup_cluster(AssayMode::Remediate);
+        cluster.now_secs = 100;
+        {
+            let w = cluster
+                .workloads
+                .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+                .expect("w");
+            w.replicas = 3;
+            w.write_war_active = true;
+            w.contested_key = Some(svc_key);
+        }
+        let mut audit_b = sample_cupel(AssayMode::Audit);
+        audit_b.metadata.name = Some("cpl-b".into());
+        cluster.upsert_cupel(audit_b);
+        let mut sb = InMemorySandboxBackend::default();
+
+        // Owner Cupel A (`cpl`) trips the circuit breaker.
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin-a");
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("cb-a"),
+            ReconcileOutcome::AwaitChange
+        );
+        assert_eq!(
+            cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].replicas,
+            0
+        );
+
+        // Sibling Audit Cupel B observes CircuitBroken without claiming A's target lock.
+        reconcile_cupel("minkgw-system", "cpl-b", &mut cluster, &mut sb).expect("fin-b");
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl-b", &mut cluster, &mut sb).expect("obs-b"),
+            ReconcileOutcome::AwaitChange
+        );
+        let st_b1 = cluster
+            .get_cupel("minkgw-system", "cpl-b")
+            .expect("get")
+            .expect("b")
+            .status
+            .expect("st");
+        assert_eq!(st_b1.phase, CupelPhase::CircuitBroken);
+        assert!(st_b1.active_target_lock.is_none());
+
+        // Resolve write war & delete owner Cupel A -> Deployment returns to 3 replicas with no latch.
+        cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w")
+            .write_war_active = false;
+        cluster.request_delete_cupel("minkgw-system", "cpl");
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("del-a");
+        assert_eq!(
+            cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].replicas,
+            3
+        );
+
+        // After 500s, B reconciles, exits CircuitBroken, re-assays cleanly, and converges!
+        cluster.now_secs += 500;
+        assert_eq!(
+            reconcile_cupel("minkgw-system", "cpl-b", &mut cluster, &mut sb).expect("reassess-b"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let st_b2 = cluster
+            .get_cupel("minkgw-system", "cpl-b")
+            .expect("get")
+            .expect("b")
+            .status
+            .expect("st");
+        assert_eq!(st_b2.phase, CupelPhase::Converged);
+        assert!(st_b2.active_target_lock.is_none());
+    }
+
+    #[test]
+    fn kubebuilder_default_manager_and_comanaged_pod_labels_classify_accurately() {
+        struct KubebuilderShadowBackend(InMemorySandboxBackend);
+        impl SandboxBackend for KubebuilderShadowBackend {
+            fn ensure_sandbox(
+                &mut self,
+                req: SandboxRequest,
+            ) -> Result<
+                cupeler_sandbox::backend::ActiveSandboxInfo,
+                cupeler_sandbox::backend::SandboxError,
+            > {
+                let myapp_key = ObjectKey::namespaced(
+                    GvrSelector::new("example.io", "v1", "myapps"),
+                    "apps",
+                    "web",
+                );
+                let dep_key = ObjectKey::namespaced(
+                    GvrSelector::new("apps", "v1", "deployments"),
+                    "apps",
+                    "web-dep",
+                );
+                let pod_key =
+                    ObjectKey::namespaced(GvrSelector::core("v1", "pods"), "apps", "web-dep-pod");
+                let mut shadow = ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                };
+                if let Some(myapp) = req.seed.objects.get(&myapp_key) {
+                    let uid = myapp.uid().unwrap_or("myapp-1");
+                    shadow.insert(StoredObject::new(
+                        dep_key,
+                        json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "web-dep",
+                                "namespace": "apps",
+                                "uid": "shadow-dep-1",
+                                "ownerReferences": [{
+                                    "apiVersion": "example.io/v1",
+                                    "kind": "MyApp",
+                                    "name": "web",
+                                    "uid": uid,
+                                    "controller": true
+                                }],
+                                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                            },
+                            "spec": {"replicas": 1}
+                        }),
+                    ));
+                }
+                if let Some(mut pod) = shadow.get(&pod_key).cloned() {
+                    if let Some(meta) = pod.raw.get_mut("metadata").and_then(|m| m.as_object_mut())
+                    {
+                        let labels = meta
+                            .entry("labels")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .expect("labels map");
+                        labels.insert("role".into(), json!("worker"));
+                        let mfs = meta
+                            .entry("managedFields")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .expect("managedFields array");
+                        mfs.push(json!({
+                            "manager": "manager",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}
+                        }));
+                    }
+                    shadow.insert(pod);
+                }
+
+                let info = cupeler_sandbox::backend::ActiveSandboxInfo {
+                    assay_id: req.assay_id.clone(),
+                    run_seq: req.run_seq,
+                    sandbox_namespace: req.sandbox_namespace,
+                    cupel_ns: req.cupel_ns,
+                    cupel_name: req.cupel_name,
+                    started_generation: req.started_generation,
+                    target_uid: req.target_uid,
+                    target_generation: req.target_generation,
+                    snapshot_digest: req.snapshot_digest,
+                };
+                self.0.entries.insert(
+                    req.assay_id,
+                    cupeler_sandbox::backend::InMemorySandboxEntry {
+                        info: info.clone(),
+                        target_status: ShadowPollStatus::Quiescent(shadow),
+                        settling: false,
+                    },
+                );
+                Ok(info)
+            }
+
+            fn poll_sandbox(
+                &self,
+                assay_id: &str,
+            ) -> Result<ShadowPollStatus, cupeler_sandbox::backend::SandboxError> {
+                self.0.poll_sandbox(assay_id)
+            }
+
+            fn teardown_sandbox(
+                &mut self,
+                assay_id: &str,
+            ) -> Result<(), cupeler_sandbox::backend::SandboxError> {
+                self.0.teardown_sandbox(assay_id)
+            }
+
+            fn active_sandboxes(
+                &self,
+                cupel_ns: &str,
+                cupel_name: &str,
+            ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+                self.0.active_sandboxes(cupel_ns, cupel_name)
+            }
+        }
+
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
+        let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+        let stale_cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "web-stale-cm");
+        let orphan_cm_key = ObjectKey::namespaced(cm_gvr, "apps", "gone-orphan-cm");
+        let rs_key = ObjectKey::namespaced(rs_gvr, "apps", "web-dep-rs");
+        let pod_key = ObjectKey::namespaced(pod_gvr, "apps", "web-dep-pod");
+
+        let mut cluster = InMemoryCluster::default();
+        let mut cpl = sample_cupel(AssayMode::Audit);
+        cpl.metadata.namespace = Some("apps".into());
+        cpl.spec.target_ref.name = "myapp-controller-manager".into();
+        cpl.spec.status_strip.clear();
+        cluster.upsert_cupel(cpl);
+        cluster.workloads.insert(
+            ("apps".into(), "myapp-controller-manager".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    deployment_name: "myapp-controller-manager".into(),
+                    namespace: "apps".into(),
+                    service_account: "myapp-controller-manager".into(),
+                    container_name: "manager".into(),
+                    served_versions: BTreeMap::from([(
+                        ("example.io".into(), "myapps".into()),
+                        "v1".into(),
+                    )]),
+                    rbac_rules: vec![
+                        RbacRule {
+                            api_groups: vec!["authentication.k8s.io".into()],
+                            resources: vec!["tokenreviews".into()],
+                            verbs: vec!["create".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["authorization.k8s.io".into()],
+                            resources: vec!["subjectaccessreviews".into()],
+                            verbs: vec!["create".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["scheduling.k8s.io".into()],
+                            resources: vec!["priorityclasses".into()],
+                            verbs: vec!["get".into(), "list".into(), "watch".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["example.io".into()],
+                            resources: vec!["myapps".into()],
+                            verbs: vec!["get".into(), "list".into(), "watch".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["apps".into()],
+                            resources: vec!["deployments".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "create".into(),
+                                "delete".into(),
+                            ],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["apps".into()],
+                            resources: vec!["replicasets".into()],
+                            verbs: vec!["get".into(), "list".into(), "watch".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["".into()],
+                            resources: vec!["pods".into(), "configmaps".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "create".into(),
+                                "patch".into(),
+                                "delete".into(),
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                uid: "myapp-deploy-uid".into(),
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+            },
+        );
+        cluster.objects.insert(StoredObject::new(
+            myapp_key,
+            json!({"apiVersion": "example.io/v1", "kind": "MyApp", "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1"}}),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "uid": "dep-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            stale_cm_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "web-stale-cm",
+                    "namespace": "apps",
+                    "uid": "cm-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:data": {}}}]
+                },
+                "data": {"k": "v"}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            orphan_cm_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "gone-orphan-cm",
+                    "namespace": "apps",
+                    "uid": "cm-2",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "gone", "uid": "deleted-myapp", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:data": {}}}]
+                },
+                "data": {"k": "orphan"}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            rs_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "web-dep-rs",
+                    "namespace": "apps",
+                    "uid": "rs-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web-dep", "uid": "dep-1", "controller": true}],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "labels": {"pod-template-hash": "abc", "role": "worker"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}],
+                    "managedFields": [
+                        {"manager": "kube-controller-manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:pod-template-hash": {}}}}},
+                        {"manager": "manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}}
+                    ]
+                }
+            }),
+        ));
+
+        let mut sb = KubebuilderShadowBackend(InMemorySandboxBackend::default());
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+
+        // Pass 1 learns "manager" and triggers 1-pass refinement because Pod co-managed label changed the seed.
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("refine"),
+            ReconcileOutcome::RequeueImmediate
+        );
+        let st_refining = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st_refining.conditions[0].reason, "RefiningFieldManagers");
+        assert_eq!(
+            st_refining.observed_field_managers,
+            vec!["manager".to_string()]
+        );
+
+        // Pass 2 completes with confirmed "manager", no false DiscoveryIncomplete, and catches ONLY the 2 ConfigMaps!
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("assay"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let st = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st.phase, CupelPhase::Diverged);
+        assert!(!st.discovery_has_unversioned_crd);
+        assert_eq!(st.observed_field_managers, vec!["manager".to_string()]);
+        let summary = st.last_assay.expect("summary");
+        let diverged_keys: BTreeSet<ObjectKey> =
+            summary.divergences.iter().map(|d| d.key.clone()).collect();
+        assert_eq!(diverged_keys, BTreeSet::from([stale_cm_key, orphan_cm_key]));
+        assert!(!diverged_keys.contains(&pod_key));
     }
 }

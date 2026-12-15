@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::canonical::canonicalize_status;
 use crate::discovery::DiscoveredFootprint;
-use crate::sanitize::apply_status_strip_rule;
-use crate::snapshot::StoredObject;
+use crate::sanitize::{SanitizedSeed, apply_status_strip_rule};
+use crate::snapshot::{ClusterSnapshot, StoredObject};
 
 /// Returns the canonical `coordination.k8s.io/v1` `leases` [`GvrSelector`].
 #[must_use]
@@ -121,10 +121,83 @@ fn is_builtin_subcontroller_edge(
     )
 }
 
+/// Returns `true` for object identity/status paths that must never be stripped
+/// or compared as mutable target-owned non-status co-managed fields.
+#[must_use]
+pub fn is_protected_identity_path(path: &[String]) -> bool {
+    match path.first().map(String::as_str) {
+        Some("apiVersion" | "kind" | "status") => true,
+        Some("metadata") => matches!(
+            path.get(1).map(String::as_str),
+            Some(
+                "name"
+                    | "namespace"
+                    | "uid"
+                    | "resourceVersion"
+                    | "generation"
+                    | "creationTimestamp"
+                    | "deletionTimestamp"
+                    | "deletionGracePeriodSeconds"
+                    | "managedFields"
+                    | "ownerReferences"
+                    | "selfLink"
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// Learns SSA/REST field manager names written by the shadow operator inside
+/// the scratch sandbox by comparing `shadow` against the initial `seed`.
+#[must_use]
+pub fn learn_shadow_field_managers(
+    seed: &SanitizedSeed,
+    shadow: &ClusterSnapshot,
+) -> BTreeSet<String> {
+    let mut learned = BTreeSet::new();
+    let is_reserved = |mgr: &str| mgr.is_empty() || mgr == "cupeler" || mgr == "cupeler-replay";
+
+    for (key, shadow_obj) in &shadow.objects {
+        if is_noise_gvr(&key.gvr) || is_namespace_gvr(&key.gvr) {
+            continue;
+        }
+        let Some(seed_obj) = seed.objects.get(key) else {
+            for mgr in shadow_obj.managers() {
+                if !is_reserved(mgr) {
+                    learned.insert(mgr.to_string());
+                }
+            }
+            continue;
+        };
+
+        let empty: Vec<Value> = Vec::new();
+        let seed_entries = seed_obj
+            .raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let shadow_entries = shadow_obj
+            .raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        for entry in shadow_entries {
+            if !seed_entries.contains(entry)
+                && let Some(mgr) = entry.get("manager").and_then(Value::as_str)
+                && !is_reserved(mgr)
+            {
+                learned.insert(mgr.to_string());
+            }
+        }
+    }
+
+    learned
+}
+
 /// Determines whether `obj` is a target-provisioned child resource, requiring
-/// explicit evidence (selector match, `create` permission + target `managedFields`
-/// when present + `controller: true` `ownerReference` not created by a built-in
-/// subcontroller like Deployment->ReplicaSet or Service->EndpointSlice).
+/// explicit evidence (selector match, `create` permission + confirmed target
+/// `managedFields` when known + `controller: true` `ownerReference` not created
+/// by a built-in subcontroller like Deployment->ReplicaSet or Service->EndpointSlice).
 #[must_use]
 pub fn classify_child_ownership(
     obj: &StoredObject,
@@ -149,20 +222,22 @@ pub fn classify_child_ownership(
     }
 
     let has_managed_fields = obj.managers().next().is_some();
-    let has_target_manager = obj
-        .managers()
-        .any(|m| footprint.target_managers.contains(m));
-    if has_managed_fields && !has_target_manager {
+    if footprint.has_confirmed_managers()
+        && has_managed_fields
+        && !obj.managers().any(|m| footprint.is_confirmed_manager(m))
+    {
         return ChildOwnership::None;
     }
 
     let owner_refs = obj.owner_references();
     let controller_refs: Vec<_> = owner_refs.iter().filter(|r| r.controller).collect();
 
-    if !has_target_manager
-        && controller_refs
-            .iter()
-            .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
+    // Unconditionally exclude objects created by built-in Kubernetes subcontrollers
+    // (e.g. ReplicaSet -> Pod, Deployment -> ReplicaSet, Service -> EndpointSlice),
+    // even if the target operator later patched labels or annotations onto them.
+    if controller_refs
+        .iter()
+        .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
     {
         return ChildOwnership::None;
     }

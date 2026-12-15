@@ -64,36 +64,48 @@ pub enum QuiescenceVerdict {
 }
 
 #[derive(Default)]
+struct PathWarState {
+    seen_writers: BTreeSet<String>,
+    prev_writer: Option<String>,
+    warring_writers: BTreeSet<String>,
+    true_bounces: usize,
+}
+
+#[derive(Default)]
 struct WriteWarTracker {
     seen_writers: BTreeSet<String>,
     prev_writer: Option<String>,
     warring_writers: BTreeSet<String>,
     true_bounces: usize,
     alt_transitions: usize,
-    // Per field path: (seen_writers, prev_writer)
-    path_state: BTreeMap<String, (BTreeSet<String>, Option<String>)>,
+    // Per field path bounce tracking.
+    path_state: BTreeMap<String, PathWarState>,
 }
 
 impl WriteWarTracker {
     fn observe(&mut self, curr: &ObjectVersionSample) {
         if !curr.field_owners.is_empty() {
+            let mut frame_had_alt = false;
             for (path, writer) in &curr.field_owners {
                 if writer.is_empty() {
                     continue;
                 }
-                let (seen, prev) = self.path_state.entry(path.clone()).or_default();
-                if let Some(prev_w) = prev
+                let ps = self.path_state.entry(path.clone()).or_default();
+                if let Some(prev_w) = &ps.prev_writer
                     && prev_w != writer
                 {
-                    self.alt_transitions += 1;
-                    if seen.contains(writer) {
-                        self.true_bounces += 1;
-                        self.warring_writers.insert(prev_w.clone());
-                        self.warring_writers.insert(writer.clone());
+                    frame_had_alt = true;
+                    if ps.seen_writers.contains(writer) {
+                        ps.true_bounces += 1;
+                        ps.warring_writers.insert(prev_w.clone());
+                        ps.warring_writers.insert(writer.clone());
                     }
                 }
-                seen.insert(writer.clone());
-                *prev = Some(writer.clone());
+                ps.seen_writers.insert(writer.clone());
+                ps.prev_writer = Some(writer.clone());
+            }
+            if frame_had_alt {
+                self.alt_transitions += 1;
             }
             return;
         }
@@ -217,17 +229,40 @@ pub fn evaluate_quiescence(
     if !settled {
         // Prioritize alternating two-controller write wars involving the target.
         for (key, tracker) in wars {
-            let target_participates = target_managers
-                .is_none_or(|targets| tracker.warring_writers.iter().any(|w| targets.contains(w)));
-            if tracker.warring_writers.len() >= 2
-                && tracker.true_bounces >= war_bounce_threshold
-                && target_participates
-            {
-                return QuiescenceVerdict::TwoControllerWriteWar {
-                    key,
-                    managers: tracker.warring_writers.into_iter().collect(),
-                    rv_changes: tracker.alt_transitions.max(threshold),
-                };
+            if !tracker.path_state.is_empty() {
+                let mut managers = BTreeSet::new();
+                for ps in tracker.path_state.values() {
+                    let target_participates = target_managers.is_none_or(|targets| {
+                        ps.warring_writers.iter().any(|w| targets.contains(w))
+                    });
+                    if ps.warring_writers.len() >= 2
+                        && ps.true_bounces >= war_bounce_threshold
+                        && target_participates
+                    {
+                        managers.extend(ps.warring_writers.iter().cloned());
+                    }
+                }
+                if managers.len() >= 2 {
+                    return QuiescenceVerdict::TwoControllerWriteWar {
+                        key,
+                        managers: managers.into_iter().collect(),
+                        rv_changes: tracker.alt_transitions.max(threshold),
+                    };
+                }
+            } else {
+                let target_participates = target_managers.is_none_or(|targets| {
+                    tracker.warring_writers.iter().any(|w| targets.contains(w))
+                });
+                if tracker.warring_writers.len() >= 2
+                    && tracker.true_bounces >= war_bounce_threshold
+                    && target_participates
+                {
+                    return QuiescenceVerdict::TwoControllerWriteWar {
+                        key,
+                        managers: tracker.warring_writers.into_iter().collect(),
+                        rv_changes: tracker.alt_transitions.max(threshold),
+                    };
+                }
             }
         }
 
@@ -568,5 +603,50 @@ mod tests {
             evaluate_quiescence(&bystander_war, 30, 3, Some(&target), None),
             QuiescenceVerdict::Settling { .. }
         ));
+    }
+
+    #[test]
+    fn single_multi_field_rollback_stays_below_write_war_threshold() {
+        let k = key("svc");
+        let target = BTreeSet::from(["target-op".to_string()]);
+        let both_target = BTreeMap::from([
+            ("f:spec.f:ports".into(), "target-op".into()),
+            ("f:spec.f:selector".into(), "target-op".into()),
+        ]);
+        let both_other = BTreeMap::from([
+            ("f:spec.f:ports".into(), "other-op".into()),
+            ("f:spec.f:selector".into(), "other-op".into()),
+        ]);
+
+        // Three frames (target -> other -> target) flipping two fields simultaneously
+        // is only 1 bounce per path and must NOT trigger TwoControllerWriteWar at threshold 3.
+        let three_frames = [
+            frame_with_fields(0, &k, Some(1), "1", Some("target-op"), both_target.clone()),
+            frame_with_fields(1, &k, Some(1), "2", Some("other-op"), both_other.clone()),
+            frame_with_fields(2, &k, Some(1), "3", Some("target-op"), both_target),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&three_frames, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Settling { .. }
+        ));
+
+        // A 4th frame flipping back reaches 2 true bounces per contested path -> write war!
+        let mut four_frames = three_frames.to_vec();
+        four_frames.push(frame_with_fields(
+            3,
+            &k,
+            Some(1),
+            "4",
+            Some("other-op"),
+            both_other,
+        ));
+        assert_eq!(
+            evaluate_quiescence(&four_frames, 30, 3, Some(&target), None),
+            QuiescenceVerdict::TwoControllerWriteWar {
+                key: k,
+                managers: vec!["other-op".into(), "target-op".into()],
+                rv_changes: 3,
+            }
+        );
     }
 }

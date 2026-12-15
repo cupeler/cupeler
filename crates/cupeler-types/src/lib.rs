@@ -693,6 +693,10 @@ pub enum CupelPhase {
     Remediating,
     /// Target workload was circuit-broken due to an unresolved write war.
     CircuitBroken,
+    /// Assay could not produce a comparison result (for example due to invalid
+    /// spec, missing target, incomplete/unauthorized discovery, sandbox failure,
+    /// or repeated input snapshot churn).
+    Inconclusive,
 }
 
 /// Outcome verdict of a completed clean-start assay.
@@ -710,6 +714,9 @@ pub enum AssayVerdict {
     ShadowTimedOut,
     /// Scratch sandbox failed to provision, enforce egress lockdown, or start cleanly.
     SandboxFailed,
+    /// Assay aborted without a comparison result because cluster inputs or
+    /// target rollout kept changing across consecutive attempts.
+    Inconclusive,
 }
 
 /// Classification of detected reconciliation drift.
@@ -792,6 +799,9 @@ pub struct ActiveAssayStatus {
     /// Deterministic digest of the sanitized oracle seed used to start this assay.
     #[serde(default)]
     pub snapshot_digest: String,
+    /// Confirmed field manager names active when computing `snapshot_digest`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_field_managers: Vec<String>,
     /// True once remediation fencing/scrubbing has begun for this assay.
     #[serde(default)]
     pub remediating: bool,
@@ -894,6 +904,10 @@ impl AssaySummary {
 /// Standard Kubernetes `meta/v1` status condition used on [`CupelStatus`].
 pub type CupelCondition = Condition;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Observed status of a [`Cupel`].
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -917,6 +931,17 @@ pub struct CupelStatus {
     /// Consecutive times an active sandbox was invalidated due to seed input changes.
     #[serde(default)]
     pub snapshot_invalidation_count: u32,
+    /// Confirmed `metadata.managedFields[].manager` names observed from the
+    /// shadow operator inside the scratch sandbox for the current assay state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_field_managers: Vec<String>,
+    /// True when the latest discovery pass skipped wildcard (`*`) RBAC rules.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discovery_has_wildcard_rbac: bool,
+    /// True when the latest discovery pass encountered custom resource RBAC rules
+    /// without `served_versions` or explicit GVR versions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discovery_has_unversioned_crd: bool,
     /// Result of the most recently finished assay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assay: Option<AssaySummary>,
@@ -1123,5 +1148,64 @@ status:
         let cupel: Cupel = serde_yaml_ng::from_str(yaml).expect("runtime types tolerate skew");
         assert!(cupel.validate().is_ok());
         assert_eq!(cupel.spec.target_ref.name, "op");
+    }
+
+    #[test]
+    fn inconclusive_and_status_discovery_fields_serialize_and_appear_in_crd_schema() {
+        let crd = Cupel::crd();
+        let schema_json = serde_json::to_string(&crd).expect("CRD JSON serializes cleanly");
+        assert!(schema_json.contains("Inconclusive"));
+        assert!(schema_json.contains("observedFieldManagers"));
+        assert!(schema_json.contains("discoveryHasWildcardRbac"));
+        assert!(schema_json.contains("discoveryHasUnversionedCrd"));
+        assert!(schema_json.contains("confirmedFieldManagers"));
+
+        let default_status = CupelStatus::default();
+        let default_val = serde_json::to_value(&default_status).expect("serialize default");
+        let default_obj = default_val.as_object().expect("object");
+        assert!(!default_obj.contains_key("observedFieldManagers"));
+        assert!(!default_obj.contains_key("discoveryHasWildcardRbac"));
+        assert!(!default_obj.contains_key("discoveryHasUnversionedCrd"));
+
+        let populated = CupelStatus {
+            phase: CupelPhase::Inconclusive,
+            observed_field_managers: vec!["manager".into()],
+            discovery_has_wildcard_rbac: true,
+            discovery_has_unversioned_crd: true,
+            active_assay: Some(ActiveAssayStatus {
+                assay_id: "id-1".into(),
+                run_seq: 1,
+                sandbox_namespace: "cupeler-assay-id-1".into(),
+                started_generation: 1,
+                target_uid: "u1".into(),
+                target_generation: 1,
+                snapshot_digest: "digest".into(),
+                confirmed_field_managers: vec!["manager".into()],
+                remediating: false,
+            }),
+            last_assay: Some(AssaySummary::new(
+                "id-1",
+                1,
+                AssayVerdict::Inconclusive,
+                None,
+                Some(RemediationActionKind::None),
+                Vec::new(),
+                None,
+            )),
+            ..CupelStatus::default()
+        };
+        let encoded = serde_json::to_value(&populated).expect("serialize populated");
+        assert_eq!(
+            encoded["observedFieldManagers"],
+            serde_json::json!(["manager"])
+        );
+        assert_eq!(encoded["discoveryHasWildcardRbac"], serde_json::json!(true));
+        assert_eq!(
+            encoded["discoveryHasUnversionedCrd"],
+            serde_json::json!(true)
+        );
+        let roundtrip: CupelStatus =
+            serde_json::from_value(encoded).expect("deserialize populated");
+        assert_eq!(roundtrip, populated);
     }
 }

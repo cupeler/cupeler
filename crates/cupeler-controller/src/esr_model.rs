@@ -54,6 +54,7 @@ enum StickyScrubFault {
 enum UserAction {
     CreateAudit,
     CreateRemediate,
+    SwitchToAudit,
     SwitchToRemediate,
     InjectInvalidSpec,
     RetargetMissingDeployment,
@@ -69,6 +70,7 @@ enum Step {
     WatchCupel,
     ReconcileCupel,
     SandboxAdvance,
+    DrainFencedPods,
     TimerRequeue,
 }
 
@@ -77,7 +79,10 @@ impl Step {
         match self {
             Self::User(_) | Self::InjectNextWriteFault | Self::ControllerRestart => EdgeKind::User,
             Self::TimerRequeue => EdgeKind::SystemTimer,
-            Self::WatchCupel | Self::ReconcileCupel | Self::SandboxAdvance => EdgeKind::System,
+            Self::WatchCupel
+            | Self::ReconcileCupel
+            | Self::SandboxAdvance
+            | Self::DrainFencedPods => EdgeKind::System,
         }
     }
 }
@@ -555,6 +560,7 @@ impl Sim {
             w.uid.hash(&mut h);
             w.replicas.hash(&mut h);
             w.fence_drain_pending.hash(&mut h);
+            w.terminating_replicas.hash(&mut h);
             w.write_war_active.hash(&mut h);
             w.rollout_pending.hash(&mut h);
             w.annotations.hash(&mut h);
@@ -749,6 +755,10 @@ impl Sim {
             for &action in &self.allowed_actions {
                 let valid = match action {
                     UserAction::CreateAudit | UserAction::CreateRemediate => live.is_none(),
+                    UserAction::SwitchToAudit => live.is_some_and(|c| {
+                        c.metadata.deletion_timestamp.is_none()
+                            && c.spec.mode == AssayMode::Remediate
+                    }),
                     UserAction::SwitchToRemediate => live.is_some_and(|c| {
                         c.metadata.deletion_timestamp.is_none() && c.spec.mode == AssayMode::Audit
                     }),
@@ -799,11 +809,19 @@ impl Sim {
         if self.sandboxes.inner.entries.values().any(|e| e.settling) {
             steps.push(Step::SandboxAdvance);
         }
+        let has_draining_pods = self.cluster.inner.workloads.values().any(|w| {
+            w.replicas == 0
+                && (w.fence_drain_pending || w.terminating_replicas.is_some_and(|t| t > 0))
+        });
+        if has_draining_pods {
+            steps.push(Step::DrainFencedPods);
+        }
 
         // Timed requeues come due only when no non-timer system step is ready.
         let non_timer_ready = !self.cluster.inner.watch_queue.is_empty()
             || self.controller.queued
-            || self.sandboxes.inner.entries.values().any(|e| e.settling);
+            || self.sandboxes.inner.entries.values().any(|e| e.settling)
+            || has_draining_pods;
         if !non_timer_ready && self.controller.timer_pending.is_some() {
             steps.push(Step::TimerRequeue);
         }
@@ -825,6 +843,11 @@ impl Sim {
                         self.cluster
                             .inner
                             .upsert_cupel(make_cupel(AssayMode::Remediate));
+                    }
+                    UserAction::SwitchToAudit => {
+                        self.cluster
+                            .inner
+                            .upsert_cupel(make_cupel(AssayMode::Audit));
                     }
                     UserAction::SwitchToRemediate => {
                         self.cluster
@@ -909,6 +932,15 @@ impl Sim {
                 self.sandboxes.inner.advance_all();
                 self.controller.queued = true;
             }
+            Step::DrainFencedPods => {
+                for w in self.cluster.inner.workloads.values_mut() {
+                    if w.replicas == 0 {
+                        w.fence_drain_pending = false;
+                        w.terminating_replicas = None;
+                    }
+                }
+                self.controller.queued = true;
+            }
             Step::TimerRequeue => {
                 let _due_hint = self.controller.timer_pending.take();
                 if let Some(c) = self
@@ -952,6 +984,7 @@ impl Sim {
             w.annotations.remove(FENCE_PLAN_ANNOTATION);
             w.annotations.remove(DEFAULT_PAUSE_ANNOTATION);
             w.fence_drain_pending = false;
+            w.terminating_replicas = None;
             w.replicas = fresh.initial_replicas;
         }
         fresh.cluster.inner.enqueue_initial_list();
@@ -1088,10 +1121,12 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
                         "v1".into(),
                     ),
                 ]),
+                ..Default::default()
             },
             uid: "deploy-uid-1".into(),
             replicas: initial_replicas,
             fence_drain_pending: false,
+            terminating_replicas: None,
             annotations: BTreeMap::new(),
             template_annotations: BTreeMap::new(),
             write_war_active,
@@ -1777,13 +1812,78 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
             initial_replicas: 3,
             user_budget: 3,
             restart_budget: 1,
-            fault_budget: 0,
+            fault_budget: 1,
         },
-        20_000,
+        25_000,
     );
     assert!(
         war_report.violations.is_empty(),
         "ESR violations for circuit-broken retarget/invalid: {:#?}",
         war_report.violations
+    );
+}
+
+#[test]
+fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    let mut cluster = base_cluster_with(false, 3);
+    cluster
+        .inner
+        .workloads
+        .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
+        .expect("w")
+        .fence_drain_pending = true;
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr, "infra", "leaked"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "leaked",
+                "namespace": "infra",
+                "uid": "svc-leaked-drain-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "deleted-gw-uid",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP"}
+        }),
+    ));
+
+    let report = explore(
+        Sim {
+            cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateRemediate,
+                UserAction::SwitchToAudit,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 3,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+        },
+        20_000,
+    );
+    assert!(
+        report.violations.is_empty(),
+        "ESR violations during mid-drain mode switch: {:#?}",
+        report.violations
     );
 }
