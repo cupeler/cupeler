@@ -7,9 +7,47 @@ use cupeler_types::{CupelSpec, DivergenceKind, ObjectKey, ResourceDivergence};
 
 use crate::canonical::canonicalize_child_object_for_target;
 use crate::discovery::DiscoveredFootprint;
-use crate::ownership::{StatusOwnership, get_path, is_noise_gvr, is_protected_identity_path};
+use crate::ownership::{
+    StatusOwnership, get_managed_path, is_noise_gvr, is_protected_identity_path,
+};
 use crate::sanitize::SanitizedSeed;
-use crate::snapshot::{ClusterSnapshot, StoredObject};
+use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
+
+fn managed_path_matches_ignore_prefix(path: &[FieldPathSegment], rule_path: &[String]) -> bool {
+    if rule_path.is_empty() {
+        return false;
+    }
+    let mut pi = 0usize;
+    let mut ri = 0usize;
+    while ri < rule_path.len() {
+        let Some(seg) = path.get(pi) else {
+            return false;
+        };
+        let rule_seg = &rule_path[ri];
+        if let Some(parsed) = FieldPathSegment::parse_fields_v1_key(rule_seg)
+            && matches!(parsed, FieldPathSegment::ListKey(_))
+        {
+            if seg == &parsed {
+                pi += 1;
+                ri += 1;
+            } else {
+                return false;
+            }
+        } else {
+            match seg {
+                FieldPathSegment::Field(name) if name == rule_seg => {
+                    pi += 1;
+                    ri += 1;
+                }
+                FieldPathSegment::ListKey(_) => {
+                    pi += 1;
+                }
+                FieldPathSegment::Field(_) => return false,
+            }
+        }
+    }
+    true
+}
 
 fn is_observable_child(
     key: &ObjectKey,
@@ -114,7 +152,7 @@ pub fn diff_observables(
     }
 
     // 1b. Compare target-owned non-status fields on surviving co-managed objects
-    //     (e.g., labels/annotations patched onto a ReplicaSet-owned Pod).
+    //     (e.g., labels/annotations or sidecar fields patched onto a ReplicaSet-owned Pod).
     let all_non_child_keys: BTreeSet<ObjectKey> = prod
         .objects
         .keys()
@@ -125,7 +163,7 @@ pub fn diff_observables(
     let check_comanaged_mgrs =
         footprint.has_confirmed_managers() || !footprint.target_managers.is_empty();
     for key in &all_non_child_keys {
-        let mut paths: BTreeSet<Vec<String>> = seed
+        let mut paths: BTreeSet<Vec<FieldPathSegment>> = seed
             .comanaged_field_paths
             .get(key)
             .cloned()
@@ -144,14 +182,13 @@ pub fn diff_observables(
         paths.retain(|path| {
             !spec.diff.ignore_paths.iter().any(|rule| {
                 rule.gvr.as_ref().is_none_or(|g| g == &key.gvr)
-                    && !rule.path.is_empty()
-                    && path.starts_with(&rule.path)
+                    && managed_path_matches_ignore_prefix(path, &rule.path)
             })
         });
         if !paths.is_empty()
             && paths.iter().any(|path| {
-                prod.get(key).and_then(|o| get_path(&o.raw, path))
-                    != shadow.get(key).and_then(|o| get_path(&o.raw, path))
+                prod.get(key).and_then(|o| get_managed_path(&o.raw, path))
+                    != shadow.get(key).and_then(|o| get_managed_path(&o.raw, path))
             })
         {
             divergences.push(ResourceDivergence {
@@ -866,6 +903,150 @@ mod tests {
                     "managedFields": [
                         {"manager": "kube-controller-manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:pod-template-hash": {}}}}},
                         {"manager": "manager", "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}}
+                    ]
+                }
+            }),
+        ));
+        assert!(diff_observables(&prod, &shadow_matched, &seed, &footprint, &spec).is_empty());
+    }
+
+    #[test]
+    fn comanaged_sidecar_container_image_converges_and_detects_drift() {
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let pod_key = ObjectKey::namespaced(pod_gvr, "apps", "web-dep-pod");
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            ObjectKey::namespaced(rs_gvr, "apps", "web-dep-rs"),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {"name": "web-dep-rs", "namespace": "apps", "uid": "rs-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}],
+                    "managedFields": [
+                        {
+                            "manager": "kube-controller-manager",
+                            "fieldsV1": {
+                                "f:spec": {
+                                    "f:containers": {
+                                        ".": {},
+                                        "k:{\"name\":\"app\"}": {".": {}, "f:image": {}, "f:name": {}}
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "manager": "manager",
+                            "fieldsV1": {
+                                "f:spec": {
+                                    "f:containers": {
+                                        ".": {},
+                                        "k:{\"name\":\"sidecar\"}": {".": {}, "f:image": {}}
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                },
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:v2", "args": ["--proxy"]}
+                    ]
+                }
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-controller-manager".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-controller-manager".into(),
+            container_name: "manager".into(),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["replicasets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["pods".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "patch".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut spec = base_spec();
+        let mut footprint = crate::discovery::discover_footprint(&target, &spec);
+        footprint.add_confirmed_managers(["manager"]);
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        assert!(seed.objects.contains_key(&pod_key));
+        let seed_containers = seed.objects[&pod_key]
+            .raw
+            .pointer("/spec/containers")
+            .and_then(serde_json::Value::as_array)
+            .expect("containers");
+        assert_eq!(seed_containers.len(), 2);
+        assert_eq!(seed_containers[0]["image"], "app:v1");
+        assert_eq!(seed_containers[1]["name"], "sidecar");
+        assert_eq!(seed_containers[1]["args"], json!(["--proxy"]));
+        assert!(seed_containers[1].get("image").is_none());
+
+        // Missing or wrong sidecar image reports SpecMismatch.
+        let shadow_missing = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        let divs = diff_observables(&prod, &shadow_missing, &seed, &footprint, &spec);
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].kind, DivergenceKind::SpecMismatch);
+
+        // ignorePaths covering `spec.containers.image` suppresses that mismatch cleanly.
+        spec.diff.ignore_paths.push(IgnorePathRule {
+            gvr: Some(GvrSelector::core("v1", "pods")),
+            path: vec!["spec".into(), "containers".into(), "image".into()],
+        });
+        assert!(diff_observables(&prod, &shadow_missing, &seed, &footprint, &spec).is_empty());
+        spec.diff.ignore_paths.clear();
+
+        // When shadow re-injects sidecar.image = "sidecar:v2", diff converges cleanly.
+        let mut shadow_matched = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        shadow_matched.insert(StoredObject::new(
+            pod_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}]
+                },
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:v2", "args": ["--proxy"]}
                     ]
                 }
             }),

@@ -6,6 +6,108 @@ use cupeler_types::ObjectKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Scalar value inside a Kubernetes `FieldsV1` associative list key (`k:{...}`).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ListKeyScalar {
+    /// JSON string value (for example `"name": "sidecar"`).
+    String(String),
+    /// Signed integer value (for example `"containerPort": 8080`).
+    Int(i64),
+    /// Unsigned integer value.
+    Uint(u64),
+    /// Boolean value.
+    Bool(bool),
+}
+
+impl ListKeyScalar {
+    /// Parses a scalar JSON key attribute value from a `FieldsV1` `k:{...}` selector.
+    #[must_use]
+    pub fn from_json(v: &Value) -> Option<Self> {
+        if let Some(s) = v.as_str() {
+            return Some(Self::String(s.to_string()));
+        }
+        if let Some(n) = v.as_i64() {
+            return Some(Self::Int(n));
+        }
+        if let Some(n) = v.as_u64() {
+            return Some(Self::Uint(n));
+        }
+        v.as_bool().map(Self::Bool)
+    }
+
+    /// Returns `true` if `v` matches this scalar key attribute value.
+    #[must_use]
+    pub fn matches_json(&self, v: &Value) -> bool {
+        match self {
+            Self::String(s) => v.as_str() == Some(s.as_str()),
+            Self::Int(n) => v.as_i64() == Some(*n),
+            Self::Uint(n) => v.as_u64() == Some(*n),
+            Self::Bool(b) => v.as_bool() == Some(*b),
+        }
+    }
+}
+
+/// Segment in a `FieldsV1` object path supporting map/struct fields (`f:`)
+/// and associative keyed list elements (`k:{...}`).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldPathSegment {
+    /// Map or struct field (`f:<name>`).
+    Field(String),
+    /// Associative list item selector (`k:{"name":"sidecar"}`).
+    ListKey(BTreeMap<String, ListKeyScalar>),
+}
+
+impl FieldPathSegment {
+    /// Constructs a field segment (`f:<name>`).
+    #[must_use]
+    pub fn field(name: impl Into<String>) -> Self {
+        Self::Field(name.into())
+    }
+
+    /// Returns the field name if this segment is a [`FieldPathSegment::Field`].
+    #[must_use]
+    pub fn as_field(&self) -> Option<&str> {
+        match self {
+            Self::Field(name) => Some(name.as_str()),
+            Self::ListKey(_) => None,
+        }
+    }
+
+    /// Parses a Kubernetes `FieldsV1` selector key (`f:...` or `k:{...}`).
+    ///
+    /// Unsupported selectors (such as `v:...` set-values or `i:...` positional
+    /// indices) return `None` so callers never widen ownership to an entire list.
+    #[must_use]
+    pub fn parse_fields_v1_key(key: &str) -> Option<Self> {
+        if let Some(field) = key.strip_prefix("f:") {
+            return Some(Self::Field(field.to_string()));
+        }
+        if let Some(raw_json) = key.strip_prefix("k:") {
+            let map = serde_json::from_str::<serde_json::Map<String, Value>>(raw_json).ok()?;
+            if map.is_empty() {
+                return None;
+            }
+            let mut keys = BTreeMap::new();
+            for (k, v) in map {
+                let scalar = ListKeyScalar::from_json(&v)?;
+                keys.insert(k, scalar);
+            }
+            return Some(Self::ListKey(keys));
+        }
+        None
+    }
+
+    /// Returns `true` when `item` is a JSON object whose fields match all key
+    /// attributes in `keys`.
+    #[must_use]
+    pub fn matches_list_item(keys: &BTreeMap<String, ListKeyScalar>, item: &Value) -> bool {
+        item.as_object().is_some_and(|obj| {
+            keys.iter()
+                .all(|(k, expected)| obj.get(k).is_some_and(|v| expected.matches_json(v)))
+        })
+    }
+}
+
 /// Extracted summary of a Kubernetes `metadata.ownerReferences` entry.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -172,11 +274,11 @@ impl StoredObject {
         out
     }
 
-    /// Extracts `(manager, json_path)` pairs for non-status fields owned in
+    /// Extracts `(manager, path)` pairs for non-status fields owned in
     /// `metadata.managedFields[].fieldsV1`, preserving dots inside label or
-    /// annotation keys as single path segments.
+    /// annotation keys and keyed associative list items (`k:{...}`).
     #[must_use]
-    pub fn managed_non_status_field_paths(&self) -> Vec<(String, Vec<String>)> {
+    pub fn managed_non_status_field_paths(&self) -> Vec<(String, Vec<FieldPathSegment>)> {
         let mut out = Vec::new();
         let Some(entries) = self
             .raw
@@ -279,11 +381,11 @@ fn collect_fields_v1(
 }
 
 fn collect_non_status_segments(
-    prefix: &mut Vec<String>,
+    prefix: &mut Vec<FieldPathSegment>,
     map: &serde_json::Map<String, Value>,
     mgr: &str,
     depth: usize,
-    out: &mut Vec<(String, Vec<String>)>,
+    out: &mut Vec<(String, Vec<FieldPathSegment>)>,
 ) {
     for (k, v) in map {
         if k == "." {
@@ -292,14 +394,14 @@ fn collect_non_status_segments(
         if depth == 0 && k == "f:status" {
             continue;
         }
-        let Some(seg) = k.strip_prefix("f:") else {
+        let Some(seg) = FieldPathSegment::parse_fields_v1_key(k) else {
             continue;
         };
-        prefix.push(seg.to_string());
-        let has_child_fields = v
+        prefix.push(seg);
+        let has_child_selectors = v
             .as_object()
-            .is_some_and(|sub| sub.keys().any(|ck| ck.starts_with("f:")));
-        if has_child_fields {
+            .is_some_and(|sub| sub.keys().any(|ck| ck != "."));
+        if has_child_selectors {
             if let Some(sub) = v.as_object() {
                 collect_non_status_segments(prefix, sub, mgr, depth + 1, out);
             }
@@ -508,8 +610,23 @@ mod tests {
                         {
                             "manager": "op-a",
                             "fieldsV1": {
-                                "f:spec": {"f:type": {}},
-                                "f:metadata": {"f:labels": {"f:app.kubernetes.io/role": {}}},
+                                "f:spec": {
+                                    "f:type": {},
+                                    "f:containers": {
+                                        ".": {},
+                                        "k:{\"name\":\"sidecar\"}": {
+                                            ".": {},
+                                            "f:image": {}
+                                        }
+                                    }
+                                },
+                                "f:metadata": {
+                                    "f:labels": {"f:app.kubernetes.io/role": {}},
+                                    "f:finalizers": {
+                                        ".": {},
+                                        "v:\"op.io/finalizer\"": {}
+                                    }
+                                },
                                 "f:status": {".": {}}
                             }
                         },
@@ -539,20 +656,42 @@ mod tests {
         let non_status_paths = obj.managed_non_status_field_paths();
         assert!(non_status_paths.contains(&(
             "op-a".to_string(),
-            vec!["spec".to_string(), "type".to_string()]
+            vec![
+                FieldPathSegment::field("spec"),
+                FieldPathSegment::field("type"),
+            ]
         )));
         assert!(non_status_paths.contains(&(
             "op-a".to_string(),
             vec![
-                "metadata".to_string(),
-                "labels".to_string(),
-                "app.kubernetes.io/role".to_string(),
+                FieldPathSegment::field("metadata"),
+                FieldPathSegment::field("labels"),
+                FieldPathSegment::field("app.kubernetes.io/role"),
             ]
         )));
-        assert!(
-            !non_status_paths
-                .iter()
-                .any(|(m, p)| m == "op-status" || p.first().map(String::as_str) == Some("status"))
-        );
+        assert!(non_status_paths.contains(&(
+            "op-a".to_string(),
+            vec![
+                FieldPathSegment::field("spec"),
+                FieldPathSegment::field("containers"),
+                FieldPathSegment::ListKey(BTreeMap::from([(
+                    "name".to_string(),
+                    ListKeyScalar::String("sidecar".to_string()),
+                )])),
+                FieldPathSegment::field("image"),
+            ]
+        )));
+        assert!(!non_status_paths.iter().any(|(_, p)| {
+            p == &vec![
+                FieldPathSegment::field("spec"),
+                FieldPathSegment::field("containers"),
+            ] || p
+                == &vec![
+                    FieldPathSegment::field("metadata"),
+                    FieldPathSegment::field("finalizers"),
+                ]
+        }));
+        assert!(!non_status_paths.iter().any(|(m, p)| m == "op-status"
+            || p.first().and_then(FieldPathSegment::as_field) == Some("status")));
     }
 }

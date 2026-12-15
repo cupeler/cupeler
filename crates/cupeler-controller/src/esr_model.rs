@@ -563,6 +563,7 @@ impl Sim {
             w.terminating_replicas.hash(&mut h);
             w.write_war_active.hash(&mut h);
             w.rollout_pending.hash(&mut h);
+            w.surge_replicas.hash(&mut h);
             w.annotations.hash(&mut h);
             // Only preserve whether a restart was requested, not transient assay id strings
             w.template_annotations
@@ -1132,6 +1133,7 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
             write_war_active,
             contested_key: write_war_active.then_some(route_key),
             rollout_pending: false,
+            surge_replicas: 0,
         },
     );
     ModelClusterPort {

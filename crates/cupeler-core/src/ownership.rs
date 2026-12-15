@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::canonical::canonicalize_status;
 use crate::discovery::DiscoveredFootprint;
 use crate::sanitize::{SanitizedSeed, apply_status_strip_rule};
-use crate::snapshot::{ClusterSnapshot, StoredObject};
+use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
 
 /// Returns the canonical `coordination.k8s.io/v1` `leases` [`GvrSelector`].
 #[must_use]
@@ -124,11 +124,11 @@ fn is_builtin_subcontroller_edge(
 /// Returns `true` for object identity/status paths that must never be stripped
 /// or compared as mutable target-owned non-status co-managed fields.
 #[must_use]
-pub fn is_protected_identity_path(path: &[String]) -> bool {
-    match path.first().map(String::as_str) {
+pub fn is_protected_identity_path(path: &[FieldPathSegment]) -> bool {
+    match path.first().and_then(FieldPathSegment::as_field) {
         Some("apiVersion" | "kind" | "status") => true,
         Some("metadata") => matches!(
-            path.get(1).map(String::as_str),
+            path.get(1).and_then(FieldPathSegment::as_field),
             Some(
                 "name"
                     | "namespace"
@@ -145,6 +145,24 @@ pub fn is_protected_identity_path(path: &[String]) -> bool {
         ),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ManagedFieldIdentity<'a> {
+    manager: &'a str,
+    operation: Option<&'a str>,
+    api_version: Option<&'a str>,
+    subresource: Option<&'a str>,
+}
+
+fn managed_field_identity(entry: &Value) -> Option<ManagedFieldIdentity<'_>> {
+    let manager = entry.get("manager").and_then(Value::as_str)?;
+    Some(ManagedFieldIdentity {
+        manager,
+        operation: entry.get("operation").and_then(Value::as_str),
+        api_version: entry.get("apiVersion").and_then(Value::as_str),
+        subresource: entry.get("subresource").and_then(Value::as_str),
+    })
 }
 
 /// Learns SSA/REST field manager names written by the shadow operator inside
@@ -181,12 +199,30 @@ pub fn learn_shadow_field_managers(
             .pointer("/metadata/managedFields")
             .and_then(Value::as_array)
             .unwrap_or(&empty);
+        if shadow_entries.is_empty() {
+            continue;
+        }
+
+        let mut seed_index: Option<BTreeMap<ManagedFieldIdentity<'_>, Vec<&Value>>> = None;
         for entry in shadow_entries {
-            if !seed_entries.contains(entry)
-                && let Some(mgr) = entry.get("manager").and_then(Value::as_str)
-                && !is_reserved(mgr)
-            {
-                learned.insert(mgr.to_string());
+            let Some(id) = managed_field_identity(entry) else {
+                continue;
+            };
+            if is_reserved(id.manager) || learned.contains(id.manager) {
+                continue;
+            }
+            let index = seed_index.get_or_insert_with(|| {
+                let mut by_id: BTreeMap<ManagedFieldIdentity<'_>, Vec<&Value>> = BTreeMap::new();
+                for seed_entry in seed_entries {
+                    if let Some(seed_id) = managed_field_identity(seed_entry) {
+                        by_id.entry(seed_id).or_default().push(seed_entry);
+                    }
+                }
+                by_id
+            });
+            let unchanged = index.get(&id).is_some_and(|bucket| bucket.contains(&entry));
+            if !unchanged {
+                learned.insert(id.manager.to_string());
             }
         }
     }
@@ -296,6 +332,26 @@ pub fn get_path<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
     let mut cur = v;
     for seg in path {
         cur = cur.get(seg.as_str())?;
+    }
+    Some(cur)
+}
+
+/// Walks a `FieldsV1` path supporting object fields and keyed list elements (`k:{...}`).
+#[must_use]
+pub fn get_managed_path<'a>(v: &'a Value, path: &[FieldPathSegment]) -> Option<&'a Value> {
+    let mut cur = v;
+    for seg in path {
+        match seg {
+            FieldPathSegment::Field(name) => {
+                cur = cur.get(name.as_str())?;
+            }
+            FieldPathSegment::ListKey(keys) => {
+                let arr = cur.as_array()?;
+                cur = arr
+                    .iter()
+                    .find(|item| FieldPathSegment::matches_list_item(keys, item))?;
+            }
+        }
     }
     Some(cur)
 }
@@ -423,5 +479,104 @@ impl StatusOwnership {
             }
         }
         diverged
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cupeler_types::{GvrSelector, ObjectKey};
+    use serde_json::json;
+
+    #[test]
+    fn learn_shadow_field_managers_indexes_entries_and_get_managed_path_walks_lists() {
+        let pod_key = ObjectKey::namespaced(GvrSelector::core("v1", "pods"), "apps", "web-0");
+        let seed_obj = StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-0",
+                    "namespace": "apps",
+                    "managedFields": [
+                        {
+                            "manager": "kube-controller-manager",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "fieldsV1": {"f:spec": {"f:nodeName": {}}}
+                        },
+                        {
+                            "manager": "partial-op",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:a": {}}}}
+                        }
+                    ]
+                },
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:v2"}
+                    ]
+                }
+            }),
+        );
+        let shadow_obj = StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-0",
+                    "namespace": "apps",
+                    "managedFields": [
+                        {
+                            "manager": "kube-controller-manager",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "fieldsV1": {"f:spec": {"f:nodeName": {}}}
+                        },
+                        {
+                            "manager": "partial-op",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:a": {}, "f:b": {}}}}
+                        },
+                        {
+                            "manager": "manager",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsV1": {"f:metadata": {"f:annotations": {"f:x": {}}}}
+                        }
+                    ]
+                }
+            }),
+        );
+
+        let mut seed = SanitizedSeed::default();
+        seed.objects.insert(pod_key.clone(), seed_obj.clone());
+        let mut shadow = ClusterSnapshot::default();
+        shadow.insert(shadow_obj);
+
+        let learned = learn_shadow_field_managers(&seed, &shadow);
+        assert_eq!(
+            learned,
+            BTreeSet::from(["partial-op".to_string(), "manager".to_string()])
+        );
+
+        let path = vec![
+            FieldPathSegment::field("spec"),
+            FieldPathSegment::field("containers"),
+            FieldPathSegment::ListKey(BTreeMap::from([(
+                "name".into(),
+                crate::snapshot::ListKeyScalar::String("sidecar".into()),
+            )])),
+            FieldPathSegment::field("image"),
+        ];
+        assert_eq!(
+            get_managed_path(&seed_obj.raw, &path),
+            Some(&json!("sidecar:v2"))
+        );
     }
 }

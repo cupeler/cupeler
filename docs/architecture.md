@@ -89,7 +89,10 @@ flowchart TD
      names work without manual hints), plus `spec.discovery.extraChildSelectors`.
    - Preserve surviving co-managed objects (such as a ReplicaSet `Pod` patched
      by the target operator) while stripping and comparing only the target-owned
-     non-status field paths (`comanaged_field_paths` / `SpecMismatch`).
+     non-status field paths (`comanaged_field_paths` / `SpecMismatch`), including
+     keyed associative list elements (`k:{"name":...}` -> `f:...`) without
+     clobbering sibling elements and without flattening unsupported selectors
+     (`v:...` / `i:...`) to parent objects.
    - Preserve `recoveryEvidence` objects as metadata shells (`uid`,
      `ownerReferences`, labels, annotations) with `.spec` and `.status` removed
      when a controller intentionally relies on durable existence across cold
@@ -115,7 +118,8 @@ flowchart TD
    `ShadowTimedOut` if `maxSettleTimeoutSeconds` is exceeded, or
    `CupelPhase::Inconclusive` / `SandboxFailed` on sandbox crashes or missing
    seed namespaces). Learn concrete `metadata.managedFields[].manager` names
-   written inside the sandbox (`learn_shadow_field_managers` ->
+   written inside the sandbox (`learn_shadow_field_managers` via indexed
+   `(manager, operation, apiVersion, subresource)` seed lookups ->
    `status.observedFieldManagers`), triggering a 1-pass `RefiningFieldManagers`
    re-seed if newly confirmed managers change the sanitized seed. Re-verify
    target `UID`, `generation`, rollout completion, and `SanitizedSeed::digest()`
@@ -136,10 +140,17 @@ flowchart TD
      by the target `ServiceAccount`'s RBAC (and verified pre-fence before any
      scale-down); every delete/strip enforces target-SA impersonation,
      `uid`/`resourceVersion` preconditions, and `remediation.maxScrubOps`.
+     Fences (`cupeler.org/fenced-by`) and circuit breakers
+     (`cupeler.org/circuit-broken-by`) enforce atomic mutual exclusion over
+     target ownership so concurrent sibling `Cupel`s wait cleanly for release and
+     reassess rather than mixing control annotations or clobbering
+     `pre-fence-replicas`.
    - *In-memory / missed-event drift* (prod lacks objects or status that a
      clean start creates): `BounceTargetPods`, followed by waiting for rollout
-     completion (`observedGeneration`, `updatedReplicas`, `availableReplicas`) and
-     a fresh `prodQuietPeriodSeconds` window before re-assaying.
+     completion (`observedGeneration >= generation`, `status.replicas ==
+     spec.replicas` so surge pods finish scaling down, `updatedReplicas`, and
+     `availableReplicas`) and a fresh `prodQuietPeriodSeconds` window before
+     re-assaying.
    - *Leftover `.status` or orphaned child objects* (prod retains state that a
      clean start omits or mismatches): strict 2-phase ordering—write
      `Remediating` + `ActiveTargetLock` and **FenceTarget** (pause annotation /

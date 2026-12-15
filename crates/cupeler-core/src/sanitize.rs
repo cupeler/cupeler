@@ -14,7 +14,7 @@ use crate::ownership::{
     ChildOwnership, StatusOwnership, classify_child_ownership, is_namespace_gvr, is_noise_gvr,
     is_protected_identity_path, lease_gvr, matches_child_selector,
 };
-use crate::snapshot::{ClusterSnapshot, StoredObject};
+use crate::snapshot::{ClusterSnapshot, FieldPathSegment, ListKeyScalar, StoredObject};
 
 /// Sanitized seed snapshot ready for direct storage pre-seeding (`kine`) and
 /// shadow run execution.
@@ -34,7 +34,7 @@ pub struct SanitizedSeed {
     /// Non-status JSON field paths owned by the target operator on surviving
     /// co-managed objects (stripped before seeding so clean-start reproduction
     /// can be verified without misclassifying built-in controller objects as children).
-    pub comanaged_field_paths: BTreeMap<ObjectKey, BTreeSet<Vec<String>>>,
+    pub comanaged_field_paths: BTreeMap<ObjectKey, BTreeSet<Vec<FieldPathSegment>>>,
 }
 
 impl SanitizedSeed {
@@ -97,7 +97,36 @@ impl SanitizedSeed {
             for path in paths {
                 feed(&(path.len() as u64).to_le_bytes());
                 for seg in path {
-                    feed(seg.as_bytes());
+                    match seg {
+                        FieldPathSegment::Field(name) => {
+                            feed(&[1]);
+                            feed(name.as_bytes());
+                        }
+                        FieldPathSegment::ListKey(keys) => {
+                            feed(&[2]);
+                            feed(&(keys.len() as u64).to_le_bytes());
+                            for (k, val) in keys {
+                                feed(k.as_bytes());
+                                match val {
+                                    ListKeyScalar::String(s) => {
+                                        feed(&[1]);
+                                        feed(s.as_bytes());
+                                    }
+                                    ListKeyScalar::Int(n) => {
+                                        feed(&[2]);
+                                        feed(&n.to_le_bytes());
+                                    }
+                                    ListKeyScalar::Uint(n) => {
+                                        feed(&[3]);
+                                        feed(&n.to_le_bytes());
+                                    }
+                                    ListKeyScalar::Bool(b) => {
+                                        feed(&[4, u8::from(*b)]);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -304,22 +333,70 @@ fn prune_empty_status(raw: &mut Value) {
     }
 }
 
-fn remove_owned_field_path(raw: &mut Value, path: &[String]) {
-    fn inner(v: &mut Value, path: &[String]) {
+fn is_list_identity_leaf(path: &[FieldPathSegment]) -> bool {
+    let Some((FieldPathSegment::Field(leaf), prefix)) = path.split_last() else {
+        return false;
+    };
+    matches!(
+        prefix.last(),
+        Some(FieldPathSegment::ListKey(keys)) if keys.contains_key(leaf.as_str())
+    )
+}
+
+fn remove_owned_field_path(
+    raw: &mut Value,
+    path: &[FieldPathSegment],
+    allow_prune_key_only_item: bool,
+) {
+    fn inner(v: &mut Value, path: &[FieldPathSegment], allow_prune_key_only_item: bool) {
         let Some((first, rest)) = path.split_first() else {
             return;
         };
-        let Some(map) = v.as_object_mut() else {
-            return;
-        };
-        if rest.is_empty() {
-            map.remove(first.as_str());
-        } else if let Some(next) = map.get_mut(first.as_str()) {
-            inner(next, rest);
+        match first {
+            FieldPathSegment::Field(name) => {
+                let Some(map) = v.as_object_mut() else {
+                    return;
+                };
+                if rest.is_empty() {
+                    map.remove(name.as_str());
+                } else if let Some(next) = map.get_mut(name.as_str()) {
+                    inner(next, rest, allow_prune_key_only_item);
+                }
+            }
+            FieldPathSegment::ListKey(keys) => {
+                let Some(arr) = v.as_array_mut() else {
+                    return;
+                };
+                if rest.is_empty() {
+                    arr.retain(|item| !FieldPathSegment::matches_list_item(keys, item));
+                    return;
+                }
+                if rest.len() == 1
+                    && let Some(leaf) = rest[0].as_field()
+                    && keys.contains_key(leaf)
+                {
+                    if allow_prune_key_only_item {
+                        arr.retain(|item| {
+                            !(FieldPathSegment::matches_list_item(keys, item)
+                                && item
+                                    .as_object()
+                                    .is_some_and(|m| m.keys().all(|k| keys.contains_key(k))))
+                        });
+                    }
+                    return;
+                }
+                if let Some(item) = arr
+                    .iter_mut()
+                    .find(|item| FieldPathSegment::matches_list_item(keys, item))
+                {
+                    inner(item, rest, allow_prune_key_only_item);
+                }
+                arr.retain(|item| !item.as_object().is_some_and(Map::is_empty));
+            }
         }
     }
 
-    inner(raw, path);
+    inner(raw, path, allow_prune_key_only_item);
     if let Some(meta) = raw.get_mut("metadata").and_then(Value::as_object_mut) {
         for field in ["labels", "annotations"] {
             if meta
@@ -449,16 +526,30 @@ pub fn sanitize_snapshot(
                     other_paths.insert(path);
                 }
             }
+            let (mut regular_paths, mut identity_paths): (Vec<_>, Vec<_>) = target_paths
+                .into_iter()
+                .filter(|path| {
+                    !other_paths
+                        .iter()
+                        .any(|op| op.as_slice() == path.as_slice() || op.starts_with(path))
+                })
+                .partition(|path| !is_list_identity_leaf(path));
+            regular_paths.append(&mut identity_paths);
+
             let mut stripped_any = false;
-            for path in target_paths {
-                if !other_paths.contains(&path) {
-                    remove_owned_field_path(&mut clean.raw, &path);
-                    seed.comanaged_field_paths
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(path);
-                    stripped_any = true;
-                }
+            for path in regular_paths {
+                let allow_prune_key_only_item = if is_list_identity_leaf(&path) {
+                    let item_prefix = &path[..path.len() - 1];
+                    !other_paths.iter().any(|op| op.starts_with(item_prefix))
+                } else {
+                    false
+                };
+                remove_owned_field_path(&mut clean.raw, &path, allow_prune_key_only_item);
+                seed.comanaged_field_paths
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(path);
+                stripped_any = true;
             }
             if stripped_any {
                 prune_managed_fields_for_target(&mut clean.raw, footprint);
@@ -1353,10 +1444,134 @@ mod tests {
                 .comanaged_field_paths
                 .get(&pod_key)
                 .is_some_and(|p| p.contains(&vec![
-                    "metadata".to_string(),
-                    "labels".to_string(),
-                    "app.kubernetes.io/role".to_string()
+                    FieldPathSegment::field("metadata"),
+                    FieldPathSegment::field("labels"),
+                    FieldPathSegment::field("app.kubernetes.io/role"),
                 ]))
+        );
+    }
+
+    #[test]
+    fn comanaged_pod_sidecar_image_preserves_app_container_and_skips_unsupported_selectors() {
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let pod_key = ObjectKey::namespaced(pod_gvr, "apps", "web-dep-pod");
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            ObjectKey::namespaced(rs_gvr, "apps", "web-dep-rs"),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {"name": "web-dep-rs", "namespace": "apps", "uid": "rs-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "finalizers": ["kubernetes", "op.io/fin"],
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "ReplicaSet",
+                        "name": "web-dep-rs",
+                        "uid": "rs-1",
+                        "controller": true
+                    }],
+                    "managedFields": [
+                        {
+                            "manager": "kube-controller-manager",
+                            "fieldsV1": {
+                                "f:spec": {
+                                    "f:containers": {
+                                        ".": {},
+                                        "k:{\"name\":\"app\"}": {".": {}, "f:image": {}, "f:name": {}}
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "manager": "manager",
+                            "fieldsV1": {
+                                "f:spec": {
+                                    "f:containers": {
+                                        ".": {},
+                                        "k:{\"name\":\"sidecar\"}": {".": {}, "f:image": {}}
+                                    }
+                                },
+                                "f:metadata": {
+                                    "f:finalizers": {
+                                        ".": {},
+                                        "v:\"op.io/fin\"": {}
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                },
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:v2", "args": ["--proxy"]}
+                    ]
+                }
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-controller-manager".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-controller-manager".into(),
+            container_name: "manager".into(),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["replicasets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["pods".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "patch".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut spec = test_spec();
+        spec.status_strip.clear();
+        let mut fp = crate::discovery::discover_footprint(&target, &spec);
+        fp.add_confirmed_managers(["manager"]);
+
+        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps");
+        assert!(!seed.stripped_children.contains(&pod_key));
+        let clean_pod = &seed.objects[&pod_key];
+        let containers = clean_pod
+            .raw
+            .pointer("/spec/containers")
+            .and_then(Value::as_array)
+            .expect("containers preserved");
+        assert_eq!(containers.len(), 2);
+        assert_eq!(containers[0], json!({"name": "app", "image": "app:v1"}));
+        assert_eq!(
+            containers[1],
+            json!({"name": "sidecar", "args": ["--proxy"]})
+        );
+        assert_eq!(
+            clean_pod.raw.pointer("/metadata/finalizers"),
+            Some(&json!(["kubernetes", "op.io/fin"]))
         );
     }
 }

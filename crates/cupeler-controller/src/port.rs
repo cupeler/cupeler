@@ -101,12 +101,13 @@ pub struct TargetWorkloadStatus {
 }
 
 impl TargetWorkloadStatus {
-    /// Returns `true` when the latest rollout generation has reached desired replica availability.
+    /// Returns `true` when the latest rollout generation has reached exact desired replica availability (including surge scale-down).
     #[must_use]
     pub fn is_rollout_complete(&self) -> bool {
         self.observed_generation >= self.generation
-            && self.updated_replicas >= self.spec_replicas
-            && self.available_replicas >= self.spec_replicas
+            && self.status_replicas == self.spec_replicas
+            && self.updated_replicas == self.spec_replicas
+            && self.available_replicas == self.spec_replicas
     }
 
     /// Returns `true` when the scale-down generation has been observed, non-terminating
@@ -229,7 +230,9 @@ pub trait ClusterPort {
     /// on the target workload while preserving pre-fence `spec.replicas`.
     ///
     /// When `fenced_by` is `Some(owner)`, stores the durable ownership marker
-    /// `cupeler.org/fenced-by: <owner>`.
+    /// `cupeler.org/fenced-by: <owner>`. Implementations must atomically reject
+    /// (`PortError::Conflict`) when the workload is already fenced by another owner
+    /// or currently circuit-broken.
     fn apply_target_fence(
         &mut self,
         ns: &str,
@@ -268,6 +271,9 @@ pub trait ClusterPort {
 
     /// Applies the durable circuit-breaker latch (`cupeler.org/circuit-broken`)
     /// attributed to `owner` at `generation` and optionally scales replicas to `0`.
+    ///
+    /// Implementations must atomically reject (`PortError::Conflict`) when the
+    /// workload is currently fenced or circuit-broken by another owner.
     fn circuit_break_target(
         &mut self,
         ns: &str,
@@ -348,6 +354,8 @@ pub struct TargetWorkloadState {
     pub contested_key: Option<ObjectKey>,
     /// True while a rollout is still in progress (`observedGeneration < generation`).
     pub rollout_pending: bool,
+    /// Extra non-terminating replicas from an old ReplicaSet during a surge rollout.
+    pub surge_replicas: i32,
 }
 
 /// Deterministic in-memory Kubernetes API server for unit tests and MIP-0003
@@ -513,6 +521,67 @@ impl InMemoryCluster {
     }
 }
 
+fn ensure_target_control_ownership(
+    annotations: &BTreeMap<String, String>,
+    ns: &str,
+    target_name: &str,
+    requester: Option<&str>,
+    acquiring_breaker: bool,
+) -> Result<(), PortError> {
+    let fence_owner = annotations.get(FENCED_BY_ANNOTATION).map(String::as_str);
+    let has_fence = fence_owner.is_some() || annotations.contains_key(FENCE_PLAN_ANNOTATION);
+    let breaker_owner = annotations
+        .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+        .map(String::as_str);
+    let has_breaker = annotations
+        .get(CIRCUIT_BROKEN_ANNOTATION)
+        .map(String::as_str)
+        == Some("true")
+        || breaker_owner.is_some();
+
+    if !acquiring_breaker {
+        if has_breaker {
+            return Err(PortError::Conflict(format!(
+                "target {ns}/{target_name} already circuit-broken by {}",
+                breaker_owner.unwrap_or("<unknown>")
+            )));
+        }
+        if let Some(existing) = fence_owner
+            && requester != Some(existing)
+        {
+            return Err(PortError::Conflict(format!(
+                "target {ns}/{target_name} already fenced by {existing}"
+            )));
+        }
+        if has_fence && fence_owner.is_none() && requester.is_some() {
+            return Err(PortError::Conflict(format!(
+                "target {ns}/{target_name} already fenced"
+            )));
+        }
+        return Ok(());
+    }
+
+    if has_fence {
+        return Err(PortError::Conflict(format!(
+            "target {ns}/{target_name} already fenced by {}",
+            fence_owner.unwrap_or("<unknown>")
+        )));
+    }
+    if let Some(existing) = breaker_owner
+        && requester != Some(existing)
+    {
+        return Err(PortError::Conflict(format!(
+            "target {ns}/{target_name} already circuit-broken by {existing}"
+        )));
+    }
+    if has_breaker && breaker_owner.is_none() {
+        return Err(PortError::Conflict(format!(
+            "target {ns}/{target_name} already circuit-broken"
+        )));
+    }
+    Ok(())
+}
+
 impl ClusterPort for InMemoryCluster {
     fn now_secs(&self) -> u64 {
         self.now_secs
@@ -623,13 +692,15 @@ impl ClusterPort for InMemoryCluster {
             } else {
                 (1, 1, w.replicas, w.replicas)
             };
-        // Kubernetes `DeploymentStatus.replicas` counts *non-terminating* pods only;
-        // terminating pods still exist as live owned Pods (or `terminatingReplicas`).
-        let status_replicas = w.replicas;
+        // Kubernetes `DeploymentStatus.replicas` counts *non-terminating* pods only
+        // (including surging pods from an older ReplicaSet during rolling updates).
+        let status_replicas = w.replicas.saturating_add(w.surge_replicas);
         let owned_pod_objects = self.count_live_owned_pods(target_ns, &w.uid);
         let pending_flag_pods = usize::from(w.fence_drain_pending && w.replicas == 0);
         let live_owned_pods = Some(
-            usize::try_from(w.replicas.max(0)).unwrap_or(0) + owned_pod_objects + pending_flag_pods,
+            usize::try_from(status_replicas.max(0)).unwrap_or(0)
+                + owned_pod_objects
+                + pending_flag_pods,
         );
         Ok(TargetWorkloadStatus {
             uid: w.uid.clone(),
@@ -801,15 +872,7 @@ impl ClusterPort for InMemoryCluster {
         fence_plan_json: Option<&str>,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
-        if let Some(owner) = fenced_by
-            && let Some(existing_owner) = w.annotations.get(FENCED_BY_ANNOTATION)
-            && existing_owner != owner
-        {
-            return Err(PortError::Conflict(format!(
-                "target {ns}/{} already fenced by {existing_owner}",
-                target_ref.name
-            )));
-        }
+        ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, fenced_by, false)?;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
@@ -824,6 +887,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(FENCE_PLAN_ANNOTATION.into(), plan.into());
         }
         w.replicas = 0;
+        w.surge_replicas = 0;
         Ok(())
     }
 
@@ -911,14 +975,7 @@ impl ClusterPort for InMemoryCluster {
         allow_scale_zero: bool,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
-        if let Some(existing_owner) = w.annotations.get(CIRCUIT_BROKEN_BY_ANNOTATION)
-            && existing_owner != owner
-        {
-            return Err(PortError::Conflict(format!(
-                "target {ns}/{} already circuit-broken by {existing_owner}",
-                target_ref.name
-            )));
-        }
+        ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, Some(owner), true)?;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
@@ -932,6 +989,7 @@ impl ClusterPort for InMemoryCluster {
         w.annotations.insert(pause_annotation.into(), "true".into());
         if allow_scale_zero {
             w.replicas = 0;
+            w.surge_replicas = 0;
         }
         Ok(())
     }
@@ -1121,5 +1179,65 @@ mod tests {
         // terminatingReplicas == Some(0) confirms drain with live_owned_pods == None.
         st.terminating_replicas = Some(0);
         assert!(st.are_pods_terminated());
+    }
+
+    #[test]
+    fn is_rollout_complete_waits_for_surge_scale_down() {
+        let mut st = status_zero();
+        st.spec_replicas = 1;
+        st.status_replicas = 2;
+        st.updated_replicas = 1;
+        st.available_replicas = 1;
+        assert!(!st.is_rollout_complete());
+
+        st.status_replicas = 1;
+        assert!(st.is_rollout_complete());
+    }
+
+    #[test]
+    fn fence_and_circuit_breaker_enforce_mutual_exclusion() {
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            name: "op".into(),
+            namespace: None,
+        };
+        let mut cluster = InMemoryCluster::default();
+        cluster.workloads.insert(
+            ("ns".into(), "op".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo::default(),
+                uid: "u1".into(),
+                replicas: 2,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+            },
+        );
+
+        cluster
+            .apply_target_fence("ns", &target_ref, "pause", Some("ns/a"), None)
+            .expect("fence by a");
+        assert!(matches!(
+            cluster.circuit_break_target("ns", &target_ref, "pause", "ns/b", 1, true),
+            Err(PortError::Conflict(_))
+        ));
+
+        cluster
+            .unfence_and_restart_target("ns", &target_ref, "pause", Some("ns/a"), "tok1")
+            .expect("unfence a");
+
+        cluster
+            .circuit_break_target("ns", &target_ref, "pause", "ns/b", 1, true)
+            .expect("break by b");
+        assert!(matches!(
+            cluster.apply_target_fence("ns", &target_ref, "pause", Some("ns/a"), None),
+            Err(PortError::Conflict(_))
+        ));
     }
 }
