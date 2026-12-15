@@ -61,7 +61,7 @@ fn default_max_scrub_ops() -> usize {
 #[derive(
     Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema,
 )]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct GvrSelector {
     /// API group (empty string `""` for the core `v1` group).
     #[serde(default)]
@@ -170,7 +170,7 @@ impl fmt::Display for ObjectKey {
 
 /// Reference to the target controller workload being assayed.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TargetRef {
     /// Target `apiVersion` (defaults to `"apps/v1"`).
     #[serde(default = "default_target_api_version")]
@@ -197,7 +197,7 @@ pub enum AssayMode {
 
 /// Selector for unowned children or durable recovery-evidence objects.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ChildSelector {
     /// Resource type to match.
     pub gvr: GvrSelector,
@@ -223,7 +223,7 @@ pub enum StatusStripKind {
 
 /// Rule defining how controller-owned `.status` is stripped from oracle seeds.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusStripRule {
     /// Strip strategy (`WholeStatus` or `SharedSliceByField`).
     #[serde(default)]
@@ -275,7 +275,7 @@ impl StatusStripRule {
 
 /// Auto-discovery and explicit input/output/child policy.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DiscoveryPolicy {
     /// Derive candidate inputs and outputs from the target `ServiceAccount` RBAC.
     #[serde(default = "default_true")]
@@ -317,7 +317,7 @@ impl Default for DiscoveryPolicy {
 
 /// Describes an environment-owned `.status` subtree to replay onto scratch objects.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ExternalStatusRule {
     /// Target child/input resource (e.g. core `v1/services`).
     pub gvr: GvrSelector,
@@ -328,7 +328,7 @@ pub struct ExternalStatusRule {
 
 /// Policy for replaying external controller `.status` in the scratch sandbox.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplayExternalStatusPolicy {
     /// Enable external `.status` replay from prod snapshots into the sandbox.
     #[serde(default = "default_true")]
@@ -349,7 +349,7 @@ impl Default for ReplayExternalStatusPolicy {
 
 /// Overrides applied when cloning the target operator Pod into the sandbox.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PodOverrides {
     /// Explicit container name to clone from `spec.template.spec.containers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +362,10 @@ pub struct PodOverrides {
     /// other volumes and mounts are stripped by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_volume_names: Vec<String>,
+    /// Explicit `imagePullSecrets` names copied onto the shadow Pod; none are
+    /// inherited from the production Deployment by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_pull_secrets: Vec<String>,
     /// Strip `--leader-elect` / `--enable-leader-election` flags so the
     /// shadow pod reconciles immediately without waiting on Lease TTLs.
     #[serde(default = "default_true")]
@@ -383,6 +387,7 @@ impl Default for PodOverrides {
             container_name: None,
             allowed_env_names: Vec::new(),
             allowed_volume_names: Vec::new(),
+            image_pull_secrets: Vec::new(),
             strip_leader_elect_flags: true,
             extra_args: Vec::new(),
             remove_args_prefixes: Vec::new(),
@@ -393,7 +398,7 @@ impl Default for PodOverrides {
 
 /// JSON path ignored during canonical observable comparisons (e.g. webhook-injected fields).
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct IgnorePathRule {
     /// Optional resource filter (`None` applies to all resources).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,7 +409,7 @@ pub struct IgnorePathRule {
 
 /// Observable diffing customization rules.
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffPolicy {
     /// Additional object field paths ignored when comparing child observables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -416,7 +421,7 @@ pub struct DiffPolicy {
 
 /// Container images used when booting an ephemeral scratch control plane.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SandboxImages {
     /// Disposable `kube-apiserver` image.
     #[serde(default = "default_apiserver_image")]
@@ -437,7 +442,7 @@ impl Default for SandboxImages {
 
 /// Guarded auto-remediation configuration when `mode == AssayMode::Remediate`.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RemediationPolicy {
     /// Annotation placed on the target workload while fencing or circuit-breaking.
     #[serde(default = "default_pause_annotation")]
@@ -482,7 +487,7 @@ impl Default for RemediationPolicy {
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"Verdict","type":"string","jsonPath":".status.lastAssay.verdict"}"#
 )]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CupelSpec {
     /// Controller workload to assay.
     pub target_ref: TargetRef,
@@ -771,16 +776,38 @@ pub enum RemediationActionKind {
 pub struct ActiveAssayStatus {
     /// Deterministic identifier for the running assay.
     pub assay_id: String,
+    /// Monotonic `assayRunCounter` value allocated when starting this assay.
+    #[serde(default)]
+    pub run_seq: u64,
     /// Isolated namespace hosting the scratch `kube-apiserver` and shadow Pod.
     pub sandbox_namespace: String,
     /// `Cupel.metadata.generation` when this assay started.
     pub started_generation: i64,
-    /// Deterministic digest of the production snapshot used to start this assay.
+    /// Target controller Deployment UID captured when this assay started.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_uid: String,
+    /// Target controller Deployment `metadata.generation` when this assay started.
+    #[serde(default)]
+    pub target_generation: i64,
+    /// Deterministic digest of the sanitized oracle seed used to start this assay.
     #[serde(default)]
     pub snapshot_digest: String,
     /// True once remediation fencing/scrubbing has begun for this assay.
     #[serde(default)]
     pub remediating: bool,
+}
+
+/// Durable identity of the production workload currently holding a `cupeler` fence
+/// or circuit-breaker latch, enabling cleanup even after `spec.targetRef` edits.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTargetLock {
+    /// Namespace of the fenced or circuit-broken target workload.
+    pub target_namespace: String,
+    /// Workload reference recorded when acquiring the lock.
+    pub target_ref: TargetRef,
+    /// Pause annotation key applied to the locked workload.
+    pub pause_annotation: String,
 }
 
 /// Maximum number of per-resource divergence entries persisted in [`AssaySummary`]
@@ -884,6 +911,12 @@ pub struct CupelStatus {
     /// Durable state for an active scratch sandbox assay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_assay: Option<ActiveAssayStatus>,
+    /// Durable reference to the workload holding an active fence or circuit-breaker latch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_target_lock: Option<ActiveTargetLock>,
+    /// Consecutive times an active sandbox was invalidated due to seed input changes.
+    #[serde(default)]
+    pub snapshot_invalidation_count: u32,
     /// Result of the most recently finished assay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assay: Option<AssaySummary>,
@@ -1066,5 +1099,29 @@ statusStrip:
             summary.divergence_counts_by_kind.get("StatusMismatch"),
             Some(&37)
         );
+    }
+
+    #[test]
+    fn runtime_deserialization_tolerates_unknown_future_fields() {
+        let yaml = r#"
+apiVersion: cupeler.org/v1alpha1
+kind: Cupel
+metadata:
+  name: skew-safe
+  namespace: apps
+spec:
+  futureTopLevelFlag: true
+  targetRef:
+    name: op
+    futureTargetField: ignored
+  remediation:
+    cooldownSeconds: 5
+status:
+  phase: Converged
+  futureStatusField: 42
+"#;
+        let cupel: Cupel = serde_yaml_ng::from_str(yaml).expect("runtime types tolerate skew");
+        assert!(cupel.validate().is_ok());
+        assert_eq!(cupel.spec.target_ref.name, "op");
     }
 }

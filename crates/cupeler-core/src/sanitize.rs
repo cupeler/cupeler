@@ -5,13 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{
-    ChildSelector, CupelSpec, GvrSelector, ObjectKey, StatusStripKind, StatusStripRule,
-};
+use cupeler_types::{ChildSelector, CupelSpec, ObjectKey, StatusStripKind, StatusStripRule};
 use serde_json::{Map, Value, json};
 
+use crate::canonical::canonicalize_value;
 use crate::discovery::DiscoveredFootprint;
-use crate::ownership::{StatusOwnership, is_noise_gvr, lease_gvr};
+use crate::ownership::{
+    ChildOwnership, StatusOwnership, classify_child_ownership, is_namespace_gvr, is_noise_gvr,
+    lease_gvr, matches_child_selector,
+};
 use crate::snapshot::{ClusterSnapshot, StoredObject};
 
 /// Sanitized seed snapshot ready for direct storage pre-seeding (`kine`) and
@@ -31,37 +33,86 @@ pub struct SanitizedSeed {
     pub external_status_replay_map: BTreeMap<ObjectKey, Value>,
 }
 
-fn matches_child_selector(obj: &StoredObject, selectors: &[ChildSelector]) -> bool {
-    selectors.iter().any(|sel| {
-        if obj.key.gvr != sel.gvr {
-            return false;
+impl SanitizedSeed {
+    /// Computes a deterministic 128-bit digest of the sanitized oracle inputs,
+    /// canonicalizing volatile metadata (`resourceVersion`, `managedFields`, and
+    /// condition timestamps) so unrelated status churn does not invalidate an
+    /// active shadow run while real input/spec/data/replay changes do.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        const FNV64_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV64_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
+        const FNV64_PRIME: u64 = 0x0100_0000_01b3;
+
+        let mut h1 = FNV64_OFFSET_1;
+        let mut h2 = FNV64_OFFSET_2;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h1 ^= u64::from(b);
+                h1 = h1.wrapping_mul(FNV64_PRIME);
+                h2 = h2.wrapping_mul(FNV64_PRIME) ^ u64::from(b);
+            }
+            h1 ^= 0xff;
+            h1 = h1.wrapping_mul(FNV64_PRIME);
+            h2 = h2.wrapping_mul(FNV64_PRIME) ^ 0xff;
+        };
+
+        feed(&(self.objects.len() as u64).to_le_bytes());
+        for (key, obj) in &self.objects {
+            feed(key.gvr.group.as_bytes());
+            feed(key.gvr.version.as_bytes());
+            feed(key.gvr.resource.as_bytes());
+            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
+            feed(key.name.as_bytes());
+            let canon = canonicalize_value(&obj.raw, false);
+            let encoded = serde_json::to_vec(&canon).unwrap_or_default();
+            feed(&(encoded.len() as u64).to_le_bytes());
+            feed(&encoded);
         }
-        if let Some(ns) = &sel.namespace
-            && obj.key.namespace.as_deref() != Some(ns.as_str())
-        {
-            return false;
+
+        feed(&(self.external_status_replay_map.len() as u64).to_le_bytes());
+        for (key, status) in &self.external_status_replay_map {
+            feed(key.gvr.group.as_bytes());
+            feed(key.gvr.version.as_bytes());
+            feed(key.gvr.resource.as_bytes());
+            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
+            feed(key.name.as_bytes());
+            let encoded = serde_json::to_vec(status).unwrap_or_default();
+            feed(&(encoded.len() as u64).to_le_bytes());
+            feed(&encoded);
         }
-        if sel.match_labels.is_empty() {
-            return true;
-        }
-        sel.match_labels
-            .iter()
-            .all(|(k, v)| obj.label(k) == Some(v.as_str()))
-    })
+
+        format!("{h1:016x}{h2:016x}")
+    }
 }
 
-fn collect_input_parent_uids(
+fn collect_root_input_uids(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
 ) -> BTreeSet<String> {
-    let mut uids = BTreeSet::new();
+    let all_input_uids: BTreeSet<String> = prod
+        .objects
+        .values()
+        .filter(|obj| footprint.allows_input(&obj.key))
+        .filter_map(|obj| obj.uid().map(ToString::to_string))
+        .collect();
+
+    let mut root_uids = BTreeSet::new();
     for obj in prod.objects.values() {
-        let is_input = footprint.input_gvrs.contains(&obj.key.gvr);
-        if is_input && let Some(uid) = obj.uid() {
-            uids.insert(uid.to_string());
+        if !footprint.allows_input(&obj.key) || matches_child_selector(obj, extra_selectors) {
+            continue;
+        }
+        let is_provisioned_subchild = footprint.allows_create(&obj.key)
+            && obj
+                .owner_references()
+                .iter()
+                .any(|r| r.controller && all_input_uids.contains(&r.uid));
+        if !is_provisioned_subchild && let Some(uid) = obj.uid() {
+            root_uids.insert(uid.to_string());
         }
     }
-    uids
+    root_uids
 }
 
 fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
@@ -69,98 +120,6 @@ fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
         .values()
         .filter_map(|obj| obj.uid().map(ToString::to_string))
         .collect()
-}
-
-fn kind_matches_resource(kind: &str, resource: &str) -> bool {
-    if kind.is_empty() || resource.is_empty() {
-        return false;
-    }
-    let k = kind.to_ascii_lowercase();
-    let r = resource.to_ascii_lowercase();
-    if k == r || format!("{k}s") == r {
-        return true;
-    }
-    if (k.ends_with('s') || k.ends_with('x') || k.ends_with("ch") || k.ends_with("sh"))
-        && format!("{k}es") == r
-    {
-        return true;
-    }
-    if let Some(stem) = k.strip_suffix('y')
-        && !matches!(
-            stem.as_bytes().last().copied(),
-            Some(b'a' | b'e' | b'i' | b'o' | b'u')
-        )
-        && format!("{stem}ies") == r
-    {
-        return true;
-    }
-    false
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChildOwnership {
-    None,
-    Strong,
-    ManagerOnly,
-}
-
-fn is_namespace_gvr(gvr: &GvrSelector) -> bool {
-    gvr.group.is_empty() && gvr.version == "v1" && gvr.resource == "namespaces"
-}
-
-fn classify_child_ownership(
-    obj: &StoredObject,
-    parent_uids: &BTreeSet<String>,
-    all_live_uids: &BTreeSet<String>,
-    footprint: &DiscoveredFootprint,
-    extra_selectors: &[ChildSelector],
-) -> ChildOwnership {
-    if is_namespace_gvr(&obj.key.gvr) || is_noise_gvr(&obj.key.gvr) {
-        return ChildOwnership::None;
-    }
-    if matches_child_selector(obj, extra_selectors) {
-        return ChildOwnership::Strong;
-    }
-    let owner_refs = obj.owner_references();
-    if owner_refs.iter().any(|r| parent_uids.contains(&r.uid)) {
-        return ChildOwnership::Strong;
-    }
-    // If an object is owned by another live object outside our controller's
-    // input GVRs (for example a Pod owning a v1/Service), leave it untouched.
-    let owned_by_live_non_input = owner_refs
-        .iter()
-        .any(|r| all_live_uids.contains(&r.uid) && !parent_uids.contains(&r.uid));
-    if owned_by_live_non_input {
-        return ChildOwnership::None;
-    }
-    // Fail closed if malformed ownerReferences exist: do not guess ownership from
-    // dangling refs or managedFields when metadata.ownerReferences could not be parsed cleanly.
-    if obj.has_malformed_owner_references() {
-        return ChildOwnership::None;
-    }
-    if footprint.output_gvrs.contains(&obj.key.gvr) {
-        // An orphaned child whose input parent was deleted carries a dangling
-        // ownerReference whose apiVersion + kind match a watched input GVR.
-        let owns_via_deleted_input = owner_refs.iter().any(|r| {
-            !all_live_uids.contains(&r.uid)
-                && footprint.input_gvrs.iter().any(|g| {
-                    g.api_version() == r.api_version && kind_matches_resource(&r.kind, &g.resource)
-                })
-        });
-        if owns_via_deleted_input {
-            return ChildOwnership::Strong;
-        }
-        // Only explicit fieldManagers may attribute unowned children; never use
-        // generic inferred container/deployment names like "manager".
-        if !footprint.explicit_field_managers.is_empty() {
-            let mut mgrs = obj.managers().peekable();
-            if mgrs.peek().is_some() && mgrs.all(|m| footprint.explicit_field_managers.contains(m))
-            {
-                return ChildOwnership::ManagerOnly;
-            }
-        }
-    }
-    ChildOwnership::None
 }
 
 fn is_target_lease(obj: &StoredObject, footprint: &DiscoveredFootprint, target_ns: &str) -> bool {
@@ -334,7 +293,8 @@ pub fn sanitize_snapshot(
     target_namespace: &str,
 ) -> SanitizedSeed {
     let external_status_replay_map = capture_external_status(prod, spec);
-    let parent_uids = collect_input_parent_uids(prod, footprint);
+    let root_input_uids =
+        collect_root_input_uids(prod, footprint, &spec.discovery.extra_child_selectors);
     let all_live_uids = collect_all_live_uids(prod);
     let status_ownership = StatusOwnership::new(spec, footprint);
 
@@ -351,9 +311,20 @@ pub fn sanitize_snapshot(
             continue;
         }
 
-        if !is_namespace_gvr(&key.gvr)
-            && matches_child_selector(obj, &spec.discovery.recovery_evidence)
+        let is_ns = is_namespace_gvr(&key.gvr);
+        let is_recovery = !is_ns && matches_child_selector(obj, &spec.discovery.recovery_evidence);
+        let is_extra_child =
+            !is_ns && matches_child_selector(obj, &spec.discovery.extra_child_selectors);
+        if !is_ns
+            && !is_recovery
+            && !is_extra_child
+            && !is_noise_gvr(&key.gvr)
+            && !footprint.allows_any(key)
         {
+            continue;
+        }
+
+        if is_recovery {
             seed.recovery_evidence_keys.insert(key.clone());
             seed.objects
                 .insert(key.clone(), build_recovery_evidence_shell(obj));
@@ -362,7 +333,7 @@ pub fn sanitize_snapshot(
 
         match classify_child_ownership(
             obj,
-            &parent_uids,
+            &root_input_uids,
             &all_live_uids,
             footprint,
             &spec.discovery.extra_child_selectors,
@@ -380,10 +351,11 @@ pub fn sanitize_snapshot(
         }
 
         let mut clean = obj.clone();
-        for rule in status_ownership.rules_for(&key.gvr) {
-            apply_status_strip_rule(&mut clean.raw, rule);
+        if footprint.allows_status_output(key) || spec.status_strip.iter().any(|r| r.gvr == key.gvr)
+        {
+            status_ownership.strip_status(&mut clean.raw, &key.gvr);
+            prune_empty_status(&mut clean.raw);
         }
-        prune_empty_status(&mut clean.raw);
         seed.objects.insert(key.clone(), clean);
     }
 
@@ -394,8 +366,8 @@ pub fn sanitize_snapshot(
 mod tests {
     use super::*;
     use cupeler_types::{
-        ChildSelector, DiffPolicy, DiscoveryPolicy, ExternalStatusRule, ReplayExternalStatusPolicy,
-        TargetRef,
+        ChildSelector, DiffPolicy, DiscoveryPolicy, ExternalStatusRule, GvrSelector,
+        ReplayExternalStatusPolicy, TargetRef,
     };
 
     fn test_spec() -> CupelSpec {
@@ -773,5 +745,259 @@ mod tests {
         assert!(!seed.objects.contains_key(&explicit_cm));
         assert!(seed.stripped_children.contains(&explicit_cm));
         assert!(seed.manager_only_stripped.contains(&explicit_cm));
+    }
+
+    #[test]
+    fn builtin_controller_hierarchy_and_namespace_scoped_secrets_are_isolated() {
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let es_gvr = GvrSelector::new("discovery.k8s.io", "v1", "endpointslices");
+        let sec_gvr = GvrSelector::core("v1", "secrets");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr.clone(), "apps-system", "web");
+        let dep_key = ObjectKey::namespaced(dep_gvr.clone(), "apps-system", "web-dep");
+        let rs_key = ObjectKey::namespaced(rs_gvr.clone(), "apps-system", "web-dep-rs");
+        let pod_key = ObjectKey::namespaced(pod_gvr.clone(), "apps-system", "web-dep-pod");
+        let svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps-system", "web-svc");
+        let es_key = ObjectKey::namespaced(es_gvr.clone(), "apps-system", "web-svc-es");
+        let allowed_sec = ObjectKey::namespaced(sec_gvr.clone(), "apps-system", "app-secret");
+        let forbidden_sec = ObjectKey::namespaced(sec_gvr, "kube-system", "cluster-secret");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            myapp_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps-system",
+                    "uid": "myapp-1",
+                    "resourceVersion": "10",
+                    "managedFields": [{"manager": "myapp-op"}]
+                },
+                "status": {"phase": "Ready"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            dep_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps-system",
+                    "uid": "dep-1",
+                    "ownerReferences": [{
+                        "apiVersion": "example.io/v1",
+                        "kind": "MyApp",
+                        "name": "web",
+                        "uid": "myapp-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "myapp-op"}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            rs_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "web-dep-rs",
+                    "namespace": "apps-system",
+                    "uid": "rs-1",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "web-dep",
+                        "uid": "dep-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps-system",
+                    "uid": "pod-1",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "ReplicaSet",
+                        "name": "web-dep-rs",
+                        "uid": "rs-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "web-svc", "namespace": "apps-system", "uid": "svc-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            es_key.clone(),
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "web-svc-es",
+                    "namespace": "apps-system",
+                    "uid": "es-1",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "name": "web-svc",
+                        "uid": "svc-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "endpointslice-controller"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            allowed_sec.clone(),
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "app-secret", "namespace": "apps-system"}, "data": {"k": "dmFs"}}),
+        ));
+        prod.insert(StoredObject::new(
+            forbidden_sec.clone(),
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "cluster-secret", "namespace": "kube-system"}, "data": {"k": "c2Vj"}}),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-op".into(),
+            namespace: "apps-system".into(),
+            service_account: "myapp-sa".into(),
+            container_name: "manager".into(),
+            image: "myapp:v1".into(),
+            served_versions: BTreeMap::from([(
+                ("example.io".into(), "myapps".into()),
+                "v1".into(),
+            )]),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["example.io".into()],
+                    resources: vec!["myapps".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["example.io".into()],
+                    resources: vec!["myapps/status".into()],
+                    verbs: vec!["patch".into()],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["deployments".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+                // Even with full RBAC on replicasets/pods/endpointslices, built-in children are not claimed.
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["replicasets".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["pods".into(), "services".into(), "secrets".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["discovery.k8s.io".into()],
+                    resources: vec!["endpointslices".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    namespace: Some("apps-system".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut spec = test_spec();
+        spec.discovery = DiscoveryPolicy::default();
+        let fp = crate::discovery::discover_footprint(&target, &spec);
+        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps-system");
+
+        // Operator's direct Deployment child is stripped, while ReplicaSet, Pod, Service input, EndpointSlice, and in-scope Secret survive.
+        assert!(seed.stripped_children.contains(&dep_key));
+        assert!(!seed.stripped_children.contains(&rs_key));
+        assert!(!seed.stripped_children.contains(&pod_key));
+        assert!(!seed.stripped_children.contains(&es_key));
+        assert!(seed.objects.contains_key(&myapp_key));
+        assert!(seed.objects.contains_key(&rs_key));
+        assert!(seed.objects.contains_key(&pod_key));
+        assert!(seed.objects.contains_key(&svc_key));
+        assert!(seed.objects.contains_key(&es_key));
+        assert!(seed.objects.contains_key(&allowed_sec));
+        assert!(!seed.objects.contains_key(&forbidden_sec));
+
+        // Unrelated MyApp status / resourceVersion mutation does NOT alter SanitizedSeed::digest().
+        let digest_before = seed.digest();
+        let mut prod_mutated_status = prod;
+        prod_mutated_status.insert(StoredObject::new(
+            myapp_key,
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps-system",
+                    "uid": "myapp-1",
+                    "resourceVersion": "999",
+                    "managedFields": [{"manager": "myapp-op"}]
+                },
+                "status": {"phase": "Updating"}
+            }),
+        ));
+        let seed_after = sanitize_snapshot(&prod_mutated_status, &fp, &spec, "apps-system");
+        assert_eq!(seed_after.digest(), digest_before);
     }
 }

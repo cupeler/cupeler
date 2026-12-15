@@ -3,57 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{CupelSpec, DivergenceKind, ObjectKey, ResourceDivergence, StatusStripKind};
-use serde_json::{Map, Value};
+use cupeler_types::{CupelSpec, DivergenceKind, ObjectKey, ResourceDivergence};
 
-use crate::canonical::{canonicalize_child_object, canonicalize_status};
+use crate::canonical::canonicalize_child_object_for_target;
 use crate::discovery::DiscoveredFootprint;
-use crate::ownership::{StatusOwnership, get_path, is_noise_gvr};
+use crate::ownership::{StatusOwnership, is_noise_gvr};
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::{ClusterSnapshot, StoredObject};
-
-fn slice_at<'a>(v: &'a Value, path: &[String]) -> Option<&'a [Value]> {
-    get_path(v, path)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-}
-
-fn owned_slice_entries(
-    obj: Option<&StoredObject>,
-    slice_path: &[String],
-    field: &str,
-    value: &str,
-    extra_volatile_status_keys: &[String],
-) -> Vec<Value> {
-    let Some(obj) = obj else {
-        return Vec::new();
-    };
-    let Some(arr) = slice_at(&obj.raw, slice_path) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter(|item| item.get(field).and_then(Value::as_str) == Some(value))
-        .map(|item| canonicalize_status(item, extra_volatile_status_keys))
-        .collect()
-}
-
-fn canonical_whole_status(
-    obj: Option<&StoredObject>,
-    extra_volatile_status_keys: &[String],
-) -> Value {
-    let Some(obj) = obj else {
-        return Value::Null;
-    };
-    let Some(status) = obj.raw.get("status") else {
-        return Value::Null;
-    };
-    let canon = canonicalize_status(status, extra_volatile_status_keys);
-    if canon.as_object().is_some_and(Map::is_empty) {
-        Value::Null
-    } else {
-        canon
-    }
-}
 
 fn is_observable_child(
     key: &ObjectKey,
@@ -68,8 +24,7 @@ fn is_observable_child(
         || seed.recovery_evidence_keys.contains(key)
         || (!seed.objects.contains_key(key)
             && shadow.objects.contains_key(key)
-            && footprint.output_gvrs.contains(&key.gvr))
-        || (footprint.output_gvrs.contains(&key.gvr) && !footprint.input_gvrs.contains(&key.gvr))
+            && footprint.allows_create(key))
 }
 
 fn build_uid_map(prod: &ClusterSnapshot, shadow: &ClusterSnapshot) -> BTreeMap<String, String> {
@@ -89,9 +44,9 @@ fn build_uid_map(prod: &ClusterSnapshot, shadow: &ClusterSnapshot) -> BTreeMap<S
 /// Compares:
 /// 1. Provisioned child outputs (existence + whole canonical object excluding
 ///    `.status`, server-allocated network/port fields, intermediate UID links,
-///    and user-configured `spec.diff.ignore_paths`).
+///    built-in/non-target stamped metadata, and `spec.diff.ignorePaths`).
 /// 2. Controller-owned `.status` on input resources (either whole `.status` or
-///    specific shared slices defined in `spec.status_strip`).
+///    specific shared slices defined in `spec.statusStrip`).
 #[must_use]
 pub fn diff_observables(
     prod: &ClusterSnapshot,
@@ -105,6 +60,7 @@ pub fn diff_observables(
     let empty_uid_map = BTreeMap::new();
     let status_ownership = StatusOwnership::new(spec, footprint);
     let extra_status_keys = &spec.diff.extra_volatile_status_keys;
+    let target_mgrs = (!footprint.target_managers.is_empty()).then_some(&footprint.target_managers);
 
     // 1. Compare provisioned child objects.
     let mut child_keys = BTreeSet::new();
@@ -130,9 +86,18 @@ pub fn diff_observables(
                 mismatched_status_rules: Vec::new(),
             }),
             (Some(p), Some(s)) => {
-                let p_canon = canonicalize_child_object(p, &empty_uid_map, &spec.diff.ignore_paths);
-                let s_canon =
-                    canonicalize_child_object(s, &shadow_to_prod_uid, &spec.diff.ignore_paths);
+                let p_canon = canonicalize_child_object_for_target(
+                    p,
+                    &empty_uid_map,
+                    &spec.diff.ignore_paths,
+                    target_mgrs,
+                );
+                let s_canon = canonicalize_child_object_for_target(
+                    s,
+                    &shadow_to_prod_uid,
+                    &spec.diff.ignore_paths,
+                    target_mgrs,
+                );
                 if p_canon != s_canon {
                     divergences.push(ResourceDivergence {
                         key: key.clone(),
@@ -149,7 +114,11 @@ pub fn diff_observables(
     // 2. Compare controller-owned `.status` on non-child input objects.
     let mut all_status_keys = BTreeSet::new();
     for key in prod.objects.keys().chain(shadow.objects.keys()) {
-        if !child_keys.contains(key) && !is_noise_gvr(&key.gvr) {
+        if !child_keys.contains(key)
+            && !is_noise_gvr(&key.gvr)
+            && (footprint.allows_status_output(key)
+                || spec.status_strip.iter().any(|r| r.gvr == key.gvr))
+        {
             all_status_keys.insert(key.clone());
         }
     }
@@ -158,44 +127,8 @@ pub fn diff_observables(
         let prod_obj = prod.get(&key);
         let shadow_obj = shadow.get(&key);
 
-        let rules = status_ownership.rules_for(&key.gvr);
-        if rules.is_empty() {
-            continue;
-        }
-        let mut mismatched_status_rules = Vec::new();
-        for rule in rules {
-            match rule.kind {
-                StatusStripKind::WholeStatus => {
-                    if canonical_whole_status(prod_obj, extra_status_keys)
-                        != canonical_whole_status(shadow_obj, extra_status_keys)
-                    {
-                        mismatched_status_rules.push(rule.clone());
-                    }
-                }
-                StatusStripKind::SharedSliceByField => {
-                    let (Some(field), Some(value)) = (&rule.field, &rule.value) else {
-                        continue;
-                    };
-                    let p_entries = owned_slice_entries(
-                        prod_obj,
-                        &rule.slice_path,
-                        field,
-                        value,
-                        extra_status_keys,
-                    );
-                    let s_entries = owned_slice_entries(
-                        shadow_obj,
-                        &rule.slice_path,
-                        field,
-                        value,
-                        extra_status_keys,
-                    );
-                    if p_entries != s_entries {
-                        mismatched_status_rules.push(rule.clone());
-                    }
-                }
-            }
-        }
+        let mismatched_status_rules =
+            status_ownership.diff_status(prod_obj, shadow_obj, &key.gvr, extra_status_keys);
         if !mismatched_status_rules.is_empty() {
             let reported_rules = if spec.status_strip.iter().any(|r| r.gvr == key.gvr) {
                 mismatched_status_rules
@@ -631,5 +564,139 @@ mod tests {
 
         let divs = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
         assert!(divs.is_empty(), "expected zero drift, got: {divs:?}");
+    }
+
+    #[test]
+    fn builtin_controller_children_and_revisions_do_not_trigger_drift() {
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let rs_gvr = GvrSelector::new("apps", "v1", "replicasets");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr.clone(), "apps", "web");
+        let dep_key = ObjectKey::namespaced(dep_gvr.clone(), "apps", "web-dep");
+        let rs_key = ObjectKey::namespaced(rs_gvr.clone(), "apps", "web-dep-rs");
+        let pod_key = ObjectKey::namespaced(pod_gvr.clone(), "apps", "web-dep-pod");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            myapp_key.clone(),
+            json!({"apiVersion": "example.io/v1", "kind": "MyApp", "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1"}}),
+        ));
+        prod.insert(StoredObject::new(
+            dep_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "uid": "dep-1",
+                    "annotations": {"deployment.kubernetes.io/revision": "3"},
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "myapp-op"}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            rs_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "web-dep-rs",
+                    "namespace": "apps",
+                    "uid": "rs-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web-dep", "uid": "dep-1", "controller": true}],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "web-dep-pod",
+                    "namespace": "apps",
+                    "uid": "pod-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-dep-rs", "uid": "rs-1", "controller": true}],
+                    "managedFields": [{"manager": "kube-controller-manager"}]
+                }
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-op".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-sa".into(),
+            served_versions: BTreeMap::from([(
+                ("example.io".into(), "myapps".into()),
+                "v1".into(),
+            )]),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["example.io".into()],
+                    resources: vec!["myapps".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["deployments".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["replicasets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["pods".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let spec = base_spec();
+        let footprint = crate::discovery::discover_footprint(&target, &spec);
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+
+        // Shadow recreates only MyApp (seeded) + Deployment (without kube-controller-manager revision annotation).
+        let mut shadow = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        shadow.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "uid": "shadow-dep-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "myapp-op"}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+
+        let divs = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
+        assert!(divs.is_empty(), "expected zero drift, got: {divs:?}");
+        assert!(seed.objects.contains_key(&rs_key));
+        assert!(seed.objects.contains_key(&pod_key));
     }
 }

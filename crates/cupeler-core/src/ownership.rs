@@ -1,9 +1,9 @@
 //! Shared resource classification, JSON path traversal, and status-ownership
 //! index shared across `discovery`, `sanitize`, `diff`, and `remediate`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{CupelSpec, GvrSelector, StatusStripKind, StatusStripRule};
+use cupeler_types::{ChildSelector, CupelSpec, GvrSelector, StatusStripKind, StatusStripRule};
 use serde_json::Value;
 
 use crate::canonical::canonicalize_status;
@@ -15,6 +15,12 @@ use crate::snapshot::StoredObject;
 #[must_use]
 pub fn lease_gvr() -> GvrSelector {
     GvrSelector::new("coordination.k8s.io", "v1", "leases")
+}
+
+/// Returns `true` for core `v1/namespaces`.
+#[must_use]
+pub fn is_namespace_gvr(gvr: &GvrSelector) -> bool {
+    gvr.group.is_empty() && gvr.version == "v1" && gvr.resource == "namespaces"
 }
 
 /// Returns `true` for high-churn coordination/event resources excluded from
@@ -30,6 +36,183 @@ pub fn is_noise_resource(group: &str, resource: &str) -> bool {
 #[must_use]
 pub fn is_noise_gvr(gvr: &GvrSelector) -> bool {
     is_noise_resource(&gvr.group, &gvr.resource)
+}
+
+/// Result of classifying whether `prod` object belongs to the target operator
+/// as a controller-provisioned child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildOwnership {
+    /// Not provisioned by the target operator (keep as input in oracle seed).
+    None,
+    /// Strongly owned child (via selector or controller ownerReference); eligible for stripping and delete remediation.
+    Strong,
+    /// Matched solely via explicit `spec.discovery.fieldManagers`; stripped from seed but never auto-deleted from prod.
+    ManagerOnly,
+}
+
+/// Returns `true` if `obj` matches any configured [`ChildSelector`].
+#[must_use]
+pub fn matches_child_selector(obj: &StoredObject, selectors: &[ChildSelector]) -> bool {
+    selectors.iter().any(|sel| {
+        if obj.key.gvr != sel.gvr {
+            return false;
+        }
+        if let Some(ns) = &sel.namespace
+            && obj.key.namespace.as_deref() != Some(ns.as_str())
+        {
+            return false;
+        }
+        if sel.match_labels.is_empty() {
+            return true;
+        }
+        sel.match_labels
+            .iter()
+            .all(|(k, v)| obj.label(k) == Some(v.as_str()))
+    })
+}
+
+/// Matches a Kubernetes `Kind` string against an expected plural resource name.
+#[must_use]
+pub fn kind_matches_resource(kind: &str, resource: &str) -> bool {
+    if kind.is_empty() || resource.is_empty() {
+        return false;
+    }
+    let k = kind.to_ascii_lowercase();
+    let r = resource.to_ascii_lowercase();
+    if k == r || format!("{k}s") == r {
+        return true;
+    }
+    if (k.ends_with('s') || k.ends_with('x') || k.ends_with("ch") || k.ends_with("sh"))
+        && format!("{k}es") == r
+    {
+        return true;
+    }
+    if let Some(stem) = k.strip_suffix('y')
+        && !matches!(
+            stem.as_bytes().last().copied(),
+            Some(b'a' | b'e' | b'i' | b'o' | b'u')
+        )
+        && format!("{stem}ies") == r
+    {
+        return true;
+    }
+    false
+}
+
+fn is_builtin_subcontroller_edge(
+    owner_api_version: &str,
+    owner_kind: &str,
+    child_gvr: &GvrSelector,
+) -> bool {
+    let cg = child_gvr.group.as_str();
+    let cr = child_gvr.resource.as_str();
+    matches!(
+        (owner_api_version, owner_kind, cg, cr),
+        ("apps/v1", "Deployment", "apps", "replicasets")
+            | ("apps/v1", "ReplicaSet", "", "pods")
+            | ("apps/v1", "StatefulSet", "", "pods")
+            | ("apps/v1", "DaemonSet", "", "pods")
+            | ("batch/v1", "Job", "", "pods")
+            | ("apps/v1", "StatefulSet", "apps", "controllerrevisions")
+            | ("apps/v1", "DaemonSet", "apps", "controllerrevisions")
+            | ("batch/v1", "CronJob", "batch", "jobs")
+            | ("v1", "Service", "discovery.k8s.io", "endpointslices")
+            | ("v1", "Service", "", "endpoints")
+    )
+}
+
+/// Determines whether `obj` is a target-provisioned child resource, requiring
+/// explicit evidence (selector match, `create` permission + target `managedFields`
+/// when present + `controller: true` `ownerReference` not created by a built-in
+/// subcontroller like Deployment->ReplicaSet or Service->EndpointSlice).
+#[must_use]
+pub fn classify_child_ownership(
+    obj: &StoredObject,
+    root_input_uids: &BTreeSet<String>,
+    all_live_uids: &BTreeSet<String>,
+    footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
+) -> ChildOwnership {
+    if is_namespace_gvr(&obj.key.gvr) || is_noise_gvr(&obj.key.gvr) {
+        return ChildOwnership::None;
+    }
+    if matches_child_selector(obj, extra_selectors) {
+        return ChildOwnership::Strong;
+    }
+    // Fail closed if malformed ownerReferences exist: do not guess ownership from
+    // dangling refs or managedFields when metadata.ownerReferences could not be parsed cleanly.
+    if obj.has_malformed_owner_references() {
+        return ChildOwnership::None;
+    }
+    if !footprint.allows_create(&obj.key) {
+        return ChildOwnership::None;
+    }
+
+    let has_managed_fields = obj.managers().next().is_some();
+    let has_target_manager = obj
+        .managers()
+        .any(|m| footprint.target_managers.contains(m));
+    if has_managed_fields && !has_target_manager {
+        return ChildOwnership::None;
+    }
+
+    let owner_refs = obj.owner_references();
+    let controller_refs: Vec<_> = owner_refs.iter().filter(|r| r.controller).collect();
+
+    if !has_target_manager
+        && controller_refs
+            .iter()
+            .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
+    {
+        return ChildOwnership::None;
+    }
+
+    if controller_refs
+        .iter()
+        .any(|r| root_input_uids.contains(&r.uid))
+    {
+        return ChildOwnership::Strong;
+    }
+
+    // If an object is owned by another live object outside our target's root
+    // inputs (for example a Pod owning a Service), leave it untouched.
+    let owned_by_live_non_input = owner_refs
+        .iter()
+        .any(|r| all_live_uids.contains(&r.uid) && !root_input_uids.contains(&r.uid));
+    if owned_by_live_non_input {
+        return ChildOwnership::None;
+    }
+
+    // An orphaned child whose input parent was deleted carries a dangling
+    // `controller: true` ownerReference whose apiVersion + kind match a watched input GVR.
+    let owns_via_deleted_input = controller_refs.iter().any(|r| {
+        !all_live_uids.contains(&r.uid)
+            && footprint.input_gvrs.iter().any(|g| {
+                let scope_ok = footprint
+                    .input_scopes
+                    .get(g)
+                    .is_none_or(|sc| sc.allows_namespace(obj.key.namespace.as_deref()));
+                scope_ok
+                    && g.api_version() == r.api_version
+                    && kind_matches_resource(&r.kind, &g.resource)
+            })
+    });
+    if owns_via_deleted_input {
+        return ChildOwnership::Strong;
+    }
+
+    // Only explicit fieldManagers may attribute unowned children; never use
+    // generic inferred container/deployment names like "manager".
+    if !footprint.explicit_field_managers.is_empty()
+        && has_managed_fields
+        && obj
+            .managers()
+            .all(|m| footprint.explicit_field_managers.contains(m))
+    {
+        return ChildOwnership::ManagerOnly;
+    }
+
+    ChildOwnership::None
 }
 
 /// Walks `path` inside a JSON [`Value`], returning the target reference if present.

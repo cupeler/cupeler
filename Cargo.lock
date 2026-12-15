@@ -50,7 +50,9 @@ dependencies = [
  "cupeler-core",
  "cupeler-sandbox",
  "cupeler-types",
+ "k8s-openapi",
  "kube",
+ "serde_json",
  "serde_yaml_ng",
  "tempfile",
 ]

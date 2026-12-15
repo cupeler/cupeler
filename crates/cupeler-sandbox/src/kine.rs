@@ -168,16 +168,9 @@ fn extract_crd_gvr(crd: &Value) -> Option<(String, String)> {
     Some((group, plural))
 }
 
-/// Creates/opens a `kine` SQLite database at `db_path` and seeds it idempotently
-/// with `seed` objects and `crds`, preserving exact `uid` and `generation`.
-///
-/// Fails with [`SandboxError::MissingNamespace`] if any namespaced object in
-/// `seed` references a namespace not present in `seed.objects`.
-pub fn seed_kine_sqlite(
-    db_path: &Path,
-    seed: &SanitizedSeed,
-    crds: &[Value],
-) -> Result<KineSeedReport, SandboxError> {
+/// Verifies every namespace referenced by a namespaced object in `seed` has
+/// its real `v1/Namespace` object present in `seed.objects`.
+pub fn validate_seed_namespaces(seed: &SanitizedSeed) -> Result<(), SandboxError> {
     let mut existing_namespaces = BTreeSet::new();
     let mut needed_namespaces = BTreeSet::new();
     for (key, obj) in &seed.objects {
@@ -196,6 +189,20 @@ pub fn seed_kine_sqlite(
             return Err(SandboxError::MissingNamespace(ns.clone()));
         }
     }
+    Ok(())
+}
+
+/// Creates/opens a `kine` SQLite database at `db_path` and seeds it idempotently
+/// with `seed` objects and `crds`, preserving exact `uid` and `generation`.
+///
+/// Fails with [`SandboxError::MissingNamespace`] if any namespaced object in
+/// `seed` references a namespace not present in `seed.objects`.
+pub fn seed_kine_sqlite(
+    db_path: &Path,
+    seed: &SanitizedSeed,
+    crds: &[Value],
+) -> Result<KineSeedReport, SandboxError> {
+    validate_seed_namespaces(seed)?;
 
     let mut custom_gvrs = BTreeSet::new();
     let mut deduped_crds: BTreeMap<String, &Value> = BTreeMap::new();

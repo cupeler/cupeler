@@ -32,6 +32,8 @@ pub enum SandboxError {
 pub struct SandboxRequest {
     /// Deterministic identifier for this assay.
     pub assay_id: String,
+    /// Monotonic `assayRunCounter` allocated for this assay.
+    pub run_seq: u64,
     /// Isolated namespace name (`cupeler-assay-<assay_id>`).
     pub sandbox_namespace: String,
     /// Owning `Cupel` namespace.
@@ -40,7 +42,11 @@ pub struct SandboxRequest {
     pub cupel_name: String,
     /// `Cupel.metadata.generation` at assay start.
     pub started_generation: i64,
-    /// Deterministic digest of the production snapshot used to start this assay.
+    /// Target controller Deployment UID captured at assay start.
+    pub target_uid: String,
+    /// Target controller Deployment generation captured at assay start.
+    pub target_generation: i64,
+    /// Deterministic digest of the sanitized oracle seed used to start this assay.
     pub snapshot_digest: String,
     /// Clean sanitized seed snapshot.
     pub seed: Arc<SanitizedSeed>,
@@ -55,6 +61,8 @@ pub struct SandboxRequest {
 pub struct ActiveSandboxInfo {
     /// Assay identifier.
     pub assay_id: String,
+    /// Monotonic `assayRunCounter` allocated for this assay.
+    pub run_seq: u64,
     /// Isolated namespace hosting the sandbox.
     pub sandbox_namespace: String,
     /// Owning `Cupel` namespace.
@@ -63,7 +71,11 @@ pub struct ActiveSandboxInfo {
     pub cupel_name: String,
     /// `Cupel.metadata.generation` when started.
     pub started_generation: i64,
-    /// Deterministic digest of the production snapshot bound to this sandbox.
+    /// Target controller Deployment UID captured at assay start.
+    pub target_uid: String,
+    /// Target controller Deployment generation captured at assay start.
+    pub target_generation: i64,
+    /// Deterministic digest of the sanitized oracle seed bound to this sandbox.
     pub snapshot_digest: String,
 }
 
@@ -144,12 +156,16 @@ impl SandboxBackend for InMemorySandboxBackend {
         if let Some(existing) = self.entries.get(&req.assay_id) {
             return Ok(existing.info.clone());
         }
+        crate::kine::validate_seed_namespaces(&req.seed)?;
         let info = ActiveSandboxInfo {
             assay_id: req.assay_id.clone(),
+            run_seq: req.run_seq,
             sandbox_namespace: req.sandbox_namespace,
             cupel_ns: req.cupel_ns,
             cupel_name: req.cupel_name,
             started_generation: req.started_generation,
+            target_uid: req.target_uid,
+            target_generation: req.target_generation,
             snapshot_digest: req.snapshot_digest,
         };
         let target_status = self.default_outcome.clone().unwrap_or_else(|| {
@@ -198,19 +214,25 @@ impl SandboxBackend for InMemorySandboxBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cupeler_core::snapshot::StoredObject;
+    use cupeler_types::{GvrSelector, ObjectKey};
+    use serde_json::json;
 
     #[test]
-    fn in_memory_backend_lifecycle_works() {
+    fn in_memory_backend_lifecycle_and_namespace_validation_work() {
         let mut backend = InMemorySandboxBackend {
             start_settling: true,
             ..Default::default()
         };
         let req = SandboxRequest {
             assay_id: "assay-1".into(),
+            run_seq: 1,
             sandbox_namespace: "cupeler-assay-1".into(),
             cupel_ns: "ns".into(),
             cupel_name: "cpl".into(),
             started_generation: 1,
+            target_uid: "deploy-uid-1".into(),
+            target_generation: 1,
             snapshot_digest: "0123456789abcdef".into(),
             seed: Arc::new(SanitizedSeed::default()),
             oracle_quiet_period_secs: 15,
@@ -219,6 +241,7 @@ mod tests {
 
         let info = backend.ensure_sandbox(req.clone()).expect("ensure");
         assert_eq!(info.assay_id, "assay-1");
+        assert_eq!(info.run_seq, 1);
         assert_eq!(info.snapshot_digest, "0123456789abcdef");
         assert_eq!(backend.total_provisioned, 1);
         assert_eq!(backend.active_sandboxes("ns", "cpl").len(), 1);
@@ -240,5 +263,35 @@ mod tests {
         backend.teardown_sandbox("assay-1").expect("teardown");
         assert!(backend.active_sandboxes("ns", "cpl").is_empty());
         assert!(backend.poll_sandbox("assay-1").is_err());
+
+        // Seed containing a namespaced object without its Namespace fails MissingNamespace.
+        let mut missing_ns_seed = SanitizedSeed::default();
+        let cm_key =
+            ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "missing-ns", "c");
+        missing_ns_seed.objects.insert(
+            cm_key.clone(),
+            StoredObject::new(
+                cm_key,
+                json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "missing-ns"}}),
+            ),
+        );
+        let bad_req = SandboxRequest {
+            assay_id: "assay-2".into(),
+            run_seq: 2,
+            sandbox_namespace: "cupeler-assay-2".into(),
+            cupel_ns: "ns".into(),
+            cupel_name: "cpl".into(),
+            started_generation: 1,
+            target_uid: "deploy-uid-1".into(),
+            target_generation: 1,
+            snapshot_digest: "deadbeef".into(),
+            seed: Arc::new(missing_ns_seed),
+            oracle_quiet_period_secs: 15,
+            max_settle_timeout_secs: 180,
+        };
+        assert!(matches!(
+            backend.ensure_sandbox(bad_req),
+            Err(SandboxError::MissingNamespace(ns)) if ns == "missing-ns"
+        ));
     }
 }

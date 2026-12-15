@@ -67,6 +67,7 @@ pub enum QuiescenceVerdict {
 struct WriteWarTracker {
     seen_writers: BTreeSet<String>,
     prev_writer: Option<String>,
+    warring_writers: BTreeSet<String>,
     true_bounces: usize,
     alt_transitions: usize,
     // Per field path: (seen_writers, prev_writer)
@@ -75,6 +76,28 @@ struct WriteWarTracker {
 
 impl WriteWarTracker {
     fn observe(&mut self, curr: &ObjectVersionSample) {
+        if !curr.field_owners.is_empty() {
+            for (path, writer) in &curr.field_owners {
+                if writer.is_empty() {
+                    continue;
+                }
+                let (seen, prev) = self.path_state.entry(path.clone()).or_default();
+                if let Some(prev_w) = prev
+                    && prev_w != writer
+                {
+                    self.alt_transitions += 1;
+                    if seen.contains(writer) {
+                        self.true_bounces += 1;
+                        self.warring_writers.insert(prev_w.clone());
+                        self.warring_writers.insert(writer.clone());
+                    }
+                }
+                seen.insert(writer.clone());
+                *prev = Some(writer.clone());
+            }
+            return;
+        }
+
         if let Some(writer) = &curr.last_manager
             && !writer.is_empty()
         {
@@ -84,26 +107,12 @@ impl WriteWarTracker {
                 self.alt_transitions += 1;
                 if self.seen_writers.contains(writer) {
                     self.true_bounces += 1;
+                    self.warring_writers.insert(prev.clone());
+                    self.warring_writers.insert(writer.clone());
                 }
             }
             self.seen_writers.insert(writer.clone());
             self.prev_writer = Some(writer.clone());
-        }
-
-        for (path, writer) in &curr.field_owners {
-            if writer.is_empty() {
-                continue;
-            }
-            let (seen, prev) = self.path_state.entry(path.clone()).or_default();
-            if let Some(prev_w) = prev
-                && prev_w != writer
-                && seen.contains(writer)
-            {
-                self.true_bounces += 1;
-                self.alt_transitions += 1;
-            }
-            seen.insert(writer.clone());
-            *prev = Some(writer.clone());
         }
     }
 }
@@ -113,8 +122,10 @@ impl WriteWarTracker {
 ///
 /// Only frames with `timestamp_secs >= since_ts` within the trailing
 /// `2 * quiet_period_secs` window are evaluated. When `target_managers` is
-/// `Some(set)`, non-target background writers (such as kubelet Node
-/// heartbeats) do not trigger `SingleControllerHotLoop`.
+/// `Some(set)`, both `SingleControllerHotLoop` and `TwoControllerWriteWar`
+/// require participation by at least one target manager, and when `field_owners`
+/// is supplied, independent spec vs status updates by different managers never
+/// falsely trip `TwoControllerWriteWar`.
 #[must_use]
 pub fn evaluate_quiescence(
     frames: &[ObservationFrame],
@@ -204,12 +215,17 @@ pub fn evaluate_quiescence(
     let settled = quiet_secs >= quiet_period_secs && last_change_ts < latest_ts;
 
     if !settled {
-        // Prioritize alternating two-controller write wars (even when generation advances).
+        // Prioritize alternating two-controller write wars involving the target.
         for (key, tracker) in wars {
-            if tracker.seen_writers.len() >= 2 && tracker.true_bounces >= war_bounce_threshold {
+            let target_participates = target_managers
+                .is_none_or(|targets| tracker.warring_writers.iter().any(|w| targets.contains(w)));
+            if tracker.warring_writers.len() >= 2
+                && tracker.true_bounces >= war_bounce_threshold
+                && target_participates
+            {
                 return QuiescenceVerdict::TwoControllerWriteWar {
                     key,
-                    managers: tracker.seen_writers.into_iter().collect(),
+                    managers: tracker.warring_writers.into_iter().collect(),
                     rv_changes: tracker.alt_transitions.max(threshold),
                 };
             }
@@ -428,5 +444,129 @@ mod tests {
                 elapsed_quiet_secs: 1
             }
         );
+    }
+
+    #[test]
+    fn non_target_or_disjoint_field_updates_never_trigger_write_war() {
+        let k = key("svc");
+        let target = BTreeSet::from(["minkgw-controller".to_string()]);
+
+        // Astra's scenario: last_manager alternates A, B, A, B while field_owners stay fixed
+        // (A owns f:spec, B owns f:status), and neither is the target controller.
+        let disjoint_fields = [
+            frame_with_fields(
+                0,
+                &k,
+                Some(1),
+                "10",
+                Some("ctrl-a"),
+                BTreeMap::from([
+                    ("f:spec".into(), "ctrl-a".into()),
+                    ("f:status".into(), "ctrl-b".into()),
+                ]),
+            ),
+            frame_with_fields(
+                1,
+                &k,
+                Some(1),
+                "11",
+                Some("ctrl-b"),
+                BTreeMap::from([
+                    ("f:spec".into(), "ctrl-a".into()),
+                    ("f:status".into(), "ctrl-b".into()),
+                ]),
+            ),
+            frame_with_fields(
+                2,
+                &k,
+                Some(2),
+                "12",
+                Some("ctrl-a"),
+                BTreeMap::from([
+                    ("f:spec".into(), "ctrl-a".into()),
+                    ("f:status".into(), "ctrl-b".into()),
+                ]),
+            ),
+            frame_with_fields(
+                3,
+                &k,
+                Some(2),
+                "13",
+                Some("ctrl-b"),
+                BTreeMap::from([
+                    ("f:spec".into(), "ctrl-a".into()),
+                    ("f:status".into(), "ctrl-b".into()),
+                ]),
+            ),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&disjoint_fields, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Settling { .. }
+        ));
+
+        // Target owns f:spec and external status controller owns f:status -> still not a write war!
+        let target_vs_status = [
+            frame_with_fields(
+                0,
+                &k,
+                Some(1),
+                "10",
+                Some("minkgw-controller"),
+                BTreeMap::from([
+                    ("f:spec".into(), "minkgw-controller".into()),
+                    ("f:status".into(), "kube-controller-manager".into()),
+                ]),
+            ),
+            frame_with_fields(
+                1,
+                &k,
+                Some(1),
+                "11",
+                Some("kube-controller-manager"),
+                BTreeMap::from([
+                    ("f:spec".into(), "minkgw-controller".into()),
+                    ("f:status".into(), "kube-controller-manager".into()),
+                ]),
+            ),
+            frame_with_fields(
+                2,
+                &k,
+                Some(2),
+                "12",
+                Some("minkgw-controller"),
+                BTreeMap::from([
+                    ("f:spec".into(), "minkgw-controller".into()),
+                    ("f:status".into(), "kube-controller-manager".into()),
+                ]),
+            ),
+            frame_with_fields(
+                3,
+                &k,
+                Some(2),
+                "13",
+                Some("kube-controller-manager"),
+                BTreeMap::from([
+                    ("f:spec".into(), "minkgw-controller".into()),
+                    ("f:status".into(), "kube-controller-manager".into()),
+                ]),
+            ),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&target_vs_status, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Settling { .. }
+        ));
+
+        // Even actual same-field bouncing between two unrelated controllers A and B
+        // does not implicate the target when neither A nor B is in target_managers.
+        let bystander_war = [
+            frame(0, &k, Some(1), "10", Some("ctrl-a")),
+            frame(1, &k, Some(1), "11", Some("ctrl-b")),
+            frame(2, &k, Some(1), "12", Some("ctrl-a")),
+            frame(3, &k, Some(1), "13", Some("ctrl-b")),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&bystander_war, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Settling { .. }
+        ));
     }
 }

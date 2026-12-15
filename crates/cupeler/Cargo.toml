@@ -16,7 +16,9 @@ cupeler-controller.workspace = true
 cupeler-core.workspace = true
 cupeler-sandbox.workspace = true
 cupeler-types.workspace = true
+k8s-openapi.workspace = true
 kube.workspace = true
+serde_json.workspace = true
 serde_yaml_ng.workspace = true
 
 [dev-dependencies]

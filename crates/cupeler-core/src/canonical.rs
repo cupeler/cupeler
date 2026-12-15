@@ -123,17 +123,43 @@ fn remove_owned_path(v: &mut Value, path: &[String]) {
     remove_path(v, &refs);
 }
 
-/// Normalizes a provisioned child object for prod vs shadow observable diffing.
-///
-/// Compares the entire object minus `.status`, resolving recreated owner UIDs
-/// through `owner_uid_map` and removing server-allocated defaults (such as
-/// `Service.spec.clusterIP`, `ports[*].nodePort`, `PVC.spec.volumeName`,
-/// `Pod.spec.nodeName`) plus user-configured [`IgnorePathRule`]s.
+/// Normalizes a provisioned child object for prod vs shadow observable diffing
+/// without target-manager filtering.
 #[must_use]
 pub fn canonicalize_child_object(
     obj: &StoredObject,
     owner_uid_map: &BTreeMap<String, String>,
     ignore_paths: &[IgnorePathRule],
+) -> Value {
+    canonicalize_child_object_for_target(obj, owner_uid_map, ignore_paths, None)
+}
+
+const BUILTIN_STAMPED_ANNOTATIONS: &[&str] = &[
+    "deployment.kubernetes.io/revision",
+    "deprecated.daemonset.template.generation",
+    "pv.kubernetes.io/bind-completed",
+    "pv.kubernetes.io/bound-by-controller",
+    "batch.kubernetes.io/job-tracking",
+];
+
+const BUILTIN_CONTROLLER_FINALIZERS: &[&str] = &[
+    "kubernetes.io/pvc-protection",
+    "kubernetes.io/pv-protection",
+    "service.kubernetes.io/load-balancer-cleanup",
+];
+
+/// Normalizes a provisioned child object for prod vs shadow observable diffing.
+///
+/// Compares the entire object minus `.status`, resolving recreated owner UIDs
+/// through `owner_uid_map`, removing server-allocated defaults (while preserving
+/// `"None"` on headless Services), stripping built-in/non-target stamped
+/// annotations and finalizers, and honoring user-configured [`IgnorePathRule`]s.
+#[must_use]
+pub fn canonicalize_child_object_for_target(
+    obj: &StoredObject,
+    owner_uid_map: &BTreeMap<String, String>,
+    ignore_paths: &[IgnorePathRule],
+    target_managers: Option<&std::collections::BTreeSet<String>>,
 ) -> Value {
     let mut raw = obj.raw.clone();
     if let Some(root) = raw.as_object_mut() {
@@ -158,6 +184,9 @@ pub fn canonicalize_child_object(
     if obj.key.gvr.group.is_empty() {
         match obj.key.gvr.resource.as_str() {
             "services" => {
+                let is_headless = raw.pointer("/spec/clusterIP").and_then(Value::as_str)
+                    == Some("None")
+                    || raw.pointer("/spec/clusterIPs/0").and_then(Value::as_str) == Some("None");
                 for p in [
                     &["spec", "clusterIP"][..],
                     &["spec", "clusterIPs"][..],
@@ -166,6 +195,11 @@ pub fn canonicalize_child_object(
                     &["spec", "healthCheckNodePort"][..],
                 ] {
                     remove_path(&mut raw, p);
+                }
+                if is_headless
+                    && let Some(spec_obj) = raw.get_mut("spec").and_then(Value::as_object_mut)
+                {
+                    spec_obj.insert("clusterIP".into(), Value::String("None".into()));
                 }
                 if let Some(ports) = raw.pointer_mut("/spec/ports").and_then(Value::as_array_mut) {
                     for port in ports {
@@ -177,23 +211,39 @@ pub fn canonicalize_child_object(
             }
             "persistentvolumeclaims" => {
                 remove_path(&mut raw, &["spec", "volumeName"]);
-                remove_path(
-                    &mut raw,
-                    &["metadata", "annotations", "pv.kubernetes.io/bind-completed"],
-                );
-                remove_path(
-                    &mut raw,
-                    &[
-                        "metadata",
-                        "annotations",
-                        "pv.kubernetes.io/bound-by-controller",
-                    ],
-                );
             }
             "pods" => {
                 remove_path(&mut raw, &["spec", "nodeName"]);
             }
             _ => {}
+        }
+    }
+
+    for ann in BUILTIN_STAMPED_ANNOTATIONS {
+        remove_path(&mut raw, &["metadata", "annotations", ann]);
+    }
+    if let Some(finalizers) = raw
+        .pointer_mut("/metadata/finalizers")
+        .and_then(Value::as_array_mut)
+    {
+        finalizers.retain(|f| {
+            f.as_str()
+                .is_none_or(|name| !BUILTIN_CONTROLLER_FINALIZERS.contains(&name))
+        });
+    }
+
+    if let Some(targets) = target_managers
+        && obj.managers().any(|m| targets.contains(m))
+    {
+        for (path, owner) in obj.managed_field_path_owners() {
+            if targets.contains(&owner) {
+                continue;
+            }
+            if let Some(ann_key) = path.strip_prefix("f:metadata.f:annotations.f:") {
+                remove_path(&mut raw, &["metadata", "annotations", ann_key]);
+            } else if let Some(lbl_key) = path.strip_prefix("f:metadata.f:labels.f:") {
+                remove_path(&mut raw, &["metadata", "labels", lbl_key]);
+            }
         }
     }
 
@@ -204,13 +254,23 @@ pub fn canonicalize_child_object(
     }
 
     let mut canon = canonicalize_value(&raw, true);
-    if let Some(meta) = canon.get_mut("metadata").and_then(Value::as_object_mut)
-        && meta
-            .get("annotations")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
-    {
-        meta.remove("annotations");
+    if let Some(meta) = canon.get_mut("metadata").and_then(Value::as_object_mut) {
+        for field in ["annotations", "labels"] {
+            if meta
+                .get(field)
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                meta.remove(field);
+            }
+        }
+        if meta
+            .get("finalizers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            meta.remove("finalizers");
+        }
     }
     canon
 }
@@ -347,6 +407,77 @@ mod tests {
         assert_eq!(
             canonicalize_child_object(&prod_svc, &uid_map, &rules),
             canonicalize_child_object(&shadow_svc, &BTreeMap::new(), &rules)
+        );
+    }
+
+    #[test]
+    fn headless_service_and_builtin_metadata_stamps_are_handled_correctly() {
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+
+        let headless_svc = StoredObject::new(
+            ObjectKey::namespaced(svc_gvr.clone(), "apps", "svc"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "svc", "namespace": "apps"},
+                "spec": {"clusterIP": "None", "clusterIPs": ["None"], "ports": [{"port": 80}]}
+            }),
+        );
+        let allocated_svc_a = StoredObject::new(
+            ObjectKey::namespaced(svc_gvr.clone(), "apps", "svc"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "svc", "namespace": "apps"},
+                "spec": {"clusterIP": "10.96.0.10", "clusterIPs": ["10.96.0.10"], "ports": [{"port": 80}]}
+            }),
+        );
+        let allocated_svc_b = StoredObject::new(
+            ObjectKey::namespaced(svc_gvr, "apps", "svc"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "svc", "namespace": "apps"},
+                "spec": {"clusterIP": "10.96.55.99", "clusterIPs": ["10.96.55.99"], "ports": [{"port": 80}]}
+            }),
+        );
+
+        let empty_uid_map = BTreeMap::new();
+        assert_eq!(
+            canonicalize_child_object(&allocated_svc_a, &empty_uid_map, &[]),
+            canonicalize_child_object(&allocated_svc_b, &empty_uid_map, &[])
+        );
+        assert_ne!(
+            canonicalize_child_object(&headless_svc, &empty_uid_map, &[]),
+            canonicalize_child_object(&allocated_svc_a, &empty_uid_map, &[])
+        );
+
+        let prod_dep = StoredObject::new(
+            ObjectKey::namespaced(dep_gvr.clone(), "apps", "web"),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps",
+                    "annotations": {"deployment.kubernetes.io/revision": "4"}
+                },
+                "spec": {"replicas": 1}
+            }),
+        );
+        let shadow_dep = StoredObject::new(
+            ObjectKey::namespaced(dep_gvr, "apps", "web"),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "apps"},
+                "spec": {"replicas": 1}
+            }),
+        );
+        assert_eq!(
+            canonicalize_child_object(&prod_dep, &empty_uid_map, &[]),
+            canonicalize_child_object(&shadow_dep, &empty_uid_map, &[])
         );
     }
 }

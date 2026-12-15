@@ -3,10 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{AssayMode, CupelSpec, DiscoveryPolicy, GvrSelector};
+use cupeler_types::{AssayMode, CupelSpec, GvrSelector};
 
 use crate::ownership::is_noise_resource;
-use crate::snapshot::ClusterSnapshot;
 
 /// Single RBAC policy rule bound to the target controller's `ServiceAccount`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,6 +44,46 @@ pub struct ControllerTargetInfo {
 }
 
 impl ControllerTargetInfo {
+    /// Returns the union [`ResourceScope`] granted by the target workload's
+    /// `ServiceAccount` RBAC for `required_any_verb` on `gvr` (and optional `subresource`),
+    /// ignoring `resourceNames`-restricted rules.
+    #[must_use]
+    pub fn granted_scope_for_gvr(
+        &self,
+        gvr: &GvrSelector,
+        required_any_verb: &[&str],
+        subresource: Option<&str>,
+    ) -> Option<ResourceScope> {
+        let wanted_resource = match subresource {
+            Some(sub) => format!("{}/{sub}", gvr.resource),
+            None => gvr.resource.clone(),
+        };
+        let wildcard_subresource = subresource.map(|sub| format!("*/{sub}"));
+
+        let mut scope: Option<ResourceScope> = None;
+        for rule in &self.rbac_rules {
+            if !rule.resource_names.is_empty() {
+                continue;
+            }
+            let group_ok = rule.api_groups.iter().any(|g| g == "*" || g == &gvr.group);
+            let res_ok = rule.resources.iter().any(|r| {
+                r == "*"
+                    || *r == wanted_resource
+                    || wildcard_subresource.as_ref().is_some_and(|w| r == w)
+            });
+            let verb_ok = required_any_verb
+                .iter()
+                .any(|req| rule.verbs.iter().any(|v| v == "*" || v == *req));
+            if group_ok && res_ok && verb_ok {
+                match &mut scope {
+                    None => scope = Some(ResourceScope::from_namespace(rule.namespace.as_deref())),
+                    Some(existing) => existing.merge(rule.namespace.as_deref()),
+                }
+            }
+        }
+        scope
+    }
+
     /// Returns `true` if the target workload's `ServiceAccount` RBAC grants any
     /// verb in `required_any_verb` on `gvr` (and optional `subresource`) within
     /// `object_ns` (`None` requires a cluster-scoped `ClusterRoleBinding` rule).
@@ -56,32 +95,8 @@ impl ControllerTargetInfo {
         required_any_verb: &[&str],
         subresource: Option<&str>,
     ) -> bool {
-        let wanted_resource = match subresource {
-            Some(sub) => format!("{}/{sub}", gvr.resource),
-            None => gvr.resource.clone(),
-        };
-        let wildcard_subresource = subresource.map(|sub| format!("*/{sub}"));
-
-        self.rbac_rules.iter().any(|rule| {
-            let scope_ok = match (&rule.namespace, object_ns) {
-                (None, _) => true,
-                (Some(rns), Some(ons)) => rns == ons,
-                (Some(_), None) => false,
-            };
-            if !scope_ok || !rule.resource_names.is_empty() {
-                return false;
-            }
-            let group_ok = rule.api_groups.iter().any(|g| g == "*" || g == &gvr.group);
-            let res_ok = rule.resources.iter().any(|r| {
-                r == "*"
-                    || *r == wanted_resource
-                    || wildcard_subresource.as_ref().is_some_and(|w| r == w)
-            });
-            let verb_ok = required_any_verb
-                .iter()
-                .any(|req| rule.verbs.iter().any(|v| v == "*" || v == *req));
-            group_ok && res_ok && verb_ok
-        })
+        self.granted_scope_for_gvr(gvr, required_any_verb, subresource)
+            .is_some_and(|sc| sc.allows_namespace(object_ns))
     }
 }
 
@@ -90,7 +105,7 @@ impl ControllerTargetInfo {
 pub fn validate_discovery_rbac(
     target: &ControllerTargetInfo,
     spec: &CupelSpec,
-    cupel_ns: &str,
+    _cupel_ns: &str,
 ) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     let read_verbs = ["get", "list", "watch"];
@@ -98,7 +113,10 @@ pub fn validate_discovery_rbac(
     let delete_verbs = ["delete", "deletecollection"];
 
     for gvr in &spec.discovery.extra_input_gvrs {
-        if !target.allows_gvr(gvr, Some(cupel_ns), &read_verbs, None) {
+        if target
+            .granted_scope_for_gvr(gvr, &read_verbs, None)
+            .is_none()
+        {
             errors.push(format!(
                 "target ServiceAccount is not authorized to read extraInputGvr `{gvr}`"
             ));
@@ -106,7 +124,10 @@ pub fn validate_discovery_rbac(
     }
 
     for gvr in &spec.discovery.extra_output_gvrs {
-        if !target.allows_gvr(gvr, Some(cupel_ns), &write_verbs, None) {
+        if target
+            .granted_scope_for_gvr(gvr, &write_verbs, None)
+            .is_none()
+        {
             errors.push(format!(
                 "target ServiceAccount is not authorized to write extraOutputGvr `{gvr}`"
             ));
@@ -151,6 +172,84 @@ pub fn validate_discovery_rbac(
     }
 }
 
+/// Namespace applicability scope for a GVR in [`DiscoveredFootprint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceScope {
+    /// Accessible cluster-wide (`ClusterRoleBinding` or explicit unscoped grant).
+    Cluster,
+    /// Accessible only inside the named namespaces (`RoleBinding` grants).
+    Namespaces(BTreeSet<String>),
+}
+
+impl ResourceScope {
+    /// Constructs a [`ResourceScope`] from an RBAC/selector optional namespace.
+    #[must_use]
+    pub fn from_namespace(ns: Option<&str>) -> Self {
+        match ns {
+            Some(n) => Self::Namespaces(BTreeSet::from([n.to_string()])),
+            None => Self::Cluster,
+        }
+    }
+
+    /// Merges another RBAC/selector namespace grant into this scope.
+    pub fn merge(&mut self, ns: Option<&str>) {
+        match (self, ns) {
+            (this @ Self::Namespaces(_), None) => *this = Self::Cluster,
+            (Self::Namespaces(set), Some(n)) => {
+                set.insert(n.to_string());
+            }
+            (Self::Cluster, _) => {}
+        }
+    }
+
+    /// Unions `other` into `self`.
+    pub fn union_with(&mut self, other: Self) {
+        match other {
+            Self::Cluster => *self = Self::Cluster,
+            Self::Namespaces(ns_set) => {
+                for n in ns_set {
+                    self.merge(Some(&n));
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `obj_ns` falls within this scope (`None` requires `Cluster`).
+    #[must_use]
+    pub fn allows_namespace(&self, obj_ns: Option<&str>) -> bool {
+        match self {
+            Self::Cluster => true,
+            Self::Namespaces(set) => obj_ns.is_some_and(|n| set.contains(n)),
+        }
+    }
+}
+
+fn insert_scope(
+    scopes: &mut BTreeMap<GvrSelector, ResourceScope>,
+    gvr: GvrSelector,
+    grant_ns: Option<&str>,
+) {
+    match scopes.get_mut(&gvr) {
+        Some(existing) => existing.merge(grant_ns),
+        None => {
+            scopes.insert(gvr, ResourceScope::from_namespace(grant_ns));
+        }
+    }
+}
+
+fn insert_resource_scope(
+    scopes: &mut BTreeMap<GvrSelector, ResourceScope>,
+    gvr: GvrSelector,
+    scope: ResourceScope,
+) {
+    match scopes.get_mut(&gvr) {
+        Some(existing) => existing.union_with(scope),
+        None => {
+            scopes.insert(gvr, scope);
+        }
+    }
+}
+
 /// Discovered input/output footprint for a target operator.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredFootprint {
@@ -160,35 +259,125 @@ pub struct DiscoveredFootprint {
     pub output_gvrs: BTreeSet<GvrSelector>,
     /// Resources whose `/status` subresource this controller writes.
     pub status_output_gvrs: BTreeSet<GvrSelector>,
+    /// Namespace scopes for `input_gvrs`.
+    pub input_scopes: BTreeMap<GvrSelector, ResourceScope>,
+    /// Namespace scopes for `output_gvrs`.
+    pub output_scopes: BTreeMap<GvrSelector, ResourceScope>,
+    /// Namespace scopes for output GVRs on which the target holds `create` permission.
+    pub creatable_output_scopes: BTreeMap<GvrSelector, ResourceScope>,
+    /// Namespace scopes for `status_output_gvrs`.
+    pub status_output_scopes: BTreeMap<GvrSelector, ResourceScope>,
     /// Field managers explicitly configured via `spec.discovery.fieldManagers`.
     pub explicit_field_managers: BTreeSet<String>,
     /// Exact controller manager names used for Lease and quiescence attribution.
     pub target_managers: BTreeSet<String>,
     /// `true` if any RBAC rule carried a wildcard (`*`) that cannot be expanded offline.
     pub has_wildcard_rbac: bool,
+    /// `true` if any non-builtin custom resource RBAC rule lacked both `served_versions` and an explicit spec version.
+    pub has_unversioned_custom_resources: bool,
     /// Number of skipped wildcard RBAC entries.
     pub skipped_wildcard_rules: usize,
 }
 
-fn infer_versions(
+impl DiscoveredFootprint {
+    fn check_scope(
+        scopes: &BTreeMap<GvrSelector, ResourceScope>,
+        fallback: &BTreeSet<GvrSelector>,
+        key: &cupeler_types::ObjectKey,
+    ) -> bool {
+        if !scopes.is_empty() {
+            scopes
+                .get(&key.gvr)
+                .is_some_and(|sc| sc.allows_namespace(key.namespace.as_deref()))
+        } else {
+            fallback.contains(&key.gvr)
+        }
+    }
+
+    /// Returns `true` if `key` is within the controller's read/input scope.
+    #[must_use]
+    pub fn allows_input(&self, key: &cupeler_types::ObjectKey) -> bool {
+        Self::check_scope(&self.input_scopes, &self.input_gvrs, key)
+    }
+
+    /// Returns `true` if `key` is within the controller's write/output scope.
+    #[must_use]
+    pub fn allows_output(&self, key: &cupeler_types::ObjectKey) -> bool {
+        Self::check_scope(&self.output_scopes, &self.output_gvrs, key)
+    }
+
+    /// Returns `true` if the target controller holds `create` permission for `key` within its namespace scope.
+    #[must_use]
+    pub fn allows_create(&self, key: &cupeler_types::ObjectKey) -> bool {
+        if !self.creatable_output_scopes.is_empty() || !self.output_scopes.is_empty() {
+            self.creatable_output_scopes
+                .get(&key.gvr)
+                .is_some_and(|sc| sc.allows_namespace(key.namespace.as_deref()))
+        } else {
+            self.output_gvrs.contains(&key.gvr)
+        }
+    }
+
+    /// Returns `true` if `key` is within the controller's `/status` write scope.
+    #[must_use]
+    pub fn allows_status_output(&self, key: &cupeler_types::ObjectKey) -> bool {
+        Self::check_scope(&self.status_output_scopes, &self.status_output_gvrs, key)
+    }
+
+    /// Returns `true` if `key` falls inside any discovered input, output, or status scope.
+    #[must_use]
+    pub fn allows_any(&self, key: &cupeler_types::ObjectKey) -> bool {
+        self.allows_input(key) || self.allows_output(key) || self.allows_status_output(key)
+    }
+}
+
+fn is_builtin_v1_group(group: &str) -> bool {
+    matches!(
+        group,
+        "" | "apps"
+            | "autoscaling"
+            | "batch"
+            | "coordination.k8s.io"
+            | "discovery.k8s.io"
+            | "networking.k8s.io"
+            | "policy"
+            | "rbac.authorization.k8s.io"
+            | "admissionregistration.k8s.io"
+            | "storage.k8s.io"
+            | "apiextensions.k8s.io"
+            | "apiregistration.k8s.io"
+    )
+}
+
+fn resolve_versions(
     group: &str,
     resource: &str,
-    sample: &ClusterSnapshot,
     served_versions: &BTreeMap<(String, String), String>,
-) -> Vec<String> {
-    let observed: BTreeSet<String> = sample
-        .objects
-        .keys()
-        .filter(|k| k.gvr.group == group && k.gvr.resource == resource)
-        .map(|k| k.gvr.version.clone())
-        .collect();
-    if !observed.is_empty() {
-        return observed.into_iter().collect();
-    }
+    spec: &CupelSpec,
+) -> Option<Vec<String>> {
     if let Some(preferred) = served_versions.get(&(group.to_string(), resource.to_string())) {
-        return vec![preferred.clone()];
+        return Some(vec![preferred.clone()]);
     }
-    vec!["v1".to_string()]
+    let spec_versions: BTreeSet<String> = spec
+        .discovery
+        .extra_input_gvrs
+        .iter()
+        .chain(&spec.discovery.extra_output_gvrs)
+        .chain(spec.discovery.extra_child_selectors.iter().map(|s| &s.gvr))
+        .chain(spec.discovery.recovery_evidence.iter().map(|s| &s.gvr))
+        .chain(spec.status_strip.iter().map(|r| &r.gvr))
+        .chain(spec.replay_external_status.rules.iter().map(|r| &r.gvr))
+        .chain(spec.diff.ignore_paths.iter().filter_map(|r| r.gvr.as_ref()))
+        .filter(|g| g.group == group && g.resource == resource && !g.version.is_empty())
+        .map(|g| g.version.clone())
+        .collect();
+    if !spec_versions.is_empty() {
+        return Some(spec_versions.into_iter().collect());
+    }
+    if is_builtin_v1_group(group) {
+        return Some(vec!["v1".to_string()]);
+    }
+    None
 }
 
 fn has_read_verb(verbs: &[String]) -> bool {
@@ -206,14 +395,15 @@ fn has_write_verb(verbs: &[String]) -> bool {
     })
 }
 
-/// Discovers input GVRs, output GVRs, `/status` outputs, and field managers
-/// from RBAC rules, API discovery versions, and explicit [`DiscoveryPolicy`].
+fn has_create_verb(verbs: &[String]) -> bool {
+    verbs.iter().any(|v| matches!(v.as_str(), "create" | "*"))
+}
+
+/// Discovers input GVRs, output GVRs, `/status` outputs, namespace scopes, and
+/// field managers from RBAC rules, API discovery `served_versions`, and `spec`.
 #[must_use]
-pub fn discover_footprint(
-    target: &ControllerTargetInfo,
-    policy: &DiscoveryPolicy,
-    sample: &ClusterSnapshot,
-) -> DiscoveredFootprint {
+pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> DiscoveredFootprint {
+    let policy = &spec.discovery;
     let mut fp = DiscoveredFootprint::default();
 
     for mgr in &policy.field_managers {
@@ -246,6 +436,7 @@ pub fn discover_footprint(
             }
             let is_read = has_read_verb(&rule.verbs);
             let is_write = has_write_verb(&rule.verbs);
+            let is_create = has_create_verb(&rule.verbs);
             for group in &rule.api_groups {
                 if group == "*" {
                     fp.has_wildcard_rbac = true;
@@ -260,10 +451,19 @@ pub fn discover_footprint(
                     }
                     if let Some(base) = res.strip_suffix("/status") {
                         if is_write && !is_noise_resource(group, base) {
-                            for ver in infer_versions(group, base, sample, &target.served_versions)
-                            {
-                                fp.status_output_gvrs
-                                    .insert(GvrSelector::new(group, ver, base));
+                            match resolve_versions(group, base, &target.served_versions, spec) {
+                                Some(versions) => {
+                                    for ver in versions {
+                                        let gvr = GvrSelector::new(group, ver, base);
+                                        fp.status_output_gvrs.insert(gvr.clone());
+                                        insert_scope(
+                                            &mut fp.status_output_scopes,
+                                            gvr,
+                                            rule.namespace.as_deref(),
+                                        );
+                                    }
+                                }
+                                None => fp.has_unversioned_custom_resources = true,
                             }
                         }
                         continue;
@@ -271,14 +471,36 @@ pub fn discover_footprint(
                     if res.contains('/') || is_noise_resource(group, res) {
                         continue;
                     }
-                    for ver in infer_versions(group, res, sample, &target.served_versions) {
-                        let gvr = GvrSelector::new(group, ver, res);
-                        if is_read {
-                            fp.input_gvrs.insert(gvr.clone());
+                    match resolve_versions(group, res, &target.served_versions, spec) {
+                        Some(versions) => {
+                            for ver in versions {
+                                let gvr = GvrSelector::new(group, ver, res);
+                                if is_read {
+                                    fp.input_gvrs.insert(gvr.clone());
+                                    insert_scope(
+                                        &mut fp.input_scopes,
+                                        gvr.clone(),
+                                        rule.namespace.as_deref(),
+                                    );
+                                }
+                                if is_write {
+                                    fp.output_gvrs.insert(gvr.clone());
+                                    insert_scope(
+                                        &mut fp.output_scopes,
+                                        gvr.clone(),
+                                        rule.namespace.as_deref(),
+                                    );
+                                }
+                                if is_create {
+                                    insert_scope(
+                                        &mut fp.creatable_output_scopes,
+                                        gvr,
+                                        rule.namespace.as_deref(),
+                                    );
+                                }
+                            }
                         }
-                        if is_write {
-                            fp.output_gvrs.insert(gvr);
-                        }
+                        None => fp.has_unversioned_custom_resources = true,
                     }
                 }
             }
@@ -287,9 +509,57 @@ pub fn discover_footprint(
 
     for gvr in &policy.extra_input_gvrs {
         fp.input_gvrs.insert(gvr.clone());
+        let scope = target
+            .granted_scope_for_gvr(gvr, &["get", "list", "watch"], None)
+            .unwrap_or(ResourceScope::Cluster);
+        insert_resource_scope(&mut fp.input_scopes, gvr.clone(), scope);
     }
     for gvr in &policy.extra_output_gvrs {
         fp.output_gvrs.insert(gvr.clone());
+        let scope = target
+            .granted_scope_for_gvr(
+                gvr,
+                &["create", "update", "patch", "delete", "deletecollection"],
+                None,
+            )
+            .unwrap_or(ResourceScope::Cluster);
+        insert_resource_scope(&mut fp.output_scopes, gvr.clone(), scope);
+        if let Some(create_scope) = target.granted_scope_for_gvr(gvr, &["create"], None) {
+            insert_resource_scope(&mut fp.creatable_output_scopes, gvr.clone(), create_scope);
+        } else if !policy.auto_rbac {
+            insert_resource_scope(
+                &mut fp.creatable_output_scopes,
+                gvr.clone(),
+                ResourceScope::Cluster,
+            );
+        }
+    }
+    for sel in &policy.extra_child_selectors {
+        fp.output_gvrs.insert(sel.gvr.clone());
+        insert_scope(
+            &mut fp.output_scopes,
+            sel.gvr.clone(),
+            sel.namespace.as_deref(),
+        );
+        insert_scope(
+            &mut fp.creatable_output_scopes,
+            sel.gvr.clone(),
+            sel.namespace.as_deref(),
+        );
+    }
+    for sel in &policy.recovery_evidence {
+        fp.input_gvrs.insert(sel.gvr.clone());
+        fp.output_gvrs.insert(sel.gvr.clone());
+        insert_scope(
+            &mut fp.input_scopes,
+            sel.gvr.clone(),
+            sel.namespace.as_deref(),
+        );
+        insert_scope(
+            &mut fp.output_scopes,
+            sel.gvr.clone(),
+            sel.namespace.as_deref(),
+        );
     }
 
     fp
@@ -298,29 +568,34 @@ pub fn discover_footprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::StoredObject;
-    use cupeler_types::{ChildSelector, CupelSpec, ObjectKey, TargetRef};
-    use serde_json::json;
+    use cupeler_types::{ChildSelector, CupelSpec, DiscoveryPolicy, ObjectKey, TargetRef};
+
+    fn test_spec(policy: DiscoveryPolicy) -> CupelSpec {
+        CupelSpec {
+            target_ref: TargetRef {
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                name: "minkgw-controller".into(),
+                namespace: None,
+            },
+            mode: AssayMode::Audit,
+            schedule_interval_seconds: 300,
+            prod_quiet_period_seconds: 30,
+            oracle_quiet_period_seconds: 15,
+            max_settle_timeout_seconds: 180,
+            discovery: policy,
+            status_strip: Vec::new(),
+            replay_external_status: Default::default(),
+            pod_overrides: Default::default(),
+            diff: Default::default(),
+            sandbox: Default::default(),
+            remediation: Default::default(),
+        }
+    }
 
     #[test]
     fn discovers_inputs_outputs_status_and_field_managers_from_rbac() {
-        let mut sample = ClusterSnapshot::default();
         let tcp_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
-        sample.insert(StoredObject::new(
-            ObjectKey::namespaced(tcp_gvr.clone(), "apps", "r"),
-            json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "TCPRoute",
-                "metadata": {
-                    "name": "r",
-                    "namespace": "apps",
-                    "managedFields": [
-                        {"manager": "minkgw-controller-ssa", "operation": "Apply"},
-                        {"manager": "kubectl", "operation": "Apply"}
-                    ]
-                }
-            }),
-        ));
 
         let target = ControllerTargetInfo {
             deployment_name: "minkgw-controller".into(),
@@ -329,10 +604,16 @@ mod tests {
             container_name: "manager".into(),
             image: "ghcr.io/minkgw/controller:v0.7.0".into(),
             args: vec!["--leader-elect=true".into()],
-            served_versions: BTreeMap::from([(
-                ("gateway.networking.k8s.io".into(), "gateways".into()),
-                "v1beta1".into(),
-            )]),
+            served_versions: BTreeMap::from([
+                (
+                    ("gateway.networking.k8s.io".into(), "gateways".into()),
+                    "v1beta1".into(),
+                ),
+                (
+                    ("gateway.networking.k8s.io".into(), "tcproutes".into()),
+                    "v1".into(),
+                ),
+            ]),
             rbac_rules: vec![
                 RbacRule {
                     api_groups: vec!["gateway.networking.k8s.io".into()],
@@ -382,7 +663,7 @@ mod tests {
             ..DiscoveryPolicy::default()
         };
 
-        let fp = discover_footprint(&target, &policy, &sample);
+        let fp = discover_footprint(&target, &test_spec(policy));
         assert!(fp.input_gvrs.contains(&tcp_gvr));
         assert!(fp.input_gvrs.contains(&GvrSelector::new(
             "gateway.networking.k8s.io",
@@ -415,6 +696,7 @@ mod tests {
         assert!(!fp.target_managers.contains("manager"));
         assert!(!fp.target_managers.contains("minkgw-controller-ssa"));
         assert!(!fp.has_wildcard_rbac);
+        assert!(!fp.has_unversioned_custom_resources);
     }
 
     #[test]
@@ -445,11 +727,7 @@ mod tests {
             ],
         };
 
-        let fp = discover_footprint(
-            &target,
-            &DiscoveryPolicy::default(),
-            &ClusterSnapshot::default(),
-        );
+        let fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
         assert!(fp.has_wildcard_rbac);
         assert_eq!(fp.skipped_wildcard_rules, 1);
 
@@ -518,8 +796,62 @@ mod tests {
             extra_input_gvrs: vec![GvrSelector::core("v1", "services")],
             ..DiscoveryPolicy::default()
         };
-        let fp = discover_footprint(&target, &policy, &ClusterSnapshot::default());
+        let fp = discover_footprint(&target, &test_spec(policy));
         assert_eq!(fp.input_gvrs.len(), 1);
         assert!(fp.output_gvrs.is_empty());
+    }
+
+    #[test]
+    fn namespaced_rbac_scopes_inputs_and_flags_unversioned_custom_resources() {
+        let secret_gvr = GvrSelector::core("v1", "secrets");
+        let target = ControllerTargetInfo {
+            deployment_name: "op".into(),
+            namespace: "apps-system".into(),
+            service_account: "sa".into(),
+            container_name: "op".into(),
+            image: "op:latest".into(),
+            args: vec![],
+            served_versions: BTreeMap::new(),
+            rbac_rules: vec![
+                RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["secrets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    namespace: Some("apps-system".into()),
+                    resource_names: Vec::new(),
+                },
+                RbacRule {
+                    api_groups: vec!["custom.example.io".into()],
+                    resources: vec!["widgets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    namespace: None,
+                    resource_names: Vec::new(),
+                },
+            ],
+        };
+
+        let fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
+        assert_eq!(
+            fp.input_scopes.get(&secret_gvr),
+            Some(&ResourceScope::Namespaces(BTreeSet::from([
+                "apps-system".to_string()
+            ])))
+        );
+        assert!(fp.allows_input(&ObjectKey::namespaced(
+            secret_gvr.clone(),
+            "apps-system",
+            "app-secret"
+        )));
+        assert!(!fp.allows_input(&ObjectKey::namespaced(
+            secret_gvr,
+            "kube-system",
+            "cluster-secret"
+        )));
+        // Unknown custom CRD without served_versions or explicit spec entry is flagged instead of guessing "v1".
+        assert!(fp.has_unversioned_custom_resources);
+        assert!(
+            !fp.input_gvrs
+                .contains(&GvrSelector::new("custom.example.io", "v1", "widgets"))
+        );
     }
 }

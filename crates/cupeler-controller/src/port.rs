@@ -8,22 +8,30 @@ use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::quiescence::{ObjectVersionSample, ObservationFrame};
 pub use cupeler_core::remediate::ObjectPreconditions;
 use cupeler_core::sanitize::apply_status_strip_rule;
-use cupeler_core::snapshot::ClusterSnapshot;
+use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_sandbox::backend::SandboxError;
-use cupeler_types::{Cupel, CupelStatus, ObjectKey, StatusStripRule, TargetRef};
+use cupeler_types::{Cupel, CupelStatus, GvrSelector, ObjectKey, StatusStripRule, TargetRef};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
+/// Annotation identifying which `Cupel` (`<ns>/<name>`) placed a remediation fence.
+pub const FENCED_BY_ANNOTATION: &str = "cupeler.org/fenced-by";
 /// Annotation storing the target workload's `spec.replicas` prior to fencing or circuit-breaking.
 pub const PRE_FENCE_REPLICAS_ANNOTATION: &str = "cupeler.org/pre-fence-replicas";
 /// Annotation storing the serialized [`PersistedFencePlan`] while fenced.
 pub const FENCE_PLAN_ANNOTATION: &str = "cupeler.org/fence-plan";
+/// Annotation indicating a target workload is currently circuit-broken (`"true"`).
+pub const CIRCUIT_BROKEN_ANNOTATION: &str = "cupeler.org/circuit-broken";
 /// Annotation identifying which `Cupel` (`<ns>/<name>`) set the circuit-breaker latch.
 pub const CIRCUIT_BROKEN_BY_ANNOTATION: &str = "cupeler.org/circuit-broken-by";
 /// Annotation recording the `Cupel.metadata.generation` that triggered circuit-breaking.
 pub const CIRCUIT_BROKEN_GEN_ANNOTATION: &str = "cupeler.org/circuit-broken-generation";
+/// Pod template annotation bumped to trigger a rolling restart after bounce or unfence.
+pub const RESTARTED_GEN_ANNOTATION: &str = "cupeler.org/restarted-generation";
+/// Default pause annotation applied when fencing or circuit-breaking a workload.
+pub const DEFAULT_PAUSE_ANNOTATION: &str = "cupeler.org/paused";
 
 /// Single scrub operation recorded inside [`PersistedFencePlan`].
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -64,10 +72,14 @@ pub struct PersistedFencePlan {
 /// and rollout readiness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetWorkloadStatus {
+    /// Target workload `metadata.uid`.
+    pub uid: String,
     /// Target workload `metadata.annotations`.
     pub annotations: BTreeMap<String, String>,
     /// Desired `spec.replicas`.
     pub spec_replicas: i32,
+    /// Observed running pod count (`status.replicas`).
+    pub status_replicas: i32,
     /// Desired `metadata.generation`.
     pub generation: i64,
     /// Observed `status.observedGeneration`.
@@ -86,6 +98,12 @@ impl TargetWorkloadStatus {
             && self.updated_replicas >= self.spec_replicas
             && self.available_replicas >= self.spec_replicas
     }
+
+    /// Returns `true` when both `spec.replicas` and `status.replicas` are `0`.
+    #[must_use]
+    pub fn are_pods_terminated(&self) -> bool {
+        self.spec_replicas == 0 && self.status_replicas == 0
+    }
 }
 
 /// Errors returned by [`ClusterPort`] operations.
@@ -103,6 +121,9 @@ pub enum PortError {
     /// Invalid or malformed object state.
     #[error("invalid object state: {0}")]
     Invalid(String),
+    /// Transient transport or apiserver availability failure (safe to retry).
+    #[error("transient cluster transport error: {0}")]
+    Transport(String),
     /// Failure originating from the scratch sandbox backend.
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
@@ -160,10 +181,16 @@ pub trait ClusterPort {
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError>;
 
-    /// Captures a consistent snapshot of target-related cluster objects.
+    /// Captures a consistent snapshot of target-related cluster objects scoped
+    /// to `footprint` (plus target namespace `coordination.k8s.io/v1` `Lease`s).
+    ///
+    /// Implementations MUST also include the real `v1/namespaces` (`Namespace`)
+    /// objects for every namespace referenced by returned objects (read with
+    /// `cupeler`'s own credentials) so `kine` pre-seeding never fails when a
+    /// namespaced target lacks `namespaces` RBAC.
     fn snapshot_cluster(
         &self,
-        footprint: Option<&DiscoveredFootprint>,
+        footprint: &DiscoveredFootprint,
         target_ns: &str,
     ) -> Result<ClusterSnapshot, PortError>;
 
@@ -272,8 +299,12 @@ pub enum WatchDelta {
 pub struct TargetWorkloadState {
     /// Target RBAC and container introspection data.
     pub info: ControllerTargetInfo,
+    /// Stable Kubernetes `metadata.uid` of the target `Deployment`.
+    pub uid: String,
     /// Current `spec.replicas`.
     pub replicas: i32,
+    /// When `true`, `status.replicas` stays `1` after scaling desired replicas to `0` until drained.
+    pub fence_drain_pending: bool,
     /// Deployment `metadata.annotations`.
     pub annotations: BTreeMap<String, String>,
     /// Pod template annotations (`spec.template.metadata.annotations`).
@@ -296,6 +327,8 @@ pub struct InMemoryCluster {
     pub workloads: BTreeMap<(String, String), TargetWorkloadState>,
     /// Target operator cluster objects.
     pub objects: ClusterSnapshot,
+    /// Namespaces omitted from automatic `v1/Namespace` injection in `snapshot_cluster` (for failure tests).
+    pub unseedable_namespaces: BTreeSet<String>,
     /// Optional explicit observation frames overriding default synthesis.
     pub custom_frames: Option<Vec<ObservationFrame>>,
     /// Ordered `Cupel` watch stream consumed by the controller reflector.
@@ -524,9 +557,16 @@ impl ClusterPort for InMemoryCluster {
             } else {
                 (1, 1, w.replicas, w.replicas)
             };
+        let status_replicas = if w.fence_drain_pending && w.replicas == 0 {
+            1
+        } else {
+            w.replicas
+        };
         Ok(TargetWorkloadStatus {
+            uid: w.uid.clone(),
             annotations: w.annotations.clone(),
             spec_replicas: w.replicas,
+            status_replicas,
             generation,
             observed_generation,
             updated_replicas,
@@ -538,7 +578,7 @@ impl ClusterPort for InMemoryCluster {
         &self,
         ns: &str,
         target_ref: &TargetRef,
-        _footprint: &DiscoveredFootprint,
+        footprint: &DiscoveredFootprint,
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError> {
         if let Some(frames) = &self.custom_frames {
@@ -548,7 +588,7 @@ impl ClusterPort for InMemoryCluster {
         if w.write_war_active
             && w.replicas > 0
             && w.annotations
-                .get("cupeler.org/circuit-broken")
+                .get(CIRCUIT_BROKEN_ANNOTATION)
                 .map(String::as_str)
                 != Some("true")
             && let Some(key) = &w.contested_key
@@ -575,7 +615,7 @@ impl ClusterPort for InMemoryCluster {
                                 generation: Some(1),
                                 resource_version: format!("{}", 100 + offset),
                                 last_manager: Some(mgr.into()),
-                                field_owners: BTreeMap::new(),
+                                field_owners: BTreeMap::from([("f:spec".into(), mgr.into())]),
                             },
                         )]),
                     }
@@ -587,6 +627,7 @@ impl ClusterPort for InMemoryCluster {
             .objects
             .objects
             .iter()
+            .filter(|(k, _)| footprint.allows_any(k))
             .map(|(k, o)| {
                 (
                     k.clone(),
@@ -628,10 +669,56 @@ impl ClusterPort for InMemoryCluster {
 
     fn snapshot_cluster(
         &self,
-        _footprint: Option<&DiscoveredFootprint>,
-        _target_ns: &str,
+        footprint: &DiscoveredFootprint,
+        target_ns: &str,
     ) -> Result<ClusterSnapshot, PortError> {
-        Ok(self.objects.clone())
+        let mut snap = ClusterSnapshot::default();
+        for (key, obj) in &self.objects.objects {
+            let is_target_lease = key.gvr.group == "coordination.k8s.io"
+                && key.gvr.resource == "leases"
+                && key.namespace.as_deref() == Some(target_ns);
+            if footprint.allows_any(key) || is_target_lease {
+                snap.insert(obj.clone());
+            }
+        }
+
+        let referenced_namespaces: BTreeSet<String> = snap
+            .objects
+            .keys()
+            .filter_map(|k| k.namespace.clone())
+            .collect();
+        let ns_gvr = GvrSelector {
+            group: String::new(),
+            version: "v1".into(),
+            resource: "namespaces".into(),
+        };
+        for ns in referenced_namespaces {
+            let ns_key = ObjectKey::cluster(ns_gvr.clone(), &ns);
+            if self.unseedable_namespaces.contains(&ns) {
+                snap.remove(&ns_key);
+                continue;
+            }
+            if !snap.objects.contains_key(&ns_key) {
+                if let Some(existing_ns) = self.objects.get(&ns_key) {
+                    snap.insert(existing_ns.clone());
+                } else {
+                    snap.insert(StoredObject::new(
+                        ns_key,
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": {
+                                "name": ns,
+                                "uid": format!("ns-uid-{ns}"),
+                                "resourceVersion": "1",
+                                "generation": 1
+                            }
+                        }),
+                    ));
+                }
+            }
+        }
+        Ok(snap)
     }
 
     fn apply_target_fence(
@@ -644,7 +731,7 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
         if let Some(owner) = fenced_by
-            && let Some(existing_owner) = w.annotations.get("cupeler.org/fenced-by")
+            && let Some(existing_owner) = w.annotations.get(FENCED_BY_ANNOTATION)
             && existing_owner != owner
         {
             return Err(PortError::Conflict(format!(
@@ -659,7 +746,7 @@ impl ClusterPort for InMemoryCluster {
         w.annotations.insert(pause_annotation.into(), "true".into());
         if let Some(owner) = fenced_by {
             w.annotations
-                .insert("cupeler.org/fenced-by".into(), owner.into());
+                .insert(FENCED_BY_ANNOTATION.into(), owner.into());
         }
         if let Some(plan) = fence_plan_json {
             w.annotations
@@ -677,10 +764,7 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
         if let Some(expected_owner) = fenced_by
-            && w.annotations
-                .get("cupeler.org/fenced-by")
-                .map(String::as_str)
-                != Some(expected_owner)
+            && w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(expected_owner)
         {
             return Ok(());
         }
@@ -709,14 +793,10 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
         if let Some(expected_owner) = fenced_by {
-            if w.annotations
-                .get("cupeler.org/fenced-by")
-                .map(String::as_str)
-                != Some(expected_owner)
-            {
+            if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(expected_owner) {
                 return Ok(());
             }
-            w.annotations.remove("cupeler.org/fenced-by");
+            w.annotations.remove(FENCED_BY_ANNOTATION);
         }
         w.annotations.remove(pause_annotation);
         w.annotations.remove(FENCE_PLAN_ANNOTATION);
@@ -727,11 +807,10 @@ impl ClusterPort for InMemoryCluster {
         } else if w.replicas == 0 {
             w.replicas = 1;
         }
+        w.fence_drain_pending = false;
         if w.replicas > 0 {
-            w.template_annotations.insert(
-                "cupeler.org/restarted-generation".into(),
-                restart_token.into(),
-            );
+            w.template_annotations
+                .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
         }
         Ok(())
     }
@@ -743,10 +822,8 @@ impl ClusterPort for InMemoryCluster {
         restart_token: &str,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
-        w.template_annotations.insert(
-            "cupeler.org/restarted-generation".into(),
-            restart_token.into(),
-        );
+        w.template_annotations
+            .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
         Ok(())
     }
 
@@ -773,7 +850,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
         }
         w.annotations
-            .insert("cupeler.org/circuit-broken".into(), "true".into());
+            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into());
         w.annotations
             .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into());
         w.annotations
@@ -799,12 +876,12 @@ impl ClusterPort for InMemoryCluster {
         {
             return Ok(());
         }
-        if !w.annotations.contains_key("cupeler.org/circuit-broken")
+        if !w.annotations.contains_key(CIRCUIT_BROKEN_ANNOTATION)
             && !w.annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION)
         {
             return Ok(());
         }
-        w.annotations.remove("cupeler.org/circuit-broken");
+        w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
         w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
         w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
         w.annotations.remove(pause_annotation);
@@ -816,10 +893,8 @@ impl ClusterPort for InMemoryCluster {
             w.replicas = 1;
         }
         if w.replicas > 0 {
-            w.template_annotations.insert(
-                "cupeler.org/restarted-generation".into(),
-                restart_token.into(),
-            );
+            w.template_annotations
+                .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
         }
         Ok(())
     }

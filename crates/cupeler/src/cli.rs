@@ -6,7 +6,108 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use cupeler_types::Cupel;
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
+    JSONSchemaProps, JSONSchemaPropsOrArray, JSONSchemaPropsOrBool,
+};
 use kube::CustomResourceExt;
+
+fn effective_schema(schema: &JSONSchemaProps) -> &JSONSchemaProps {
+    if schema.properties.is_some()
+        || schema.additional_properties.is_some()
+        || schema.items.is_some()
+    {
+        return schema;
+    }
+    for list in [&schema.all_of, &schema.any_of, &schema.one_of]
+        .into_iter()
+        .flatten()
+    {
+        for candidate in list {
+            if candidate.type_.as_deref() != Some("null")
+                && (candidate.properties.is_some()
+                    || candidate.additional_properties.is_some()
+                    || candidate.items.is_some()
+                    || candidate.all_of.is_some()
+                    || candidate.any_of.is_some()
+                    || candidate.one_of.is_some())
+            {
+                return effective_schema(candidate);
+            }
+        }
+    }
+    schema
+}
+
+fn check_unknown_fields_against_schema(
+    val: &serde_json::Value,
+    schema: &JSONSchemaProps,
+    path: &str,
+) -> Result<(), CliError> {
+    if schema.x_kubernetes_preserve_unknown_fields == Some(true) {
+        return Ok(());
+    }
+    let eff = effective_schema(schema);
+    if eff.x_kubernetes_preserve_unknown_fields == Some(true) {
+        return Ok(());
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(props) = &eff.properties {
+                for (k, child) in map {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    if let Some(prop_schema) = props.get(k) {
+                        check_unknown_fields_against_schema(child, prop_schema, &child_path)?;
+                    } else if let Some(JSONSchemaPropsOrBool::Schema(ap)) =
+                        &eff.additional_properties
+                    {
+                        check_unknown_fields_against_schema(child, ap, &child_path)?;
+                    } else if eff.additional_properties.is_none() {
+                        return Err(CliError::Validation(format!(
+                            "unknown field `{child_path}`"
+                        )));
+                    }
+                }
+            } else if let Some(JSONSchemaPropsOrBool::Schema(ap)) = &eff.additional_properties {
+                for (k, child) in map {
+                    let child_path = format!("{path}.{k}");
+                    check_unknown_fields_against_schema(child, ap, &child_path)?;
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            match &eff.items {
+                Some(JSONSchemaPropsOrArray::Schema(item_schema)) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        check_unknown_fields_against_schema(
+                            item,
+                            item_schema,
+                            &format!("{path}[{idx}]"),
+                        )?;
+                    }
+                }
+                Some(JSONSchemaPropsOrArray::Schemas(schemas)) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        if let Some(item_schema) = schemas.get(idx) {
+                            check_unknown_fields_against_schema(
+                                item,
+                                item_schema,
+                                &format!("{path}[{idx}]"),
+                            )?;
+                        }
+                    }
+                }
+                None => {}
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Parsed CLI subcommand.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +220,25 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
             }
             if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
                 return Err(CliError::Validation("kind must be `Cupel`".into()));
+            }
+            let raw_json: serde_json::Value = serde_yaml_ng::from_value(raw.clone())
+                .map_err(|e| CliError::Validation(e.to_string()))?;
+            let crd = Cupel::crd();
+            if let Some(root_schema) = crd
+                .spec
+                .versions
+                .first()
+                .and_then(|v| v.schema.as_ref())
+                .and_then(|s| s.open_api_v3_schema.as_ref())
+                && let Some(root_props) = &root_schema.properties
+            {
+                for section in ["spec", "status"] {
+                    if let (Some(section_val), Some(section_schema)) =
+                        (raw_json.get(section), root_props.get(section))
+                    {
+                        check_unknown_fields_against_schema(section_val, section_schema, section)?;
+                    }
+                }
             }
             let cupel: Cupel =
                 serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
@@ -249,6 +369,14 @@ mod tests {
             (
                 "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrips: []\n",
                 "unknown field",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  remediation:\n    cooldownSeconds: 5\n",
+                "spec.remediation.cooldownSeconds",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: WholeStatus\n      gvr:\n        version: v1\n        resource: services\n      bogus: 1\n",
+                "spec.statusStrip[0].bogus",
             ),
             (
                 "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: SharedSliceByField\n      gvr:\n        group: \"\"\n        version: v1\n        resource: services\n      slicePath: [\"spec\", \"ports\"]\n      field: name\n      value: http\n",
