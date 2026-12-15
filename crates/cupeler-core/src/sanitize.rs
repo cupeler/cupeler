@@ -333,6 +333,17 @@ fn prune_empty_status(raw: &mut Value) {
     }
 }
 
+fn has_path_with_prefix(
+    set: &BTreeSet<Vec<FieldPathSegment>>,
+    prefix: &[FieldPathSegment],
+) -> bool {
+    use std::ops::Bound;
+
+    set.range::<[FieldPathSegment], _>((Bound::Included(prefix), Bound::Unbounded))
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(prefix))
+}
+
 fn is_list_identity_leaf(path: &[FieldPathSegment]) -> bool {
     let Some((FieldPathSegment::Field(leaf), prefix)) = path.split_last() else {
         return false;
@@ -528,11 +539,7 @@ pub fn sanitize_snapshot(
             }
             let (mut regular_paths, mut identity_paths): (Vec<_>, Vec<_>) = target_paths
                 .into_iter()
-                .filter(|path| {
-                    !other_paths
-                        .iter()
-                        .any(|op| op.as_slice() == path.as_slice() || op.starts_with(path))
-                })
+                .filter(|path| !has_path_with_prefix(&other_paths, path))
                 .partition(|path| !is_list_identity_leaf(path));
             regular_paths.append(&mut identity_paths);
 
@@ -540,7 +547,7 @@ pub fn sanitize_snapshot(
             for path in regular_paths {
                 let allow_prune_key_only_item = if is_list_identity_leaf(&path) {
                     let item_prefix = &path[..path.len() - 1];
-                    !other_paths.iter().any(|op| op.starts_with(item_prefix))
+                    !has_path_with_prefix(&other_paths, item_prefix)
                 } else {
                     false
                 };
@@ -1573,5 +1580,46 @@ mod tests {
             clean_pod.raw.pointer("/metadata/finalizers"),
             Some(&json!(["kubernetes", "op.io/fin"]))
         );
+    }
+
+    #[test]
+    fn has_path_with_prefix_handles_exact_descendant_adjacent_and_ancestor_paths() {
+        let mut set: BTreeSet<Vec<FieldPathSegment>> = BTreeSet::new();
+        let prefix = vec![
+            FieldPathSegment::field("spec"),
+            FieldPathSegment::field("containers"),
+        ];
+        assert!(!has_path_with_prefix(&set, &prefix));
+
+        // Ancestor only (`spec`) and adjacent siblings (`spec.affinity`, `spec.dnsPolicy`) must not match.
+        set.insert(vec![FieldPathSegment::field("spec")]);
+        set.insert(vec![
+            FieldPathSegment::field("spec"),
+            FieldPathSegment::field("affinity"),
+        ]);
+        set.insert(vec![
+            FieldPathSegment::field("spec"),
+            FieldPathSegment::field("dnsPolicy"),
+        ]);
+        assert!(!has_path_with_prefix(&set, &prefix));
+
+        // Descendant inside `spec.containers` matches cleanly.
+        let sidecar_image = vec![
+            FieldPathSegment::field("spec"),
+            FieldPathSegment::field("containers"),
+            FieldPathSegment::ListKey(BTreeMap::from([(
+                "name".into(),
+                ListKeyScalar::String("sidecar".into()),
+            )])),
+            FieldPathSegment::field("image"),
+        ];
+        set.insert(sidecar_image.clone());
+        assert!(has_path_with_prefix(&set, &prefix));
+
+        // Exact match on longer prefix matches too.
+        assert!(has_path_with_prefix(&set, &sidecar_image));
+        let mut deeper = sidecar_image.clone();
+        deeper.push(FieldPathSegment::field("nested"));
+        assert!(!has_path_with_prefix(&set, &deeper));
     }
 }

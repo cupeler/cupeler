@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use cupeler_types::IgnorePathRule;
 use serde_json::{Map, Value};
 
+use crate::ownership::{parse_ignore_path, remove_ignored_path};
 use crate::snapshot::StoredObject;
 
 const METADATA_VOLATILE_KEYS: &[&str] = &["resourceVersion", "managedFields", "selfLink"];
@@ -116,11 +117,6 @@ fn remove_path(v: &mut Value, path: &[&str]) {
     } else if let Some(next) = map.get_mut(*first) {
         remove_path(next, rest);
     }
-}
-
-fn remove_owned_path(v: &mut Value, path: &[String]) {
-    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-    remove_path(v, &refs);
 }
 
 /// Normalizes a provisioned child object for prod vs shadow observable diffing
@@ -248,8 +244,10 @@ pub fn canonicalize_child_object_for_target(
     }
 
     for rule in ignore_paths {
-        if rule.gvr.as_ref().is_none_or(|g| g == &obj.key.gvr) {
-            remove_owned_path(&mut raw, &rule.path);
+        if rule.gvr.as_ref().is_none_or(|g| g == &obj.key.gvr)
+            && let Some(steps) = parse_ignore_path(&rule.path)
+        {
+            remove_ignored_path(&mut raw, &steps);
         }
     }
 
@@ -478,6 +476,81 @@ mod tests {
         assert_eq!(
             canonicalize_child_object(&prod_dep, &empty_uid_map, &[]),
             canonicalize_child_object(&shadow_dep, &empty_uid_map, &[])
+        );
+    }
+
+    #[test]
+    fn ignore_paths_supports_wildcard_lists_and_keyed_selectors() {
+        let pod_key = ObjectKey::namespaced(GvrSelector::core("v1", "pods"), "apps", "app-0");
+        let prod_pod = StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "app-0", "namespace": "apps"},
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:prod"}
+                    ]
+                }
+            }),
+        );
+        let shadow_sidecar_diff = StoredObject::new(
+            pod_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "app-0", "namespace": "apps"},
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v1"},
+                        {"name": "sidecar", "image": "sidecar:shadow"}
+                    ]
+                }
+            }),
+        );
+        let shadow_app_diff = StoredObject::new(
+            pod_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "app-0", "namespace": "apps"},
+                "spec": {
+                    "containers": [
+                        {"name": "app", "image": "app:v2"},
+                        {"name": "sidecar", "image": "sidecar:shadow"}
+                    ]
+                }
+            }),
+        );
+
+        let wildcard_rules = vec![IgnorePathRule {
+            gvr: None,
+            path: vec!["spec".into(), "containers".into(), "image".into()],
+        }];
+        let uid_map = BTreeMap::new();
+        assert_eq!(
+            canonicalize_child_object(&prod_pod, &uid_map, &wildcard_rules),
+            canonicalize_child_object(&shadow_app_diff, &uid_map, &wildcard_rules)
+        );
+
+        let sidecar_rules = vec![IgnorePathRule {
+            gvr: None,
+            path: vec![
+                "spec".into(),
+                "containers".into(),
+                "k:{\"name\":\"sidecar\"}".into(),
+                "image".into(),
+            ],
+        }];
+        assert_eq!(
+            canonicalize_child_object(&prod_pod, &uid_map, &sidecar_rules),
+            canonicalize_child_object(&shadow_sidecar_diff, &uid_map, &sidecar_rules)
+        );
+        assert_ne!(
+            canonicalize_child_object(&prod_pod, &uid_map, &sidecar_rules),
+            canonicalize_child_object(&shadow_app_diff, &uid_map, &sidecar_rules)
         );
     }
 }

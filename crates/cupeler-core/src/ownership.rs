@@ -356,6 +356,100 @@ pub fn get_managed_path<'a>(v: &'a Value, path: &[FieldPathSegment]) -> Option<&
     Some(cur)
 }
 
+/// Parses a `spec.diff.ignorePaths[].path` entry into [`FieldPathSegment`]s,
+/// supporting `k:{...}` associative list selectors as well as field names.
+///
+/// Returns `None` for empty paths or malformed `k:` selectors so callers fail
+/// closed rather than ignoring unintended sibling items.
+#[must_use]
+pub fn parse_ignore_path(raw_path: &[String]) -> Option<Vec<FieldPathSegment>> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw_path.len());
+    for seg in raw_path {
+        if seg.starts_with("k:") {
+            let parsed = FieldPathSegment::parse_fields_v1_key(seg)?;
+            if !matches!(parsed, FieldPathSegment::ListKey(_)) {
+                return None;
+            }
+            out.push(parsed);
+        } else if let Some(name) = seg.strip_prefix("f:") {
+            out.push(FieldPathSegment::Field(name.to_string()));
+        } else {
+            out.push(FieldPathSegment::Field(seg.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// Removes `steps` from `v`, traversing associative lists either across all
+/// elements (when a [`FieldPathSegment::Field`] hits a JSON array) or by
+/// matching a [`FieldPathSegment::ListKey`] (`k:{...}`) selector.
+pub fn remove_ignored_path(v: &mut Value, steps: &[FieldPathSegment]) {
+    let Some((first, rest)) = steps.split_first() else {
+        return;
+    };
+    match (v, first) {
+        (Value::Object(map), FieldPathSegment::Field(name)) => {
+            if rest.is_empty() {
+                map.remove(name.as_str());
+            } else if let Some(next) = map.get_mut(name.as_str()) {
+                remove_ignored_path(next, rest);
+            }
+        }
+        (Value::Array(arr), FieldPathSegment::Field(_)) => {
+            for item in arr.iter_mut() {
+                remove_ignored_path(item, steps);
+            }
+        }
+        (Value::Array(arr), FieldPathSegment::ListKey(keys)) => {
+            if rest.is_empty() {
+                arr.retain(|item| !FieldPathSegment::matches_list_item(keys, item));
+            } else {
+                for item in arr.iter_mut() {
+                    if FieldPathSegment::matches_list_item(keys, item) {
+                        remove_ignored_path(item, rest);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Matches a `FieldsV1` `path` against a parsed `ignore_steps` rule using the
+/// exact same list semantics as [`remove_ignored_path`].
+///
+/// Returns:
+/// - `Some(&[])` when `ignore_steps` covers all of `path` (whole path ignored),
+/// - `Some(rem)` when `ignore_steps` ignores a nested subtree inside `path`, or
+/// - `None` when `ignore_steps` does not match `path`.
+#[must_use]
+pub fn match_ignore_path<'a>(
+    path: &[FieldPathSegment],
+    ignore_steps: &'a [FieldPathSegment],
+) -> Option<&'a [FieldPathSegment]> {
+    if ignore_steps.is_empty() {
+        return Some(&[]);
+    }
+    if path.is_empty() {
+        return Some(ignore_steps);
+    }
+    match (&path[0], &ignore_steps[0]) {
+        (FieldPathSegment::Field(a), FieldPathSegment::Field(b)) if a == b => {
+            match_ignore_path(&path[1..], &ignore_steps[1..])
+        }
+        (FieldPathSegment::ListKey(_), FieldPathSegment::Field(_)) => {
+            match_ignore_path(&path[1..], ignore_steps)
+        }
+        (FieldPathSegment::ListKey(a), FieldPathSegment::ListKey(b)) if a == b => {
+            match_ignore_path(&path[1..], &ignore_steps[1..])
+        }
+        _ => None,
+    }
+}
+
 fn owned_slice_entries(
     obj: Option<&StoredObject>,
     slice_path: &[String],
