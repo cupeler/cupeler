@@ -10,8 +10,8 @@ use std::path::Path;
 
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::StoredObject;
-use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
 
 use crate::backend::SandboxError;
 
@@ -35,56 +35,92 @@ const KINE_SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS kine_id_compact_rev_key_with_prev_revision_index ON kine(id, name, prev_revision) WHERE name != 'compact_rev_key' AND prev_revision != 0",
 ];
 
+/// Built-in Kubernetes API groups stored by `kube-apiserver` under
+/// `/registry/<resource>/...` (or `SpecialDefaultResourcePrefixes`) without a
+/// group segment. Custom Resources / CRDs keep `/registry/<group>/<resource>/...`.
+const BUILTIN_K8S_GROUPS_WITHOUT_PREFIX: &[&str] = &[
+    "",
+    "admissionregistration.k8s.io",
+    "apps",
+    "authentication.k8s.io",
+    "authorization.k8s.io",
+    "autoscaling",
+    "batch",
+    "certificates.k8s.io",
+    "coordination.k8s.io",
+    "discovery.k8s.io",
+    "events.k8s.io",
+    "extensions",
+    "flowcontrol.apiserver.k8s.io",
+    "internal.apiserver.k8s.io",
+    "networking.k8s.io",
+    "node.k8s.io",
+    "policy",
+    "rbac.authorization.k8s.io",
+    "resource.k8s.io",
+    "scheduling.k8s.io",
+    "storage.k8s.io",
+];
+
 /// Summary of rows written into a scratch `kine` SQLite database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KineSeedReport {
-    /// Total live object rows inserted (excluding `compact_rev_key`).
+    /// Total live object rows inserted or updated (excluding `compact_rev_key`).
     pub seeded_objects: usize,
-    /// Synthetic namespaces synthesized for referenced namespaced objects.
-    pub synthesized_namespaces: Vec<String>,
-    /// CRD objects inserted into `/registry/apiextensions.k8s.io/customresourcedefinitions/`.
+    /// CRD objects inserted/updated into `/registry/apiextensions.k8s.io/customresourcedefinitions/`.
     pub seeded_crds: usize,
     /// Highest SQLite row `id` (`current_rev`) after seeding.
     pub current_revision: i64,
 }
 
+fn special_default_resource_prefix(group: &str, resource: &str) -> Option<&'static str> {
+    match (group, resource) {
+        ("", "services") => Some("services/specs"),
+        ("", "endpoints") => Some("services/endpoints"),
+        ("", "nodes") => Some("minions"),
+        ("", "replicationcontrollers") => Some("controllers"),
+        ("networking.k8s.io" | "extensions", "ingresses") => Some("ingress"),
+        ("apiextensions.k8s.io", "customresourcedefinitions") => {
+            Some("apiextensions.k8s.io/customresourcedefinitions")
+        }
+        _ => None,
+    }
+}
+
 /// Computes the canonical `kube-apiserver` etcd3 storage key for `obj` under `prefix`.
+///
+/// Built-in Kubernetes groups omit `<group>/` (matching `kube-apiserver`'s
+/// `DefaultStorageFactory` + `SpecialDefaultResourcePrefixes`), whereas custom
+/// resources (listed in `custom_gvrs` or non-built-in groups) include
+/// `<group>/<resource>/...`.
 #[must_use]
-pub fn storage_key_for_object(prefix: &str, obj: &StoredObject) -> String {
+pub fn storage_key_for_object(
+    prefix: &str,
+    obj: &StoredObject,
+    custom_gvrs: &BTreeSet<(String, String)>,
+) -> String {
     let p = prefix.trim_end_matches('/');
     let group = obj.key.gvr.group.as_str();
     let res = obj.key.gvr.resource.as_str();
-    let ns = obj.key.namespace.as_deref();
+    let ns = obj.key.namespace.as_deref().filter(|n| !n.is_empty());
     let name = obj.key.name.as_str();
 
-    let path_tail = match (group, res, ns) {
-        ("", "services", Some(ns)) => format!("services/specs/{ns}/{name}"),
-        ("", "services", None) => format!("services/specs/{name}"),
-        ("", "endpoints", Some(ns)) => format!("services/endpoints/{ns}/{name}"),
-        ("", "endpoints", None) => format!("services/endpoints/{name}"),
-        ("", "nodes", _) => format!("minions/{name}"),
-        ("", "namespaces", _) => format!("namespaces/{name}"),
-        ("", r, Some(ns)) => format!("{r}/{ns}/{name}"),
-        ("", r, None) => format!("{r}/{name}"),
-        ("apps", r, Some(ns))
-        | ("rbac.authorization.k8s.io", r, Some(ns))
-        | ("batch", r, Some(ns)) => format!("{r}/{ns}/{name}"),
-        ("apps", r, None) | ("rbac.authorization.k8s.io", r, None) | ("batch", r, None) => {
-            format!("{r}/{name}")
-        }
-        ("networking.k8s.io", "ingresses", Some(ns)) => format!("ingress/{ns}/{name}"),
-        ("networking.k8s.io", "networkpolicies", Some(ns)) => {
-            format!("networkpolicies/{ns}/{name}")
-        }
-        ("coordination.k8s.io", "leases", Some(ns)) => format!("leases/{ns}/{name}"),
-        ("apiextensions.k8s.io", "customresourcedefinitions", _) => {
-            format!("apiextensions.k8s.io/customresourcedefinitions/{name}")
-        }
-        (g, r, Some(ns)) => format!("{g}/{r}/{ns}/{name}"),
-        (g, r, None) => format!("{g}/{r}/{name}"),
+    let is_custom = !group.is_empty()
+        && (custom_gvrs.contains(&(group.to_string(), res.to_string()))
+            || !BUILTIN_K8S_GROUPS_WITHOUT_PREFIX.contains(&group));
+
+    let resource_prefix = if let Some(special) = special_default_resource_prefix(group, res) {
+        special.to_string()
+    } else if is_custom {
+        format!("{group}/{res}")
+    } else {
+        res.to_string()
     };
 
-    format!("{p}/{path_tail}")
+    match ns {
+        Some(ns) => format!("{p}/{resource_prefix}/{ns}/{name}"),
+        None => format!("{p}/{resource_prefix}/{name}"),
+    }
 }
 
 fn prepare_blob_for_kine(raw: &Value) -> Result<Vec<u8>, SandboxError> {
@@ -95,22 +131,86 @@ fn prepare_blob_for_kine(raw: &Value) -> Result<Vec<u8>, SandboxError> {
     serde_json::to_vec(&cleaned).map_err(|e| SandboxError::Serialization(e.to_string()))
 }
 
-fn insert_kine_row(conn: &Connection, key: &str, value: &[u8]) -> Result<i64, SandboxError> {
-    conn.execute(
-        "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
-         VALUES (?1, 1, 0, 0, 0, 0, ?2, NULL)",
-        params![key, value],
-    )?;
-    Ok(conn.last_insert_rowid())
+fn upsert_kine_row(conn: &Connection, key: &str, value: &[u8]) -> Result<i64, SandboxError> {
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM kine WHERE name = ?1 AND prev_revision = 0",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE kine
+             SET created = 1, deleted = 0, create_revision = ?2, lease = 0, value = ?3, old_value = NULL
+             WHERE id = ?1",
+            params![id, id, value],
+        )?;
+        Ok(id)
+    } else {
+        conn.execute(
+            "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+             VALUES (?1, 1, 0, 0, 0, 0, ?2, NULL)",
+            params![key, value],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE kine SET create_revision = ?2 WHERE id = ?1 AND create_revision = 0",
+            params![id, id],
+        )?;
+        Ok(id)
+    }
 }
 
-/// Creates/opens a `kine` SQLite database at `db_path` and seeds it directly
+fn extract_crd_gvr(crd: &Value) -> Option<(String, String)> {
+    let group = crd.pointer("/spec/group")?.as_str()?.to_string();
+    let plural = crd.pointer("/spec/names/plural")?.as_str()?.to_string();
+    Some((group, plural))
+}
+
+/// Creates/opens a `kine` SQLite database at `db_path` and seeds it idempotently
 /// with `seed` objects and `crds`, preserving exact `uid` and `generation`.
+///
+/// Fails with [`SandboxError::MissingNamespace`] if any namespaced object in
+/// `seed` references a namespace not present in `seed.objects`.
 pub fn seed_kine_sqlite(
     db_path: &Path,
     seed: &SanitizedSeed,
     crds: &[Value],
 ) -> Result<KineSeedReport, SandboxError> {
+    let mut existing_namespaces = BTreeSet::new();
+    let mut needed_namespaces = BTreeSet::new();
+    for (key, obj) in &seed.objects {
+        if key.gvr.group.is_empty() && key.gvr.resource == "namespaces" {
+            existing_namespaces.insert(key.name.clone());
+        }
+        if let Some(ns) = &obj.key.namespace
+            && !ns.is_empty()
+        {
+            needed_namespaces.insert(ns.clone());
+        }
+    }
+
+    for ns in &needed_namespaces {
+        if !existing_namespaces.contains(ns) {
+            return Err(SandboxError::MissingNamespace(ns.clone()));
+        }
+    }
+
+    let mut custom_gvrs = BTreeSet::new();
+    let mut deduped_crds: BTreeMap<String, &Value> = BTreeMap::new();
+    for crd in crds {
+        let Some(name) = crd.pointer("/metadata/name").and_then(Value::as_str) else {
+            return Err(SandboxError::InvalidManifest(
+                "CRD object missing metadata.name".into(),
+            ));
+        };
+        if let Some(gvr) = extract_crd_gvr(crd) {
+            custom_gvrs.insert(gvr);
+        }
+        deduped_crds.entry(name.to_string()).or_insert(crd);
+    }
+
     let mut conn = Connection::open(db_path)?;
     for ddl in KINE_SCHEMA_STATEMENTS {
         conn.execute_batch(ddl)?;
@@ -131,62 +231,29 @@ pub fn seed_kine_sqlite(
         )?;
     }
 
-    let mut existing_namespaces = BTreeSet::new();
-    let mut needed_namespaces = BTreeSet::new();
-    for (key, obj) in &seed.objects {
-        if key.gvr.group.is_empty() && key.gvr.resource == "namespaces" {
-            existing_namespaces.insert(key.name.clone());
-        }
-        if let Some(ns) = &obj.key.namespace
-            && !ns.is_empty()
-        {
-            needed_namespaces.insert(ns.clone());
-        }
-    }
-
     let mut seeded_objects = 0usize;
-    let mut synthesized_namespaces = Vec::new();
+    let mut seeded_crds = 0usize;
     let mut last_rev = tx.last_insert_rowid();
 
-    for ns in needed_namespaces {
-        if existing_namespaces.contains(&ns) {
-            continue;
-        }
-        let ns_obj = json!({
-            "apiVersion": "v1",
-            "kind": "Namespace",
-            "metadata": {
-                "name": ns,
-                "uid": format!("cupeler-ns-{ns}")
-            },
-            "status": { "phase": "Active" }
-        });
-        let storage_key = format!("/registry/namespaces/{ns}");
-        let bytes = prepare_blob_for_kine(&ns_obj)?;
-        last_rev = insert_kine_row(&tx, &storage_key, &bytes)?;
-        seeded_objects += 1;
-        synthesized_namespaces.push(ns);
-    }
-
-    let mut seeded_crds = 0usize;
-    for crd in crds {
-        let Some(name) = crd.pointer("/metadata/name").and_then(Value::as_str) else {
-            return Err(SandboxError::InvalidManifest(
-                "CRD object missing metadata.name".into(),
-            ));
-        };
+    for (name, crd) in &deduped_crds {
         let storage_key =
             format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
         let bytes = prepare_blob_for_kine(crd)?;
-        last_rev = insert_kine_row(&tx, &storage_key, &bytes)?;
+        last_rev = upsert_kine_row(&tx, &storage_key, &bytes)?;
         seeded_objects += 1;
         seeded_crds += 1;
     }
 
     for obj in seed.objects.values() {
-        let storage_key = storage_key_for_object("/registry", obj);
+        if obj.key.gvr.group == "apiextensions.k8s.io"
+            && obj.key.gvr.resource == "customresourcedefinitions"
+            && deduped_crds.contains_key(&obj.key.name)
+        {
+            continue;
+        }
+        let storage_key = storage_key_for_object("/registry", obj, &custom_gvrs);
         let bytes = prepare_blob_for_kine(&obj.raw)?;
-        last_rev = insert_kine_row(&tx, &storage_key, &bytes)?;
+        last_rev = upsert_kine_row(&tx, &storage_key, &bytes)?;
         seeded_objects += 1;
     }
 
@@ -194,13 +261,13 @@ pub fn seed_kine_sqlite(
 
     Ok(KineSeedReport {
         seeded_objects,
-        synthesized_namespaces,
         seeded_crds,
         current_revision: last_rev,
     })
 }
 
-/// Reads all live non-deleted JSON entries stored in a `kine` SQLite database.
+/// Reads all live non-deleted JSON entries stored in a `kine` SQLite database,
+/// safely skipping Kubernetes protobuf binary rows (`k8s\0...`) and empty tombstones.
 pub fn read_kine_entries(db_path: &Path) -> Result<BTreeMap<String, Value>, SandboxError> {
     let conn = Connection::open(db_path)?;
     let mut stmt = conn.prepare(
@@ -219,6 +286,9 @@ pub fn read_kine_entries(db_path: &Path) -> Result<BTreeMap<String, Value>, Sand
     while let Some(row) = rows.next()? {
         let key: String = row.get(0)?;
         let blob: Vec<u8> = row.get(1)?;
+        if blob.is_empty() || blob.starts_with(b"k8s\0") {
+            continue;
+        }
         let val: Value = serde_json::from_slice(&blob)
             .map_err(|e| SandboxError::Serialization(e.to_string()))?;
         out.insert(key, val);
@@ -229,59 +299,160 @@ pub fn read_kine_entries(db_path: &Path) -> Result<BTreeMap<String, Value>, Sand
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cupeler_core::snapshot::StoredObject;
     use cupeler_types::{GvrSelector, ObjectKey};
+    use serde_json::json;
     use tempfile::tempdir;
+
+    fn dummy(gvr: GvrSelector, ns: Option<&str>, name: &str) -> StoredObject {
+        let key = match ns {
+            Some(ns) => ObjectKey::namespaced(gvr, ns, name),
+            None => ObjectKey::cluster(gvr, name),
+        };
+        StoredObject::new(key, json!({}))
+    }
 
     #[test]
     fn storage_keys_match_kube_apiserver_etcd_layout() {
-        let svc = StoredObject::new(
-            ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "web"),
-            json!({}),
-        );
+        let custom = BTreeSet::new();
         assert_eq!(
-            storage_key_for_object("/registry", &svc),
+            storage_key_for_object(
+                "/registry",
+                &dummy(GvrSelector::core("v1", "services"), Some("apps"), "web"),
+                &custom,
+            ),
             "/registry/services/specs/apps/web"
         );
-
-        let dep = StoredObject::new(
-            ObjectKey::namespaced(GvrSelector::new("apps", "v1", "deployments"), "infra", "gw"),
-            json!({}),
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::core("v1", "replicationcontrollers"),
+                    Some("apps"),
+                    "rc-1",
+                ),
+                &custom,
+            ),
+            "/registry/controllers/apps/rc-1"
         );
         assert_eq!(
-            storage_key_for_object("/registry", &dep),
+            storage_key_for_object(
+                "/registry",
+                &dummy(GvrSelector::core("v1", "nodes"), None, "node-a"),
+                &custom,
+            ),
+            "/registry/minions/node-a"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("apps", "v1", "deployments"),
+                    Some("infra"),
+                    "gw"
+                ),
+                &custom,
+            ),
             "/registry/deployments/infra/gw"
         );
-
-        let route = StoredObject::new(
-            ObjectKey::namespaced(
-                GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
-                "apps",
-                "r1",
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("discovery.k8s.io", "v1", "endpointslices"),
+                    Some("apps"),
+                    "web-abc",
+                ),
+                &custom,
             ),
-            json!({}),
+            "/registry/endpointslices/apps/web-abc"
         );
         assert_eq!(
-            storage_key_for_object("/registry", &route),
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("policy", "v1", "poddisruptionbudgets"),
+                    Some("apps"),
+                    "web-pdb",
+                ),
+                &custom,
+            ),
+            "/registry/poddisruptionbudgets/apps/web-pdb"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("autoscaling", "v2", "horizontalpodautoscalers"),
+                    Some("apps"),
+                    "web-hpa",
+                ),
+                &custom,
+            ),
+            "/registry/horizontalpodautoscalers/apps/web-hpa"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("networking.k8s.io", "v1", "ingressclasses"),
+                    None,
+                    "nginx",
+                ),
+                &custom,
+            ),
+            "/registry/ingressclasses/nginx"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("networking.k8s.io", "v1", "ingresses"),
+                    Some("apps"),
+                    "edge",
+                ),
+                &custom,
+            ),
+            "/registry/ingress/apps/edge"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("storage.k8s.io", "v1", "storageclasses"),
+                    None,
+                    "fast-ssd",
+                ),
+                &custom,
+            ),
+            "/registry/storageclasses/fast-ssd"
+        );
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
+                    Some("apps"),
+                    "r1",
+                ),
+                &custom,
+            ),
             "/registry/gateway.networking.k8s.io/tcproutes/apps/r1"
         );
     }
 
     #[test]
-    fn seeds_and_roundtrips_kine_sqlite_preserving_uid_and_generation() {
+    fn seeds_idempotently_skips_protobuf_and_requires_real_namespaces() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("state.db");
 
         let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
         let gw_key = ObjectKey::namespaced(gw_gvr, "infra", "gw");
-        let mut seed = SanitizedSeed::default();
-        seed.objects.insert(
-            gw_key,
+        let mut seed_missing_ns = SanitizedSeed::default();
+        seed_missing_ns.objects.insert(
+            gw_key.clone(),
             StoredObject::new(
-                ObjectKey::namespaced(
-                    GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
-                    "infra",
-                    "gw",
-                ),
+                gw_key.clone(),
                 json!({
                     "apiVersion": "gateway.networking.k8s.io/v1",
                     "kind": "Gateway",
@@ -297,21 +468,75 @@ mod tests {
             ),
         );
 
-        let crds = vec![json!({
-            "apiVersion": "apiextensions.k8s.io/v1",
-            "kind": "CustomResourceDefinition",
-            "metadata": {"name": "gateways.gateway.networking.k8s.io", "resourceVersion": "12"},
-            "status": {"storedVersions": ["v1"]}
-        })];
+        let crds = vec![
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "gateways.gateway.networking.k8s.io", "resourceVersion": "12"},
+                "spec": {
+                    "group": "gateway.networking.k8s.io",
+                    "names": {"plural": "gateways"}
+                },
+                "status": {"storedVersions": ["v1"]}
+            }),
+            // Duplicate CRD entry should be deduplicated cleanly.
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "gateways.gateway.networking.k8s.io", "resourceVersion": "12"},
+                "spec": {
+                    "group": "gateway.networking.k8s.io",
+                    "names": {"plural": "gateways"}
+                }
+            }),
+        ];
 
-        let report = seed_kine_sqlite(&db_path, &seed, &crds).expect("seed kine");
-        assert_eq!(report.seeded_crds, 1);
-        assert_eq!(report.synthesized_namespaces, vec!["infra"]);
-        assert_eq!(report.seeded_objects, 3);
-        assert!(report.current_revision >= 4);
+        let missing_err = seed_kine_sqlite(&db_path, &seed_missing_ns, &crds)
+            .expect_err("missing real Namespace must fail");
+        assert!(matches!(missing_err, SandboxError::MissingNamespace(ns) if ns == "infra"));
+
+        let mut seed = seed_missing_ns;
+        let ns_key = ObjectKey::cluster(GvrSelector::core("v1", "namespaces"), "infra");
+        seed.objects.insert(
+            ns_key,
+            StoredObject::new(
+                ObjectKey::cluster(GvrSelector::core("v1", "namespaces"), "infra"),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": "infra",
+                        "uid": "real-infra-uid",
+                        "labels": {"env": "prod"}
+                    }
+                }),
+            ),
+        );
+
+        let report1 = seed_kine_sqlite(&db_path, &seed, &crds).expect("seed kine first");
+        assert_eq!(report1.seeded_crds, 1);
+        assert_eq!(report1.seeded_objects, 3);
+
+        // Re-seeding the exact same sqlite db is idempotent (upsert instead of UNIQUE violation).
+        let report2 = seed_kine_sqlite(&db_path, &seed, &crds).expect("seed kine second");
+        assert_eq!(report2.seeded_crds, 1);
+        assert_eq!(report2.seeded_objects, 3);
+
+        // Simulate apiserver writing a Kubernetes protobuf entry (`k8s\0...`) alongside JSON rows.
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute(
+            "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+             VALUES ('/registry/events/infra/e1', 1, 0, 99, 0, 0, ?1, NULL)",
+            params![b"k8s\0protobuf-payload".as_slice()],
+        )
+        .expect("insert proto row");
 
         let entries = read_kine_entries(&db_path).expect("read entries");
-        assert!(entries.contains_key("/registry/namespaces/infra"));
+        assert!(!entries.contains_key("/registry/events/infra/e1"));
+        assert_eq!(
+            entries["/registry/namespaces/infra"].pointer("/metadata/uid"),
+            Some(&json!("real-infra-uid"))
+        );
         assert!(entries.contains_key("/registry/apiextensions.k8s.io/customresourcedefinitions/gateways.gateway.networking.k8s.io"));
         let gw = &entries["/registry/gateway.networking.k8s.io/gateways/infra/gw"];
         assert_eq!(gw.pointer("/metadata/uid"), Some(&json!("prod-uid-4242")));

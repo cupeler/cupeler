@@ -81,52 +81,168 @@ impl StoredObject {
             .and_then(Value::as_str)
     }
 
-    /// Returns parsed `metadata.ownerReferences`.
+    /// Returns parsed `metadata.ownerReferences`, preserving valid entries even if
+    /// another entry is malformed.
     #[must_use]
     pub fn owner_references(&self) -> Vec<OwnerRefSummary> {
+        let Some(entries) = self
+            .raw
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|item| OwnerRefSummary::deserialize(item).ok())
+            .collect()
+    }
+
+    /// Returns `true` if `metadata.ownerReferences` is present and contains any
+    /// malformed entry (or is not a JSON array).
+    #[must_use]
+    pub fn has_malformed_owner_references(&self) -> bool {
+        let Some(val) = self.raw.pointer("/metadata/ownerReferences") else {
+            return false;
+        };
+        if val.is_null() {
+            return false;
+        }
+        let Some(entries) = val.as_array() else {
+            return true;
+        };
+        entries
+            .iter()
+            .any(|item| OwnerRefSummary::deserialize(item).is_err())
+    }
+
+    /// Yields `metadata.ownerReferences[].uid` string slices without allocating.
+    pub fn owner_uids(&self) -> impl Iterator<Item = &str> {
         self.raw
             .pointer("/metadata/ownerReferences")
-            .and_then(|v| serde_json::from_value::<Vec<OwnerRefSummary>>(v.clone()).ok())
-            .unwrap_or_default()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("uid").and_then(Value::as_str))
+    }
+
+    /// Yields `metadata.managedFields[].manager` string slices without allocating.
+    pub fn managers(&self) -> impl Iterator<Item = &str> {
+        self.raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("manager").and_then(Value::as_str))
     }
 
     /// Returns distinct `metadata.managedFields[].manager` names in order.
     #[must_use]
     pub fn managed_field_managers(&self) -> Vec<String> {
-        let Some(entries) = self
-            .raw
-            .pointer("/metadata/managedFields")
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for entry in entries {
-            if let Some(mgr) = entry.get("manager").and_then(Value::as_str)
-                && !out.iter().any(|existing| existing == mgr)
-            {
+        for mgr in self.managers() {
+            if !out.iter().any(|existing| existing == mgr) {
                 out.push(mgr.to_string());
             }
         }
         out
     }
 
-    /// Returns `metadata.labels` as a map.
+    /// Extracts a `fieldsV1` path -> manager map from `metadata.managedFields`
+    /// for detecting SSA field-level write wars even when `generation` advances.
+    #[must_use]
+    pub fn managed_field_path_owners(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Some(entries) = self
+            .raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for entry in entries {
+            let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
+                continue;
+            };
+            collect_fields_v1("", fields, mgr, &mut out);
+        }
+        out
+    }
+
+    /// Looks up a single label value under `metadata.labels` without allocating.
+    #[must_use]
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.raw
+            .pointer("/metadata/labels")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+    }
+
+    /// Looks up a single annotation value under `metadata.annotations` without allocating.
+    #[must_use]
+    pub fn annotation(&self, key: &str) -> Option<&str> {
+        self.raw
+            .pointer("/metadata/annotations")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+    }
+
+    /// Returns `metadata.labels` as a map without cloning the underlying JSON tree.
     #[must_use]
     pub fn labels(&self) -> BTreeMap<String, String> {
         self.raw
             .pointer("/metadata/labels")
-            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    /// Returns `metadata.annotations` as a map.
+    /// Returns `metadata.annotations` as a map without cloning the underlying JSON tree.
     #[must_use]
     pub fn annotations(&self) -> BTreeMap<String, String> {
         self.raw
             .pointer("/metadata/annotations")
-            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+}
+
+fn collect_fields_v1(
+    prefix: &str,
+    map: &serde_json::Map<String, Value>,
+    mgr: &str,
+    out: &mut BTreeMap<String, String>,
+) {
+    for (k, v) in map {
+        if k == "." {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if let Some(sub) = v.as_object()
+            && !sub.is_empty()
+        {
+            collect_fields_v1(&path, sub, mgr, out);
+        } else {
+            out.insert(path, mgr.to_string());
+        }
     }
 }
 
@@ -153,6 +269,45 @@ impl ClusterSnapshot {
     /// Removes an object by [`ObjectKey`].
     pub fn remove(&mut self, key: &ObjectKey) -> Option<StoredObject> {
         self.objects.remove(key)
+    }
+
+    /// Computes a deterministic 128-bit digest of all objects in the snapshot.
+    ///
+    /// Adding, removing, or modifying any object (including metadata, spec, or
+    /// status) produces a distinct 32-character hex digest.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        const FNV64_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV64_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
+        const FNV64_PRIME: u64 = 0x0100_0000_01b3;
+
+        let mut h1 = FNV64_OFFSET_1;
+        let mut h2 = FNV64_OFFSET_2;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h1 ^= u64::from(b);
+                h1 = h1.wrapping_mul(FNV64_PRIME);
+                h2 = h2.wrapping_mul(FNV64_PRIME) ^ u64::from(b);
+            }
+            h1 ^= 0xff;
+            h1 = h1.wrapping_mul(FNV64_PRIME);
+            h2 = h2.wrapping_mul(FNV64_PRIME) ^ 0xff;
+        };
+
+        feed(&(self.objects.len() as u64).to_le_bytes());
+        for (key, obj) in &self.objects {
+            feed(key.gvr.group.as_bytes());
+            feed(key.gvr.version.as_bytes());
+            feed(key.gvr.resource.as_bytes());
+            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
+            feed(key.name.as_bytes());
+            feed(obj.resource_version().unwrap_or("").as_bytes());
+            let encoded = serde_json::to_vec(&obj.raw).unwrap_or_default();
+            feed(&(encoded.len() as u64).to_le_bytes());
+            feed(&encoded);
+        }
+
+        format!("{h1:016x}{h2:016x}")
     }
 }
 
@@ -210,5 +365,103 @@ mod tests {
         assert_eq!(snap.get(&key), Some(&obj));
         assert_eq!(snap.remove(&key), Some(obj));
         assert!(snap.get(&key).is_none());
+    }
+
+    #[test]
+    fn snapshot_digest_is_deterministic_and_sensitive_to_changes() {
+        let key_a = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "a");
+        let key_b = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "b");
+
+        let obj_a1 = StoredObject::new(
+            key_a.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "a", "namespace": "apps", "resourceVersion": "1"},
+                "data": {"k": "1"}
+            }),
+        );
+        let obj_a2 = StoredObject::new(
+            key_a,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "a", "namespace": "apps", "resourceVersion": "2"},
+                "data": {"k": "2"}
+            }),
+        );
+        let obj_b = StoredObject::new(
+            key_b.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "b", "namespace": "apps", "resourceVersion": "1"},
+                "data": {}
+            }),
+        );
+
+        let mut s1 = ClusterSnapshot::default();
+        s1.insert(obj_a1);
+        let d_base = s1.digest();
+        assert_eq!(d_base.len(), 32);
+        assert_eq!(d_base, s1.digest());
+
+        let mut s_mod = s1.clone();
+        s_mod.insert(obj_b);
+        assert_ne!(d_base, s_mod.digest());
+
+        s_mod.remove(&key_b);
+        assert_eq!(d_base, s_mod.digest());
+
+        s_mod.insert(obj_a2);
+        assert_ne!(d_base, s_mod.digest());
+    }
+
+    #[test]
+    fn borrowing_accessors_and_malformed_owner_references_work() {
+        let key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "svc");
+        let obj = StoredObject::new(
+            key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "svc",
+                    "namespace": "apps",
+                    "labels": {"app": "web"},
+                    "annotations": {"note": "v1"},
+                    "ownerReferences": [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "name": "cm",
+                            "uid": "cm-1",
+                            "controller": true
+                        },
+                        {"kind": "BrokenMissingFields"}
+                    ],
+                    "managedFields": [
+                        {
+                            "manager": "op-a",
+                            "fieldsV1": {
+                                "f:spec": {"f:type": {}},
+                                "f:status": {".": {}}
+                            }
+                        }
+                    ]
+                }
+            }),
+        );
+
+        assert!(obj.has_malformed_owner_references());
+        let refs = obj.owner_references();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].uid, "cm-1");
+        assert_eq!(obj.owner_uids().collect::<Vec<_>>(), vec!["cm-1"]);
+        assert_eq!(obj.label("app"), Some("web"));
+        assert_eq!(obj.annotation("note"), Some("v1"));
+        assert_eq!(obj.managers().collect::<Vec<_>>(), vec!["op-a"]);
+        let path_owners = obj.managed_field_path_owners();
+        assert!(!path_owners.is_empty());
     }
 }

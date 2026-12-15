@@ -97,8 +97,34 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
         }
         Command::Validate { file } => {
             let content = fs::read_to_string(&file).map_err(|e| CliError::Io(e.to_string()))?;
-            let cupel: Cupel = serde_yaml_ng::from_str(&content)
+            let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content)
                 .map_err(|e| CliError::Validation(e.to_string()))?;
+            let map = raw.as_mapping().ok_or_else(|| {
+                CliError::Validation("Cupel manifest must be a YAML mapping".into())
+            })?;
+            for key in map.keys() {
+                let Some(k) = key.as_str() else {
+                    return Err(CliError::Validation("non-string top-level key".into()));
+                };
+                if !matches!(k, "apiVersion" | "kind" | "metadata" | "spec" | "status") {
+                    return Err(CliError::Validation(format!(
+                        "unknown top-level field `{k}`"
+                    )));
+                }
+            }
+            if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
+                return Err(CliError::Validation(
+                    "apiVersion must be `cupeler.org/v1alpha1`".into(),
+                ));
+            }
+            if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
+                return Err(CliError::Validation("kind must be `Cupel`".into()));
+            }
+            let cupel: Cupel =
+                serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
+            cupel
+                .validate()
+                .map_err(|errs| CliError::Validation(errs.join("; ")))?;
             let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
             writeln!(
                 out,
@@ -215,5 +241,41 @@ mod tests {
                 .expect("utf8")
                 .contains("usage error")
         );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_fields_and_semantic_errors() {
+        let invalid_cases = [
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrips: []\n",
+                "unknown field",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: SharedSliceByField\n      gvr:\n        group: \"\"\n        version: v1\n        resource: services\n      slicePath: [\"spec\", \"ports\"]\n      field: name\n      value: http\n",
+                "must start with `status`",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: SharedSliceByField\n      gvr:\n        group: \"\"\n        version: v1\n        resource: services\n      slicePath: [\"status\", \"ports\"]\n",
+                "field",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namespace: tenant\nspec:\n  targetRef:\n    kind: StatefulSet\n    name: op\n    namespace: kube-system\n  prodQuietPeriodSeconds: 0\n",
+                "Deployment",
+            ),
+        ];
+
+        for (yaml, needle) in invalid_cases {
+            let mut tmp = NamedTempFile::new().expect("tmp");
+            write!(tmp, "{yaml}").expect("write");
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let path = tmp.path().to_str().expect("path").to_string();
+            assert_eq!(run_cli(["validate", &path], &mut out, &mut err), 2);
+            let msg = String::from_utf8(err).expect("utf8");
+            assert!(
+                msg.contains(needle),
+                "expected `{needle}` in validation error `{msg}`"
+            );
+        }
     }
 }

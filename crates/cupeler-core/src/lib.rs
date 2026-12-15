@@ -6,6 +6,7 @@
 pub mod canonical;
 pub mod diff;
 pub mod discovery;
+pub mod ownership;
 pub mod quiescence;
 pub mod remediate;
 pub mod sanitize;

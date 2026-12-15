@@ -5,8 +5,20 @@ use cupeler_types::{
     ResourceDivergence, StatusStripRule,
 };
 
-use crate::discovery::DiscoveredFootprint;
+use crate::sanitize::SanitizedSeed;
 use crate::snapshot::ClusterSnapshot;
+
+/// Optimistic concurrency preconditions checked before mutating/deleting a prod object.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectPreconditions {
+    /// Expected `metadata.uid` of the target object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Expected `metadata.resourceVersion` of the target object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_version: Option<String>,
+}
 
 /// Atomic remediation action emitted in strict execution order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,13 +29,20 @@ pub enum RemediationStep {
         pause_annotation: String,
     },
     /// Delete an orphaned child object that clean shadow did not produce.
-    ScrubOrphanedObject(ObjectKey),
+    ScrubOrphanedObject {
+        /// Key of the orphaned child object to delete.
+        key: ObjectKey,
+        /// Optimistic concurrency preconditions captured from the prod snapshot.
+        preconditions: ObjectPreconditions,
+    },
     /// Remove controller-owned `.status` on a diverged object before restart.
     ScrubStaleStatus {
         /// Object whose `.status` must be scrubbed.
         key: ObjectKey,
-        /// Strip rule (`WholeStatus` or `SharedSliceByField`) to apply.
-        rule: StatusStripRule,
+        /// Strip rules (`WholeStatus` or `SharedSliceByField`) to apply.
+        rules: Vec<StatusStripRule>,
+        /// Optimistic concurrency preconditions captured from the prod snapshot.
+        preconditions: ObjectPreconditions,
     },
     /// Unfence and roll the target controller so it starts from scrubbed inputs.
     UnfenceAndRestartTarget,
@@ -47,13 +66,27 @@ pub struct RemediationPlan {
     pub executable_steps: Vec<RemediationStep>,
 }
 
-fn find_strip_rule(key: &ObjectKey, spec: &CupelSpec) -> StatusStripRule {
-    for rule in &spec.status_strip {
-        if rule.gvr == key.gvr {
-            return rule.clone();
-        }
+fn preconditions_for(key: &ObjectKey, prod: &ClusterSnapshot) -> ObjectPreconditions {
+    prod.get(key)
+        .map(|obj| ObjectPreconditions {
+            uid: obj.uid().map(ToString::to_string),
+            resource_version: obj.resource_version().map(ToString::to_string),
+        })
+        .unwrap_or_default()
+}
+
+fn matching_strip_rules(key: &ObjectKey, spec: &CupelSpec) -> Vec<StatusStripRule> {
+    let rules: Vec<StatusStripRule> = spec
+        .status_strip
+        .iter()
+        .filter(|rule| rule.gvr == key.gvr)
+        .cloned()
+        .collect();
+    if rules.is_empty() {
+        vec![StatusStripRule::whole_status(key.gvr.clone())]
+    } else {
+        rules
     }
-    StatusStripRule::whole_status(key.gvr.clone())
 }
 
 /// Plans remediation for an oscillation or write war.
@@ -81,13 +114,14 @@ pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
 /// Any leftover `.status` mismatch or orphaned child (`MissingInShadow` /
 /// `StatusMismatch` / `SpecMismatch`) produces **FenceTarget -> Scrub ->
 /// UnfenceAndRestartTarget**, ensuring a restarted controller never inherits
-/// dirty cluster state. Pure `UnexpectedInShadow` drift produces
-/// `BounceTargetPods`.
+/// dirty cluster state. Objects stripped solely via explicit `managedFields`
+/// (`seed.manager_only_stripped`) are never emitted as `ScrubOrphanedObject`
+/// deletes. Pure `UnexpectedInShadow` drift produces `BounceTargetPods`.
 #[must_use]
 pub fn plan_divergence_remediation(
     divergences: &[ResourceDivergence],
-    _prod: &ClusterSnapshot,
-    _footprint: &DiscoveredFootprint,
+    seed: &SanitizedSeed,
+    prod: &ClusterSnapshot,
     spec: &CupelSpec,
 ) -> RemediationPlan {
     if divergences.is_empty() {
@@ -128,12 +162,23 @@ pub fn plan_divergence_remediation(
         for div in divergences {
             match div.kind {
                 DivergenceKind::MissingInShadow => {
-                    steps.push(RemediationStep::ScrubOrphanedObject(div.key.clone()));
+                    if !seed.manager_only_stripped.contains(&div.key) {
+                        steps.push(RemediationStep::ScrubOrphanedObject {
+                            key: div.key.clone(),
+                            preconditions: preconditions_for(&div.key, prod),
+                        });
+                    }
                 }
                 DivergenceKind::StatusMismatch => {
+                    let rules = if div.mismatched_status_rules.is_empty() {
+                        matching_strip_rules(&div.key, spec)
+                    } else {
+                        div.mismatched_status_rules.clone()
+                    };
                     steps.push(RemediationStep::ScrubStaleStatus {
                         key: div.key.clone(),
-                        rule: find_strip_rule(&div.key, spec),
+                        rules,
+                        preconditions: preconditions_for(&div.key, prod),
                     });
                 }
                 DivergenceKind::SpecMismatch | DivergenceKind::UnexpectedInShadow => {}
@@ -152,7 +197,10 @@ pub fn plan_divergence_remediation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cupeler_types::{GvrSelector, TargetRef};
+    use cupeler_types::{DiffPolicy, GvrSelector, TargetRef};
+    use serde_json::json;
+
+    use crate::snapshot::StoredObject;
 
     fn spec_with_mode(mode: AssayMode) -> CupelSpec {
         CupelSpec {
@@ -172,6 +220,7 @@ mod tests {
             replay_external_status: Default::default(),
             pod_overrides: Default::default(),
             sandbox: Default::default(),
+            diff: DiffPolicy::default(),
             remediation: Default::default(),
         }
     }
@@ -183,11 +232,12 @@ mod tests {
             key: svc_key,
             kind: DivergenceKind::MissingInShadow,
             detail: "orphaned".into(),
+            mismatched_status_rules: Vec::new(),
         }];
         let plan = plan_divergence_remediation(
             &divs,
+            &SanitizedSeed::default(),
             &ClusterSnapshot::default(),
-            &DiscoveredFootprint::default(),
             &spec_with_mode(AssayMode::Audit),
         );
         assert_eq!(
@@ -214,17 +264,19 @@ mod tests {
                 key: svc_key.clone(),
                 kind: DivergenceKind::MissingInShadow,
                 detail: "orphaned".into(),
+                mismatched_status_rules: Vec::new(),
             },
             ResourceDivergence {
                 key: route_key.clone(),
                 kind: DivergenceKind::StatusMismatch,
                 detail: "leftover status".into(),
+                mismatched_status_rules: Vec::new(),
             },
         ];
         let plan = plan_divergence_remediation(
             &divs,
+            &SanitizedSeed::default(),
             &ClusterSnapshot::default(),
-            &DiscoveredFootprint::default(),
             &spec_with_mode(AssayMode::Remediate),
         );
         assert!(matches!(
@@ -235,14 +287,153 @@ mod tests {
             plan.executable_steps.last(),
             Some(RemediationStep::UnfenceAndRestartTarget)
         ));
-        assert!(
-            plan.executable_steps
-                .contains(&RemediationStep::ScrubOrphanedObject(svc_key))
-        );
+        assert!(plan.executable_steps.iter().any(|s| matches!(
+            s,
+            RemediationStep::ScrubOrphanedObject { key, .. } if *key == svc_key
+        )));
         assert!(plan.executable_steps.iter().any(|s| matches!(
             s,
             RemediationStep::ScrubStaleStatus { key, .. } if *key == route_key
         )));
+    }
+
+    #[test]
+    fn remediate_targets_only_divergent_shared_slice_rule_on_same_gvr() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let route_key = ObjectKey::namespaced(route_gvr.clone(), "apps", "r");
+        let rule_a = StatusStripRule::shared_slice_by_field(
+            route_gvr.clone(),
+            vec!["status".into(), "parents".into()],
+            "controllerName",
+            "minkgw.io/a",
+        );
+        let rule_b = StatusStripRule::shared_slice_by_field(
+            route_gvr,
+            vec!["status".into(), "parents".into()],
+            "controllerName",
+            "minkgw.io/b",
+        );
+
+        let mut spec = spec_with_mode(AssayMode::Remediate);
+        spec.status_strip = vec![rule_a.clone(), rule_b.clone()];
+
+        let divs = vec![ResourceDivergence {
+            key: route_key.clone(),
+            kind: DivergenceKind::StatusMismatch,
+            detail: "second slice stale".into(),
+            mismatched_status_rules: vec![rule_b.clone()],
+        }];
+
+        let plan = plan_divergence_remediation(
+            &divs,
+            &SanitizedSeed::default(),
+            &ClusterSnapshot::default(),
+            &spec,
+        );
+        let scrub_rules: Vec<&StatusStripRule> = plan
+            .executable_steps
+            .iter()
+            .filter_map(|s| match s {
+                RemediationStep::ScrubStaleStatus { key, rules, .. } if *key == route_key => {
+                    Some(rules.iter())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(scrub_rules, vec![&rule_b]);
+        assert!(!scrub_rules.contains(&&rule_a));
+    }
+
+    #[test]
+    fn manager_only_stripped_never_plans_delete_and_preconditions_capture_uid_rv() {
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+
+        let strong_orphan = ObjectKey::namespaced(svc_gvr, "apps", "strong-orphan");
+        let weak_orphan = ObjectKey::namespaced(cm_gvr, "apps", "weak-cm");
+        let route_key = ObjectKey::namespaced(route_gvr.clone(), "apps", "r");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            strong_orphan.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "strong-orphan", "namespace": "apps", "uid": "u-svc", "resourceVersion": "42"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            weak_orphan.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "weak-cm", "namespace": "apps", "uid": "u-cm", "resourceVersion": "11"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            route_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "r", "namespace": "apps", "uid": "u-route", "resourceVersion": "77"}
+            }),
+        ));
+
+        let mut seed = SanitizedSeed::default();
+        seed.stripped_children.insert(strong_orphan.clone());
+        seed.stripped_children.insert(weak_orphan.clone());
+        seed.manager_only_stripped.insert(weak_orphan.clone());
+
+        let divs = vec![
+            ResourceDivergence {
+                key: strong_orphan.clone(),
+                kind: DivergenceKind::MissingInShadow,
+                detail: "strong orphan".into(),
+                mismatched_status_rules: Vec::new(),
+            },
+            ResourceDivergence {
+                key: weak_orphan.clone(),
+                kind: DivergenceKind::MissingInShadow,
+                detail: "weak orphan".into(),
+                mismatched_status_rules: Vec::new(),
+            },
+            ResourceDivergence {
+                key: route_key.clone(),
+                kind: DivergenceKind::StatusMismatch,
+                detail: "stale".into(),
+                mismatched_status_rules: Vec::new(),
+            },
+        ];
+
+        let plan =
+            plan_divergence_remediation(&divs, &seed, &prod, &spec_with_mode(AssayMode::Remediate));
+        assert!(!plan.executable_steps.iter().any(|s| matches!(
+            s,
+            RemediationStep::ScrubOrphanedObject { key, .. } if *key == weak_orphan
+        )));
+        assert!(
+            plan.executable_steps
+                .contains(&RemediationStep::ScrubOrphanedObject {
+                    key: strong_orphan,
+                    preconditions: ObjectPreconditions {
+                        uid: Some("u-svc".into()),
+                        resource_version: Some("42".into()),
+                    },
+                })
+        );
+        assert!(
+            plan.executable_steps
+                .contains(&RemediationStep::ScrubStaleStatus {
+                    key: route_key,
+                    rules: vec![StatusStripRule::whole_status(route_gvr)],
+                    preconditions: ObjectPreconditions {
+                        uid: Some("u-route".into()),
+                        resource_version: Some("77".into()),
+                    },
+                })
+        );
     }
 
     #[test]
@@ -253,9 +444,10 @@ mod tests {
                 key: svc_key,
                 kind: DivergenceKind::UnexpectedInShadow,
                 detail: "missed".into(),
+                mismatched_status_rules: Vec::new(),
             }],
+            &SanitizedSeed::default(),
             &ClusterSnapshot::default(),
-            &DiscoveredFootprint::default(),
             &spec_with_mode(AssayMode::Remediate),
         );
         assert_eq!(

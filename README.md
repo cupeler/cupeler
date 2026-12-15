@@ -46,7 +46,7 @@ spec:
   oracleQuietPeriodSeconds: 15
   maxSettleTimeoutSeconds: 180
   statusStrip:
-    - kind: sharedSliceByField
+    - kind: SharedSliceByField
       gvr:
         group: gateway.networking.k8s.io
         version: v1

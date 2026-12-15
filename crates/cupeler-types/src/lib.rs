@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -48,11 +49,19 @@ fn default_pause_annotation() -> String {
     "cupeler.org/paused".to_string()
 }
 
+fn default_max_remediation_attempts() -> u32 {
+    1
+}
+
+fn default_max_scrub_ops() -> usize {
+    10
+}
+
 /// Identifies a Kubernetes Group-Version-Resource tuple.
 #[derive(
     Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema,
 )]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GvrSelector {
     /// API group (empty string `""` for the core `v1` group).
     #[serde(default)]
@@ -161,7 +170,7 @@ impl fmt::Display for ObjectKey {
 
 /// Reference to the target controller workload being assayed.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TargetRef {
     /// Target `apiVersion` (defaults to `"apps/v1"`).
     #[serde(default = "default_target_api_version")]
@@ -188,7 +197,7 @@ pub enum AssayMode {
 
 /// Selector for unowned children or durable recovery-evidence objects.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChildSelector {
     /// Resource type to match.
     pub gvr: GvrSelector,
@@ -201,8 +210,9 @@ pub struct ChildSelector {
 }
 
 /// Strip strategy used by a [`StatusStripRule`].
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(
+    Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, JsonSchema,
+)]
 pub enum StatusStripKind {
     /// Strip the entire `.status` object on matching resources.
     #[default]
@@ -212,10 +222,10 @@ pub enum StatusStripKind {
 }
 
 /// Rule defining how controller-owned `.status` is stripped from oracle seeds.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatusStripRule {
-    /// Strip strategy (`wholeStatus` or `sharedSliceByField`).
+    /// Strip strategy (`WholeStatus` or `SharedSliceByField`).
     #[serde(default)]
     pub kind: StatusStripKind,
     /// Target Group-Version-Resource whose `.status` is stripped.
@@ -265,7 +275,7 @@ impl StatusStripRule {
 
 /// Auto-discovery and explicit input/output/child policy.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiscoveryPolicy {
     /// Derive candidate inputs and outputs from the target `ServiceAccount` RBAC.
     #[serde(default = "default_true")]
@@ -307,7 +317,7 @@ impl Default for DiscoveryPolicy {
 
 /// Describes an environment-owned `.status` subtree to replay onto scratch objects.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalStatusRule {
     /// Target child/input resource (e.g. core `v1/services`).
     pub gvr: GvrSelector,
@@ -318,7 +328,7 @@ pub struct ExternalStatusRule {
 
 /// Policy for replaying external controller `.status` in the scratch sandbox.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReplayExternalStatusPolicy {
     /// Enable external `.status` replay from prod snapshots into the sandbox.
     #[serde(default = "default_true")]
@@ -339,8 +349,19 @@ impl Default for ReplayExternalStatusPolicy {
 
 /// Overrides applied when cloning the target operator Pod into the sandbox.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PodOverrides {
+    /// Explicit container name to clone from `spec.template.spec.containers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    /// Allowlisted environment variable names (plain values only) copied from
+    /// the production container; all other env vars are stripped by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_env_names: Vec<String>,
+    /// Allowlisted volume names copied from the production Pod template; all
+    /// other volumes and mounts are stripped by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_volume_names: Vec<String>,
     /// Strip `--leader-elect` / `--enable-leader-election` flags so the
     /// shadow pod reconciles immediately without waiting on Lease TTLs.
     #[serde(default = "default_true")]
@@ -359,6 +380,9 @@ pub struct PodOverrides {
 impl Default for PodOverrides {
     fn default() -> Self {
         Self {
+            container_name: None,
+            allowed_env_names: Vec::new(),
+            allowed_volume_names: Vec::new(),
             strip_leader_elect_flags: true,
             extra_args: Vec::new(),
             remove_args_prefixes: Vec::new(),
@@ -367,9 +391,32 @@ impl Default for PodOverrides {
     }
 }
 
+/// JSON path ignored during canonical observable comparisons (e.g. webhook-injected fields).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IgnorePathRule {
+    /// Optional resource filter (`None` applies to all resources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gvr: Option<GvrSelector>,
+    /// Path segments from the object root (e.g. `["metadata", "annotations", "sidecar.istio.io/status"]`).
+    pub path: Vec<String>,
+}
+
+/// Observable diffing customization rules.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiffPolicy {
+    /// Additional object field paths ignored when comparing child observables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_paths: Vec<IgnorePathRule>,
+    /// Additional volatile condition timestamp keys ignored under `.status`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_volatile_status_keys: Vec<String>,
+}
+
 /// Container images used when booting an ephemeral scratch control plane.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxImages {
     /// Disposable `kube-apiserver` image.
     #[serde(default = "default_apiserver_image")]
@@ -390,7 +437,7 @@ impl Default for SandboxImages {
 
 /// Guarded auto-remediation configuration when `mode == AssayMode::Remediate`.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemediationPolicy {
     /// Annotation placed on the target workload while fencing or circuit-breaking.
     #[serde(default = "default_pause_annotation")]
@@ -398,6 +445,15 @@ pub struct RemediationPolicy {
     /// Allow scaling target replicas to `0` on multi-controller SSA write wars.
     #[serde(default = "default_true")]
     pub allow_scale_to_zero_circuit_break: bool,
+    /// Maximum consecutive divergence remediation attempts for a single spec
+    /// generation before backing off in `Diverged`.
+    #[serde(default = "default_max_remediation_attempts")]
+    #[schemars(range(min = 1))]
+    pub max_remediation_attempts: u32,
+    /// Blast-radius cap on the maximum number of scrub operations per assay.
+    #[serde(default = "default_max_scrub_ops")]
+    #[schemars(range(min = 1))]
+    pub max_scrub_ops: usize,
 }
 
 impl Default for RemediationPolicy {
@@ -405,6 +461,8 @@ impl Default for RemediationPolicy {
         Self {
             pause_annotation: default_pause_annotation(),
             allow_scale_to_zero_circuit_break: true,
+            max_remediation_attempts: default_max_remediation_attempts(),
+            max_scrub_ops: default_max_scrub_ops(),
         }
     }
 }
@@ -419,9 +477,12 @@ impl Default for RemediationPolicy {
     shortname = "cpl",
     derive = "PartialEq",
     namespaced,
-    status = "CupelStatus"
+    status = "CupelStatus",
+    printcolumn = r#"{"name":"Mode","type":"string","jsonPath":".spec.mode"}"#,
+    printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Verdict","type":"string","jsonPath":".status.lastAssay.verdict"}"#
 )]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CupelSpec {
     /// Controller workload to assay.
     pub target_ref: TargetRef,
@@ -433,12 +494,15 @@ pub struct CupelSpec {
     pub schedule_interval_seconds: u64,
     /// Required quiet window in prod before snapshotting inputs.
     #[serde(default = "default_prod_quiet_period_seconds")]
+    #[schemars(range(min = 1))]
     pub prod_quiet_period_seconds: u64,
     /// Required quiet window in the scratch apiserver before diffing.
     #[serde(default = "default_oracle_quiet_period_seconds")]
+    #[schemars(range(min = 1))]
     pub oracle_quiet_period_seconds: u64,
     /// Upper bound for shadow convergence before flagging a liveness bug.
     #[serde(default = "default_max_settle_timeout_seconds")]
+    #[schemars(range(min = 1))]
     pub max_settle_timeout_seconds: u64,
     /// Auto-discovery and child/evidence selection policy.
     #[serde(default)]
@@ -452,12 +516,154 @@ pub struct CupelSpec {
     /// Overrides applied when running the cloned shadow operator Pod.
     #[serde(default)]
     pub pod_overrides: PodOverrides,
+    /// Observable diff customization rules (ignore paths & extra volatile status keys).
+    #[serde(default)]
+    pub diff: DiffPolicy,
     /// Container images used for the disposable scratch control plane.
     #[serde(default)]
     pub sandbox: SandboxImages,
     /// Guarded remediation parameters when `mode == Remediate`.
     #[serde(default)]
     pub remediation: RemediationPolicy,
+}
+
+impl CupelSpec {
+    /// Validates semantic constraints not expressible in pure JSON types.
+    pub fn validate(&self, cupel_namespace: Option<&str>) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        if self.target_ref.api_version != "apps/v1" {
+            errors.push(format!(
+                "spec.targetRef.apiVersion must be `apps/v1`, got `{}`",
+                self.target_ref.api_version
+            ));
+        }
+        if self.target_ref.kind != "Deployment" {
+            errors.push(format!(
+                "spec.targetRef.kind must be `Deployment`, got `{}`",
+                self.target_ref.kind
+            ));
+        }
+        if self.target_ref.name.trim().is_empty() {
+            errors.push("spec.targetRef.name must not be empty".into());
+        }
+        if let Some(target_ns) = &self.target_ref.namespace {
+            if target_ns.trim().is_empty() {
+                errors.push("spec.targetRef.namespace must not be empty when specified".into());
+            } else if let Some(cns) = cupel_namespace
+                && target_ns != cns
+            {
+                errors.push(format!(
+                    "spec.targetRef.namespace `{target_ns}` must match Cupel namespace `{cns}`"
+                ));
+            }
+        }
+
+        if self.prod_quiet_period_seconds == 0 {
+            errors.push("spec.prodQuietPeriodSeconds must be >= 1".into());
+        }
+        if self.oracle_quiet_period_seconds == 0 {
+            errors.push("spec.oracleQuietPeriodSeconds must be >= 1".into());
+        }
+        if self.max_settle_timeout_seconds == 0 {
+            errors.push("spec.maxSettleTimeoutSeconds must be >= 1".into());
+        }
+        if self.max_settle_timeout_seconds < self.oracle_quiet_period_seconds {
+            errors.push(
+                "spec.maxSettleTimeoutSeconds must be >= spec.oracleQuietPeriodSeconds".into(),
+            );
+        }
+
+        if self.remediation.pause_annotation.trim().is_empty() {
+            errors.push("spec.remediation.pauseAnnotation must not be empty".into());
+        }
+        if self.remediation.max_remediation_attempts == 0 {
+            errors.push("spec.remediation.maxRemediationAttempts must be >= 1".into());
+        }
+        if self.remediation.max_scrub_ops == 0 {
+            errors.push("spec.remediation.maxScrubOps must be >= 1".into());
+        }
+
+        for (i, rule) in self.status_strip.iter().enumerate() {
+            if rule.gvr.version.trim().is_empty() || rule.gvr.resource.trim().is_empty() {
+                errors.push(format!(
+                    "spec.statusStrip[{i}].gvr requires non-empty version and resource"
+                ));
+            }
+            match rule.kind {
+                StatusStripKind::WholeStatus => {
+                    if !rule.slice_path.is_empty() || rule.field.is_some() || rule.value.is_some() {
+                        errors.push(format!(
+                            "spec.statusStrip[{i}] with WholeStatus must omit slicePath, field, and value"
+                        ));
+                    }
+                }
+                StatusStripKind::SharedSliceByField => {
+                    if rule.slice_path.len() < 2
+                        || rule.slice_path[0] != "status"
+                        || rule.slice_path.iter().any(|seg| seg.trim().is_empty())
+                    {
+                        errors.push(format!(
+                            "spec.statusStrip[{i}].slicePath must start with `status` and have >= 2 non-empty segments"
+                        ));
+                    }
+                    if rule.field.as_deref().is_none_or(|f| f.trim().is_empty()) {
+                        errors.push(format!(
+                            "spec.statusStrip[{i}].field must be non-empty for SharedSliceByField"
+                        ));
+                    }
+                    if rule.value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                        errors.push(format!(
+                            "spec.statusStrip[{i}].value must be non-empty for SharedSliceByField"
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (i, rule) in self.diff.ignore_paths.iter().enumerate() {
+            if rule.path.is_empty() || rule.path.iter().any(|s| s.trim().is_empty()) {
+                errors.push(format!(
+                    "spec.diff.ignorePaths[{i}].path must contain non-empty path segments"
+                ));
+            }
+            if let Some(gvr) = &rule.gvr
+                && (gvr.version.trim().is_empty() || gvr.resource.trim().is_empty())
+            {
+                errors.push(format!(
+                    "spec.diff.ignorePaths[{i}].gvr requires non-empty version and resource"
+                ));
+            }
+        }
+
+        for (i, rule) in self.replay_external_status.rules.iter().enumerate() {
+            if rule.gvr.version.trim().is_empty() || rule.gvr.resource.trim().is_empty() {
+                errors.push(format!(
+                    "spec.replayExternalStatus.rules[{i}].gvr requires non-empty version and resource"
+                ));
+            }
+            for path in &rule.status_paths {
+                if path.is_empty() || path.iter().any(|s| s.trim().is_empty()) {
+                    errors.push(format!(
+                        "spec.replayExternalStatus.rules[{i}].statusPaths entries must be non-empty"
+                    ));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+impl Cupel {
+    /// Validates semantic rules for this [`Cupel`] relative to its `metadata.namespace`.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        self.spec.validate(self.metadata.namespace.as_deref())
+    }
 }
 
 /// High-level lifecycle phase of a [`Cupel`].
@@ -497,6 +703,8 @@ pub enum AssayVerdict {
     Oscillating,
     /// Shadow operator failed to settle within `maxSettleTimeoutSeconds`.
     ShadowTimedOut,
+    /// Scratch sandbox failed to provision, enforce egress lockdown, or start cleanly.
+    SandboxFailed,
 }
 
 /// Classification of detected reconciliation drift.
@@ -537,6 +745,9 @@ pub struct ResourceDivergence {
     pub kind: DivergenceKind,
     /// Human-readable diagnostic summary.
     pub detail: String,
+    /// Specific [`StatusStripRule`]s whose slices diverged (for `StatusMismatch`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_status_rules: Vec<StatusStripRule>,
 }
 
 /// Remediation strategy recommended or executed for a [`Cupel`].
@@ -564,10 +775,17 @@ pub struct ActiveAssayStatus {
     pub sandbox_namespace: String,
     /// `Cupel.metadata.generation` when this assay started.
     pub started_generation: i64,
+    /// Deterministic digest of the production snapshot used to start this assay.
+    #[serde(default)]
+    pub snapshot_digest: String,
     /// True once remediation fencing/scrubbing has begun for this assay.
     #[serde(default)]
     pub remediating: bool,
 }
+
+/// Maximum number of per-resource divergence entries persisted in [`AssaySummary`]
+/// so status updates stay safely below etcd's object size limit.
+pub const MAX_REPORTED_DIVERGENCES: usize = 50;
 
 /// Summary of the most recently completed assay.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
@@ -585,33 +803,72 @@ pub struct AssaySummary {
     /// Recommended or executed remediation action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_action: Option<RemediationActionKind>,
-    /// Per-resource mismatches discovered during diffing.
+    /// Sample of per-resource mismatches discovered during diffing (capped at [`MAX_REPORTED_DIVERGENCES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub divergences: Vec<ResourceDivergence>,
+    /// Total count of detected divergences before status truncation.
+    #[serde(default)]
+    pub total_divergences: usize,
+    /// Number of divergences omitted from `divergences` due to status size capping.
+    #[serde(default)]
+    pub truncated_divergences: usize,
+    /// Breakdown of detected divergences grouped by [`DivergenceKind`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub divergence_counts_by_kind: BTreeMap<String, usize>,
     /// Optional human-readable summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
-/// Kubernetes-style status condition on a [`Cupel`].
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct CupelCondition {
-    /// Condition type (for example `"Converged"` or `"Ready"`).
-    pub r#type: String,
-    /// `"True"`, `"False"`, or `"Unknown"`.
-    pub status: String,
-    /// CamelCase programmatic reason.
-    pub reason: String,
-    /// Human-readable message.
-    pub message: String,
-    /// `metadata.generation` observed when setting the condition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_generation: Option<i64>,
+impl AssaySummary {
+    /// Constructs a size-bounded [`AssaySummary`], capping `divergences` at
+    /// [`MAX_REPORTED_DIVERGENCES`] while recording total and per-kind counts.
+    #[must_use]
+    pub fn new(
+        assay_id: impl Into<String>,
+        generation: i64,
+        verdict: AssayVerdict,
+        drift_class: Option<DriftClass>,
+        recommended_action: Option<RemediationActionKind>,
+        all_divergences: Vec<ResourceDivergence>,
+        message: Option<String>,
+    ) -> Self {
+        let total_divergences = all_divergences.len();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for div in &all_divergences {
+            let key = match div.kind {
+                DivergenceKind::MissingInShadow => "MissingInShadow",
+                DivergenceKind::UnexpectedInShadow => "UnexpectedInShadow",
+                DivergenceKind::SpecMismatch => "SpecMismatch",
+                DivergenceKind::StatusMismatch => "StatusMismatch",
+            };
+            *counts.entry(key.to_string()).or_default() += 1;
+        }
+        let mut divergences = all_divergences;
+        if divergences.len() > MAX_REPORTED_DIVERGENCES {
+            divergences.truncate(MAX_REPORTED_DIVERGENCES);
+        }
+        let truncated_divergences = total_divergences.saturating_sub(divergences.len());
+        Self {
+            assay_id: assay_id.into(),
+            generation,
+            verdict,
+            drift_class,
+            recommended_action,
+            divergences,
+            total_divergences,
+            truncated_divergences,
+            divergence_counts_by_kind: counts,
+            message,
+        }
+    }
 }
 
+/// Standard Kubernetes `meta/v1` status condition used on [`CupelStatus`].
+pub type CupelCondition = Condition;
+
 /// Observed status of a [`Cupel`].
-#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CupelStatus {
     /// Most recent `metadata.generation` processed by `cupeler`.
@@ -620,12 +877,28 @@ pub struct CupelStatus {
     /// Current controller lifecycle phase.
     #[serde(default)]
     pub phase: CupelPhase,
+    /// Monotonically incremented run counter ensuring unique scratch sandbox
+    /// namespaces across periodic re-assays.
+    #[serde(default)]
+    pub assay_run_counter: u64,
     /// Durable state for an active scratch sandbox assay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_assay: Option<ActiveAssayStatus>,
     /// Result of the most recently finished assay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assay: Option<AssaySummary>,
+    /// Epoch timestamp (seconds) when the next periodic re-assay is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_assay_at_secs: Option<u64>,
+    /// Epoch timestamp (seconds) when the most recent bounce/unfence landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remediation_at_secs: Option<u64>,
+    /// `metadata.generation` associated with `remediation_attempts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_generation: Option<i64>,
+    /// Consecutive divergence remediation attempts for `remediation_generation`.
+    #[serde(default)]
+    pub remediation_attempts: u32,
     /// Standard condition entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<CupelCondition>,
@@ -658,7 +931,8 @@ mod tests {
                 .is_some()
         );
         let schema_json = serde_json::to_string(&crd).expect("CRD JSON serializes cleanly");
-        assert!(schema_json.contains("sharedSliceByField"));
+        assert!(schema_json.contains("SharedSliceByField"));
+        assert!(schema_json.contains("additionalPrinterColumns"));
     }
 
     #[test]
@@ -674,6 +948,7 @@ spec:
     name: minkgw-controller
 "#;
         let cupel: Cupel = serde_yaml_ng::from_str(yaml).expect("valid Cupel YAML");
+        assert!(cupel.validate().is_ok());
         assert_eq!(cupel.spec.target_ref.api_version, "apps/v1");
         assert_eq!(cupel.spec.target_ref.kind, "Deployment");
         assert_eq!(cupel.spec.target_ref.name, "minkgw-controller");
@@ -686,6 +961,7 @@ spec:
         assert!(cupel.spec.replay_external_status.enabled);
         assert!(cupel.spec.pod_overrides.strip_leader_elect_flags);
         assert!(cupel.spec.remediation.allow_scale_to_zero_circuit_break);
+        assert_eq!(cupel.spec.remediation.max_scrub_ops, 10);
         assert_eq!(
             cupel.spec.remediation.pause_annotation,
             "cupeler.org/paused"
@@ -724,12 +1000,12 @@ targetRef:
   name: op
 mode: Remediate
 statusStrip:
-  - kind: wholeStatus
+  - kind: WholeStatus
     gvr:
       group: example.io
       version: v1alpha1
       resource: widgets
-  - kind: sharedSliceByField
+  - kind: SharedSliceByField
     gvr:
       group: gateway.networking.k8s.io
       version: v1
@@ -739,6 +1015,7 @@ statusStrip:
     value: example.io/gw
 "#;
         let spec: CupelSpec = serde_yaml_ng::from_str(yaml).expect("valid spec");
+        assert!(spec.validate(Some("default")).is_ok());
         assert_eq!(spec.mode, AssayMode::Remediate);
         assert_eq!(spec.status_strip.len(), 2);
         assert_eq!(CupelStatus::default().phase, CupelPhase::Pending);
@@ -750,5 +1027,44 @@ statusStrip:
         );
         assert_eq!(PodOverrides::default(), spec.pod_overrides);
         assert_eq!(RemediationPolicy::default(), spec.remediation);
+        assert_eq!(DiffPolicy::default(), spec.diff);
+    }
+
+    #[test]
+    fn assay_summary_caps_divergences_and_counts_by_kind() {
+        let gvr = GvrSelector::core("v1", "services");
+        let divs: Vec<ResourceDivergence> = (0..75)
+            .map(|i| ResourceDivergence {
+                key: ObjectKey::namespaced(gvr.clone(), "apps", format!("svc-{i}")),
+                kind: if i % 2 == 0 {
+                    DivergenceKind::MissingInShadow
+                } else {
+                    DivergenceKind::StatusMismatch
+                },
+                detail: "drift".into(),
+                mismatched_status_rules: Vec::new(),
+            })
+            .collect();
+
+        let summary = AssaySummary::new(
+            "run-1",
+            1,
+            AssayVerdict::Diverged,
+            Some(DriftClass::StaleStateOrOrphanedChildren),
+            Some(RemediationActionKind::FenceScrubRestart),
+            divs,
+            Some("capped".into()),
+        );
+        assert_eq!(summary.divergences.len(), MAX_REPORTED_DIVERGENCES);
+        assert_eq!(summary.total_divergences, 75);
+        assert_eq!(summary.truncated_divergences, 25);
+        assert_eq!(
+            summary.divergence_counts_by_kind.get("MissingInShadow"),
+            Some(&38)
+        );
+        assert_eq!(
+            summary.divergence_counts_by_kind.get("StatusMismatch"),
+            Some(&37)
+        );
     }
 }

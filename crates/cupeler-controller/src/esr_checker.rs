@@ -103,6 +103,13 @@ pub enum EsrViolation {
         /// Node IDs in the unstable component.
         cycle_nodes: Vec<usize>,
     },
+    /// A closed resting state violates a declared declarative invariant.
+    InvariantViolation {
+        /// Shortest trace from state `0` reaching the violating state.
+        trace: Vec<String>,
+        /// Human-readable description of the violated invariant.
+        detail: String,
+    },
     /// Resting observable differs from the clean-start oracle.
     OracleDivergence {
         /// Shortest trace from state `0` reaching the resting state.
@@ -214,16 +221,19 @@ fn has_non_timer_cycle<S>(nodes: &[GraphNode<S>], members: &[usize]) -> Option<V
     None
 }
 
-/// Checks Termination, Stability, and Clean-Start Convergence on `graph`.
-pub fn verify_transition_graph<S, O, R>(
+/// Checks Termination, Stability, Clean-Start Convergence, and an optional
+/// per-state declarative invariant across every closed resting component.
+pub fn verify_transition_graph_with_invariant<S, O, R, I>(
     graph: &mut TransitionGraph<S>,
     observable_of: O,
     mut oracle_for_resting: R,
+    invariant_check: I,
 ) -> EsrReport
 where
     S: Clone + fmt::Debug,
     O: Fn(usize) -> String,
     R: FnMut(usize) -> String,
+    I: Fn(usize) -> Option<String>,
 {
     let n = graph.nodes.len();
     if n == 0 {
@@ -240,13 +250,16 @@ where
         node.parent = None;
     }
     let mut seen = vec![false; n];
+    let mut depth = vec![usize::MAX; n];
     seen[0] = true;
+    depth[0] = 0;
     let mut queue = VecDeque::from([0usize]);
     while let Some(id) = queue.pop_front() {
         let edges = graph.nodes[id].edges.clone();
         for (step, to, _) in edges {
             if !seen[to] {
                 seen[to] = true;
+                depth[to] = depth[id] + 1;
                 graph.nodes[to].parent = Some((id, step));
                 queue.push_back(to);
             }
@@ -287,7 +300,7 @@ where
             if has_any_cycle {
                 let first = *members
                     .iter()
-                    .min_by_key(|&&m| path_to(&graph.nodes, m).len())
+                    .min_by_key(|&&m| depth[m])
                     .expect("non-empty SCC");
                 violations.push(EsrViolation::Livelock {
                     trace: path_to(&graph.nodes, first),
@@ -302,7 +315,7 @@ where
         if has_any_cycle && let Some(cycle_nodes) = has_non_timer_cycle(&graph.nodes, members) {
             let first = *cycle_nodes
                 .iter()
-                .min_by_key(|&&m| path_to(&graph.nodes, m).len())
+                .min_by_key(|&&m| depth[m])
                 .expect("non-empty cycle");
             violations.push(EsrViolation::Livelock {
                 trace: path_to(&graph.nodes, first),
@@ -313,7 +326,7 @@ where
 
         let first = *members
             .iter()
-            .min_by_key(|&&m| path_to(&graph.nodes, m).len())
+            .min_by_key(|&&m| depth[m])
             .expect("non-empty SCC");
         let actual = observable_of(first);
         if members
@@ -323,6 +336,17 @@ where
             violations.push(EsrViolation::UnstableRestingPlace {
                 trace: path_to(&graph.nodes, first),
                 cycle_nodes: members.clone(),
+            });
+            continue;
+        }
+
+        if let Some((&bad_state, detail)) = members
+            .iter()
+            .find_map(|m| invariant_check(*m).map(|d| (m, d)))
+        {
+            violations.push(EsrViolation::InvariantViolation {
+                trace: path_to(&graph.nodes, bad_state),
+                detail,
             });
             continue;
         }
@@ -343,6 +367,20 @@ where
         resting_components,
         violations,
     }
+}
+
+/// Checks Termination, Stability, and Clean-Start Convergence on `graph`.
+pub fn verify_transition_graph<S, O, R>(
+    graph: &mut TransitionGraph<S>,
+    observable_of: O,
+    oracle_for_resting: R,
+) -> EsrReport
+where
+    S: Clone + fmt::Debug,
+    O: Fn(usize) -> String,
+    R: FnMut(usize) -> String,
+{
+    verify_transition_graph_with_invariant(graph, observable_of, oracle_for_resting, |_| None)
 }
 
 #[cfg(test)]
@@ -402,6 +440,23 @@ mod tests {
         assert!(matches!(
             report.violations.as_slice(),
             [EsrViolation::UnstableRestingPlace { .. }]
+        ));
+    }
+
+    #[test]
+    fn reports_invariant_violation_on_resting_state() {
+        let mut g = TransitionGraph::new(2);
+        g.add_edge(0, 1, "Reconcile", EdgeKind::System);
+
+        let report = verify_transition_graph_with_invariant(
+            &mut g,
+            |_| "same".into(),
+            |_| "same".into(),
+            |s| (s == 1).then(|| "target left fenced".to_string()),
+        );
+        assert!(matches!(
+            report.violations.as_slice(),
+            [EsrViolation::InvariantViolation { detail, .. }] if detail == "target left fenced"
         ));
     }
 

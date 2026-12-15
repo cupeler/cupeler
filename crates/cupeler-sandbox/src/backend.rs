@@ -1,6 +1,7 @@
 //! Abstract scratch sandbox backend and deterministic in-memory test driver.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::ClusterSnapshot;
@@ -18,6 +19,9 @@ pub enum SandboxError {
     /// Invalid workload template or Kubernetes manifest.
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
+    /// Required real Namespace was missing from the sanitized seed snapshot.
+    #[error("missing required namespace in seed: {0}")]
+    MissingNamespace(String),
     /// Sandbox identifier not found.
     #[error("sandbox not found: {0}")]
     NotFound(String),
@@ -36,8 +40,10 @@ pub struct SandboxRequest {
     pub cupel_name: String,
     /// `Cupel.metadata.generation` at assay start.
     pub started_generation: i64,
+    /// Deterministic digest of the production snapshot used to start this assay.
+    pub snapshot_digest: String,
     /// Clean sanitized seed snapshot.
-    pub seed: SanitizedSeed,
+    pub seed: Arc<SanitizedSeed>,
     /// Shadow quiet window required before declaring convergence.
     pub oracle_quiet_period_secs: u64,
     /// Maximum shadow wait before flagging `TimedOut`.
@@ -57,6 +63,8 @@ pub struct ActiveSandboxInfo {
     pub cupel_name: String,
     /// `Cupel.metadata.generation` when started.
     pub started_generation: i64,
+    /// Deterministic digest of the production snapshot bound to this sandbox.
+    pub snapshot_digest: String,
 }
 
 /// Observed state of a running shadow operator inside a scratch sandbox.
@@ -73,6 +81,11 @@ pub enum ShadowPollStatus {
     TimedOut {
         /// Elapsed wait duration in seconds.
         elapsed_secs: u64,
+    },
+    /// Scratch sandbox control plane or shadow pod failed abnormally.
+    Failed {
+        /// Human-readable reason for failure.
+        reason: String,
     },
 }
 
@@ -113,6 +126,8 @@ pub struct InMemorySandboxBackend {
     pub default_outcome: Option<ShadowPollStatus>,
     /// Whether newly created sandboxes start in `Settling` state.
     pub start_settling: bool,
+    /// Total count of new sandboxes provisioned across the lifetime of this backend.
+    pub total_provisioned: usize,
 }
 
 impl InMemorySandboxBackend {
@@ -135,13 +150,14 @@ impl SandboxBackend for InMemorySandboxBackend {
             cupel_ns: req.cupel_ns,
             cupel_name: req.cupel_name,
             started_generation: req.started_generation,
+            snapshot_digest: req.snapshot_digest,
         };
-        let target_status = self
-            .default_outcome
-            .clone()
-            .unwrap_or(ShadowPollStatus::Quiescent(ClusterSnapshot {
-                objects: req.seed.objects,
-            }));
+        let target_status = self.default_outcome.clone().unwrap_or_else(|| {
+            ShadowPollStatus::Quiescent(ClusterSnapshot {
+                objects: req.seed.objects.clone(),
+            })
+        });
+        self.total_provisioned = self.total_provisioned.saturating_add(1);
         self.entries.insert(
             req.assay_id,
             InMemorySandboxEntry {
@@ -195,18 +211,25 @@ mod tests {
             cupel_ns: "ns".into(),
             cupel_name: "cpl".into(),
             started_generation: 1,
-            seed: SanitizedSeed::default(),
+            snapshot_digest: "0123456789abcdef".into(),
+            seed: Arc::new(SanitizedSeed::default()),
             oracle_quiet_period_secs: 15,
             max_settle_timeout_secs: 180,
         };
 
         let info = backend.ensure_sandbox(req.clone()).expect("ensure");
         assert_eq!(info.assay_id, "assay-1");
+        assert_eq!(info.snapshot_digest, "0123456789abcdef");
+        assert_eq!(backend.total_provisioned, 1);
         assert_eq!(backend.active_sandboxes("ns", "cpl").len(), 1);
         assert_eq!(
             backend.poll_sandbox("assay-1").expect("poll"),
             ShadowPollStatus::Settling { elapsed_secs: 1 }
         );
+
+        // Idempotent ensure with matching assay_id does not increment total_provisioned.
+        let _ = backend.ensure_sandbox(req).expect("idempotent ensure");
+        assert_eq!(backend.total_provisioned, 1);
 
         backend.advance_all();
         assert!(matches!(

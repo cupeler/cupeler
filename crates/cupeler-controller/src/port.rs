@@ -2,27 +2,104 @@
 //! cluster implementation ([`InMemoryCluster`]) modeling optimistic concurrency
 //! (`resourceVersion`), finalizers, watch queues, and target workloads.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::quiescence::{ObjectVersionSample, ObservationFrame};
+pub use cupeler_core::remediate::ObjectPreconditions;
 use cupeler_core::sanitize::apply_status_strip_rule;
 use cupeler_core::snapshot::ClusterSnapshot;
 use cupeler_sandbox::backend::SandboxError;
 use cupeler_types::{Cupel, CupelStatus, ObjectKey, StatusStripRule, TargetRef};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+
+/// Annotation storing the target workload's `spec.replicas` prior to fencing or circuit-breaking.
+pub const PRE_FENCE_REPLICAS_ANNOTATION: &str = "cupeler.org/pre-fence-replicas";
+/// Annotation storing the serialized [`PersistedFencePlan`] while fenced.
+pub const FENCE_PLAN_ANNOTATION: &str = "cupeler.org/fence-plan";
+/// Annotation identifying which `Cupel` (`<ns>/<name>`) set the circuit-breaker latch.
+pub const CIRCUIT_BROKEN_BY_ANNOTATION: &str = "cupeler.org/circuit-broken-by";
+/// Annotation recording the `Cupel.metadata.generation` that triggered circuit-breaking.
+pub const CIRCUIT_BROKEN_GEN_ANNOTATION: &str = "cupeler.org/circuit-broken-generation";
+
+/// Single scrub operation recorded inside [`PersistedFencePlan`].
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PersistedScrubAction {
+    /// Delete an orphaned child object from the cluster.
+    DeleteObject {
+        /// Key of the orphaned object.
+        key: ObjectKey,
+        /// Optimistic concurrency preconditions checked before deletion.
+        #[serde(default)]
+        preconditions: ObjectPreconditions,
+    },
+    /// Strip stale controller-owned `.status` from an object.
+    StripStatus {
+        /// Key of the target object.
+        key: ObjectKey,
+        /// Strip rules to apply.
+        rules: Vec<StatusStripRule>,
+        /// Optimistic concurrency preconditions checked before status stripping.
+        #[serde(default)]
+        preconditions: ObjectPreconditions,
+    },
+}
+
+/// Durable scrub plan persisted on a fenced target workload so mid-scrub
+/// failures replay safely before unfencing.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedFencePlan {
+    /// Scrub operations that must complete before unfencing.
+    pub actions: Vec<PersistedScrubAction>,
+    /// True once all `actions` completed cleanly on the cluster.
+    pub scrub_completed: bool,
+}
+
+/// Snapshot of a target controller `Deployment`'s annotations, desired replicas,
+/// and rollout readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetWorkloadStatus {
+    /// Target workload `metadata.annotations`.
+    pub annotations: BTreeMap<String, String>,
+    /// Desired `spec.replicas`.
+    pub spec_replicas: i32,
+    /// Desired `metadata.generation`.
+    pub generation: i64,
+    /// Observed `status.observedGeneration`.
+    pub observed_generation: i64,
+    /// Updated replica count (`status.updatedReplicas`).
+    pub updated_replicas: i32,
+    /// Available replica count (`status.availableReplicas`).
+    pub available_replicas: i32,
+}
+
+impl TargetWorkloadStatus {
+    /// Returns `true` when the latest rollout generation has reached desired replica availability.
+    #[must_use]
+    pub fn is_rollout_complete(&self) -> bool {
+        self.observed_generation >= self.generation
+            && self.updated_replicas >= self.spec_replicas
+            && self.available_replicas >= self.spec_replicas
+    }
+}
 
 /// Errors returned by [`ClusterPort`] operations.
 #[derive(Debug, Error)]
 pub enum PortError {
-    /// Optimistic concurrency `resourceVersion` mismatch.
-    #[error("resourceVersion conflict: {0}")]
+    /// Optimistic concurrency `resourceVersion` or `uid` precondition mismatch.
+    #[error("resourceVersion or uid precondition conflict: {0}")]
     Conflict(String),
     /// Referenced Kubernetes object does not exist.
     #[error("object not found: {0}")]
     NotFound(String),
+    /// Target controller's ServiceAccount RBAC does not permit this remediation operation.
+    #[error("forbidden by target ServiceAccount RBAC: {0}")]
+    Forbidden(String),
     /// Invalid or malformed object state.
     #[error("invalid object state: {0}")]
     Invalid(String),
@@ -33,6 +110,9 @@ pub enum PortError {
 
 /// Abstract Kubernetes API boundary for `reconcile_cupel`.
 pub trait ClusterPort {
+    /// Returns the cluster clock timestamp (epoch seconds).
+    fn now_secs(&self) -> u64;
+
     /// Reads the live [`Cupel`] if present.
     fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError>;
 
@@ -64,12 +144,12 @@ pub trait ClusterPort {
         target_ref: &TargetRef,
     ) -> Result<ControllerTargetInfo, PortError>;
 
-    /// Reads current target workload annotations and replica count.
-    fn target_annotations_and_replicas(
+    /// Reads current target workload annotations, desired replicas, and rollout status.
+    fn target_workload_status(
         &self,
         ns: &str,
         target_ref: &TargetRef,
-    ) -> Result<(BTreeMap<String, String>, Option<i32>), PortError>;
+    ) -> Result<TargetWorkloadStatus, PortError>;
 
     /// Returns recent observation frames for prod quiescence & oscillation checks.
     fn observation_frames(
@@ -77,6 +157,7 @@ pub trait ClusterPort {
         ns: &str,
         target_ref: &TargetRef,
         footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError>;
 
     /// Captures a consistent snapshot of target-related cluster objects.
@@ -86,7 +167,8 @@ pub trait ClusterPort {
         target_ns: &str,
     ) -> Result<ClusterSnapshot, PortError>;
 
-    /// Places a fence (`fenced_by` + `pause_annotation`) on the target workload.
+    /// Places a fence (`fenced_by` + `pause_annotation` + optional `fence_plan_json`)
+    /// on the target workload while preserving pre-fence `spec.replicas`.
     ///
     /// When `fenced_by` is `Some(owner)`, stores the durable ownership marker
     /// `cupeler.org/fenced-by: <owner>`.
@@ -95,6 +177,16 @@ pub trait ClusterPort {
         ns: &str,
         target_ref: &TargetRef,
         pause_annotation: &str,
+        fenced_by: Option<&str>,
+        fence_plan_json: Option<&str>,
+    ) -> Result<(), PortError>;
+
+    /// Marks the persisted fence plan on the target workload as scrubbed and
+    /// ready for unfencing.
+    fn mark_target_scrub_completed(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
         fenced_by: Option<&str>,
     ) -> Result<(), PortError>;
 
@@ -117,23 +209,47 @@ pub trait ClusterPort {
     ) -> Result<(), PortError>;
 
     /// Applies the durable circuit-breaker latch (`cupeler.org/circuit-broken`)
-    /// and optionally scales replicas to `0`.
+    /// attributed to `owner` at `generation` and optionally scales replicas to `0`.
     fn circuit_break_target(
         &mut self,
         ns: &str,
         target_ref: &TargetRef,
         pause_annotation: &str,
+        owner: &str,
+        generation: i64,
         allow_scale_zero: bool,
     ) -> Result<(), PortError>;
 
-    /// Idempotently deletes an orphaned object from the cluster.
-    fn delete_object(&mut self, key: &ObjectKey) -> Result<(), PortError>;
+    /// Clears the durable circuit-breaker latch if owned by `expected_owner` (or
+    /// unowned legacy latch), restores pre-break replicas, and restarts pods if active.
+    fn clear_circuit_breaker(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        expected_owner: &str,
+        restart_token: &str,
+    ) -> Result<(), PortError>;
 
-    /// Strips controller-owned `.status` from an object using `rule`.
+    /// Idempotently deletes an orphaned object while impersonating `target_ref`'s
+    /// `ServiceAccount` and enforcing `preconditions`.
+    fn delete_object(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError>;
+
+    /// Strips controller-owned `.status` from an object while impersonating
+    /// `target_ref`'s `ServiceAccount` and enforcing `preconditions`.
     fn strip_object_status(
         &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
         key: &ObjectKey,
-        rule: &StatusStripRule,
+        rules: &[StatusStripRule],
+        preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError>;
 }
 
@@ -166,6 +282,8 @@ pub struct TargetWorkloadState {
     pub write_war_active: bool,
     /// Contested object key during a write war.
     pub contested_key: Option<ObjectKey>,
+    /// True while a rollout is still in progress (`observedGeneration < generation`).
+    pub rollout_pending: bool,
 }
 
 /// Deterministic in-memory Kubernetes API server for unit tests and MIP-0003
@@ -184,6 +302,8 @@ pub struct InMemoryCluster {
     pub watch_queue: VecDeque<WatchDelta>,
     /// Monotonic `resourceVersion` counter.
     pub rv: u64,
+    /// Deterministic simulated cluster clock (epoch seconds).
+    pub now_secs: u64,
 }
 
 impl InMemoryCluster {
@@ -296,6 +416,10 @@ impl InMemoryCluster {
 }
 
 impl ClusterPort for InMemoryCluster {
+    fn now_secs(&self) -> u64 {
+        self.now_secs
+    }
+
     fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
         Ok(self
             .cupels
@@ -388,13 +512,26 @@ impl ClusterPort for InMemoryCluster {
         Ok(self.workload(ns, target_ref)?.info.clone())
     }
 
-    fn target_annotations_and_replicas(
+    fn target_workload_status(
         &self,
         ns: &str,
         target_ref: &TargetRef,
-    ) -> Result<(BTreeMap<String, String>, Option<i32>), PortError> {
+    ) -> Result<TargetWorkloadStatus, PortError> {
         let w = self.workload(ns, target_ref)?;
-        Ok((w.annotations.clone(), Some(w.replicas)))
+        let (generation, observed_generation, updated_replicas, available_replicas) =
+            if w.rollout_pending {
+                (2, 1, 0, 0)
+            } else {
+                (1, 1, w.replicas, w.replicas)
+            };
+        Ok(TargetWorkloadStatus {
+            annotations: w.annotations.clone(),
+            spec_replicas: w.replicas,
+            generation,
+            observed_generation,
+            updated_replicas,
+            available_replicas,
+        })
     }
 
     fn observation_frames(
@@ -402,6 +539,7 @@ impl ClusterPort for InMemoryCluster {
         ns: &str,
         target_ref: &TargetRef,
         _footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError> {
         if let Some(frames) = &self.custom_frames {
             return Ok(frames.clone());
@@ -409,24 +547,35 @@ impl ClusterPort for InMemoryCluster {
         let w = self.workload(ns, target_ref)?;
         if w.write_war_active
             && w.replicas > 0
-            && !w
-                .annotations
+            && w.annotations
                 .get("cupeler.org/circuit-broken")
-                .is_some_and(|v| v == "true")
+                .map(String::as_str)
+                != Some("true")
             && let Some(key) = &w.contested_key
         {
-            return Ok(vec![0u64, 1, 2, 3]
+            let base = since_ts.unwrap_or(self.now_secs);
+            let target_mgr = if w.info.deployment_name.is_empty() {
+                "target-controller"
+            } else {
+                w.info.deployment_name.as_str()
+            };
+            return Ok([0u64, 1, 2, 3]
                 .into_iter()
-                .map(|ts| {
-                    let mgr = if ts % 2 == 0 { "op-a" } else { "op-b" };
+                .map(|offset| {
+                    let mgr = if offset % 2 == 0 {
+                        target_mgr
+                    } else {
+                        "rival-controller"
+                    };
                     ObservationFrame {
-                        timestamp_secs: ts,
+                        timestamp_secs: base.saturating_add(offset),
                         versions: BTreeMap::from([(
                             key.clone(),
                             ObjectVersionSample {
                                 generation: Some(1),
-                                resource_version: format!("{}", 100 + ts),
+                                resource_version: format!("{}", 100 + offset),
                                 last_manager: Some(mgr.into()),
+                                field_owners: BTreeMap::new(),
                             },
                         )]),
                     }
@@ -444,22 +593,37 @@ impl ClusterPort for InMemoryCluster {
                     ObjectVersionSample {
                         generation: o.generation(),
                         resource_version: o.resource_version().unwrap_or("1").to_string(),
-                        last_manager: o.managed_field_managers().into_iter().next(),
+                        last_manager: o.managers().next().map(ToString::to_string),
+                        field_owners: o.managed_field_path_owners(),
                     },
                 )
             })
             .collect();
 
-        Ok(vec![
-            ObservationFrame {
-                timestamp_secs: 0,
+        let timestamps: BTreeSet<u64> = if self.now_secs == 0 {
+            BTreeSet::from([0, 60])
+        } else {
+            let mut ts = BTreeSet::from([
+                0,
+                self.now_secs.saturating_sub(60),
+                self.now_secs.saturating_sub(30),
+                self.now_secs,
+            ]);
+            if let Some(s) = since_ts
+                && s <= self.now_secs
+            {
+                ts.insert(s);
+            }
+            ts
+        };
+
+        Ok(timestamps
+            .into_iter()
+            .map(|timestamp_secs| ObservationFrame {
+                timestamp_secs,
                 versions: versions.clone(),
-            },
-            ObservationFrame {
-                timestamp_secs: 60,
-                versions,
-            },
-        ])
+            })
+            .collect())
     }
 
     fn snapshot_cluster(
@@ -476,14 +640,62 @@ impl ClusterPort for InMemoryCluster {
         target_ref: &TargetRef,
         pause_annotation: &str,
         fenced_by: Option<&str>,
+        fence_plan_json: Option<&str>,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
+        if let Some(owner) = fenced_by
+            && let Some(existing_owner) = w.annotations.get("cupeler.org/fenced-by")
+            && existing_owner != owner
+        {
+            return Err(PortError::Conflict(format!(
+                "target {ns}/{} already fenced by {existing_owner}",
+                target_ref.name
+            )));
+        }
+        if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
+            w.annotations
+                .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+        }
         w.annotations.insert(pause_annotation.into(), "true".into());
         if let Some(owner) = fenced_by {
             w.annotations
                 .insert("cupeler.org/fenced-by".into(), owner.into());
         }
+        if let Some(plan) = fence_plan_json {
+            w.annotations
+                .insert(FENCE_PLAN_ANNOTATION.into(), plan.into());
+        }
         w.replicas = 0;
+        Ok(())
+    }
+
+    fn mark_target_scrub_completed(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        fenced_by: Option<&str>,
+    ) -> Result<(), PortError> {
+        let w = self.workload_mut(ns, target_ref)?;
+        if let Some(expected_owner) = fenced_by
+            && w.annotations
+                .get("cupeler.org/fenced-by")
+                .map(String::as_str)
+                != Some(expected_owner)
+        {
+            return Ok(());
+        }
+        let mut plan = w
+            .annotations
+            .get(FENCE_PLAN_ANNOTATION)
+            .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok())
+            .unwrap_or(PersistedFencePlan {
+                actions: Vec::new(),
+                scrub_completed: true,
+            });
+        plan.scrub_completed = true;
+        if let Ok(encoded) = serde_json::to_string(&plan) {
+            w.annotations.insert(FENCE_PLAN_ANNOTATION.into(), encoded);
+        }
         Ok(())
     }
 
@@ -507,13 +719,20 @@ impl ClusterPort for InMemoryCluster {
             w.annotations.remove("cupeler.org/fenced-by");
         }
         w.annotations.remove(pause_annotation);
-        if w.replicas == 0 {
+        w.annotations.remove(FENCE_PLAN_ANNOTATION);
+        if let Some(prev) = w.annotations.remove(PRE_FENCE_REPLICAS_ANNOTATION) {
+            if let Ok(parsed) = prev.parse::<i32>() {
+                w.replicas = parsed;
+            }
+        } else if w.replicas == 0 {
             w.replicas = 1;
         }
-        w.template_annotations.insert(
-            "cupeler.org/restarted-generation".into(),
-            restart_token.into(),
-        );
+        if w.replicas > 0 {
+            w.template_annotations.insert(
+                "cupeler.org/restarted-generation".into(),
+                restart_token.into(),
+            );
+        }
         Ok(())
     }
 
@@ -536,11 +755,29 @@ impl ClusterPort for InMemoryCluster {
         ns: &str,
         target_ref: &TargetRef,
         pause_annotation: &str,
+        owner: &str,
+        generation: i64,
         allow_scale_zero: bool,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
+        if let Some(existing_owner) = w.annotations.get(CIRCUIT_BROKEN_BY_ANNOTATION)
+            && existing_owner != owner
+        {
+            return Err(PortError::Conflict(format!(
+                "target {ns}/{} already circuit-broken by {existing_owner}",
+                target_ref.name
+            )));
+        }
+        if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
+            w.annotations
+                .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+        }
         w.annotations
             .insert("cupeler.org/circuit-broken".into(), "true".into());
+        w.annotations
+            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into());
+        w.annotations
+            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), generation.to_string());
         w.annotations.insert(pause_annotation.into(), "true".into());
         if allow_scale_zero {
             w.replicas = 0;
@@ -548,22 +785,142 @@ impl ClusterPort for InMemoryCluster {
         Ok(())
     }
 
-    fn delete_object(&mut self, key: &ObjectKey) -> Result<(), PortError> {
+    fn clear_circuit_breaker(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        expected_owner: &str,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        let w = self.workload_mut(ns, target_ref)?;
+        if let Some(actual_owner) = w.annotations.get(CIRCUIT_BROKEN_BY_ANNOTATION)
+            && actual_owner != expected_owner
+        {
+            return Ok(());
+        }
+        if !w.annotations.contains_key("cupeler.org/circuit-broken")
+            && !w.annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION)
+        {
+            return Ok(());
+        }
+        w.annotations.remove("cupeler.org/circuit-broken");
+        w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
+        w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
+        w.annotations.remove(pause_annotation);
+        if let Some(prev) = w.annotations.remove(PRE_FENCE_REPLICAS_ANNOTATION) {
+            if let Ok(parsed) = prev.parse::<i32>() {
+                w.replicas = parsed;
+            }
+        } else if w.replicas == 0 {
+            w.replicas = 1;
+        }
+        if w.replicas > 0 {
+            w.template_annotations.insert(
+                "cupeler.org/restarted-generation".into(),
+                restart_token.into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn delete_object(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        let info = &self.workload(target_ns, target_ref)?.info;
+        if !info.allows_gvr(
+            &key.gvr,
+            key.namespace.as_deref(),
+            &["delete", "deletecollection"],
+            None,
+        ) {
+            return Err(PortError::Forbidden(key.to_string()));
+        }
+        let Some(obj) = self.objects.get(key) else {
+            return Ok(());
+        };
+        if let Some(expected_uid) = &preconditions.uid
+            && obj.uid() != Some(expected_uid.as_str())
+        {
+            return Err(PortError::Conflict(format!(
+                "uid mismatch deleting {key}: expected {expected_uid}"
+            )));
+        }
+        if let Some(expected_rv) = &preconditions.resource_version
+            && obj.resource_version() != Some(expected_rv.as_str())
+        {
+            return Err(PortError::Conflict(format!(
+                "resourceVersion mismatch deleting {key}: expected {expected_rv}"
+            )));
+        }
         self.objects.remove(key);
         Ok(())
     }
 
     fn strip_object_status(
         &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
         key: &ObjectKey,
-        rule: &StatusStripRule,
+        rules: &[StatusStripRule],
+        preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        if let Some(obj) = self.objects.objects.get_mut(key)
-            && apply_status_strip_rule(&mut obj.raw, rule)
+        let allowed = {
+            let info = &self.workload(target_ns, target_ref)?.info;
+            info.allows_gvr(
+                &key.gvr,
+                key.namespace.as_deref(),
+                &["update", "patch"],
+                Some("status"),
+            ) || info.allows_gvr(
+                &key.gvr,
+                key.namespace.as_deref(),
+                &["update", "patch"],
+                None,
+            )
+        };
+        if !allowed {
+            return Err(PortError::Forbidden(key.to_string()));
+        }
+
+        let Some(obj) = self.objects.objects.get(key) else {
+            return Ok(());
+        };
+        if let Some(expected_uid) = &preconditions.uid
+            && obj.uid() != Some(expected_uid.as_str())
         {
-            self.rv += 1;
-            let next = self.rv.to_string();
-            if let Some(meta) = obj.raw.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            return Err(PortError::Conflict(format!(
+                "uid mismatch stripping status on {key}: expected {expected_uid}"
+            )));
+        }
+        let mut candidate = obj.raw.clone();
+        let mut changed = false;
+        for rule in rules {
+            changed |= apply_status_strip_rule(&mut candidate, rule);
+        }
+        if !changed {
+            return Ok(());
+        }
+        if let Some(expected_rv) = &preconditions.resource_version
+            && obj.resource_version() != Some(expected_rv.as_str())
+        {
+            return Err(PortError::Conflict(format!(
+                "resourceVersion mismatch stripping status on {key}: expected {expected_rv}"
+            )));
+        }
+
+        let next = self.next_rv();
+        if let Some(obj_mut) = self.objects.objects.get_mut(key) {
+            obj_mut.raw = candidate;
+            if let Some(meta) = obj_mut
+                .raw
+                .get_mut("metadata")
+                .and_then(|m| m.as_object_mut())
+            {
                 meta.insert("resourceVersion".into(), json!(next));
             }
         }

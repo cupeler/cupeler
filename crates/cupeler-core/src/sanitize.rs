@@ -11,6 +11,7 @@ use cupeler_types::{
 use serde_json::{Map, Value, json};
 
 use crate::discovery::DiscoveredFootprint;
+use crate::ownership::{StatusOwnership, is_noise_gvr, lease_gvr};
 use crate::snapshot::{ClusterSnapshot, StoredObject};
 
 /// Sanitized seed snapshot ready for direct storage pre-seeding (`kine`) and
@@ -20,7 +21,10 @@ pub struct SanitizedSeed {
     /// Surviving objects with exact `metadata.uid` and `metadata.generation`.
     pub objects: BTreeMap<ObjectKey, StoredObject>,
     /// Controller-provisioned child objects stripped before shadow boot.
-    pub stripped_children: Vec<ObjectKey>,
+    pub stripped_children: BTreeSet<ObjectKey>,
+    /// Subset of `stripped_children` matched solely via explicit `managedFields` attribution.
+    /// Remediation skips deleting these from production to prevent accidental deletion.
+    pub manager_only_stripped: BTreeSet<ObjectKey>,
     /// Child keys retained only as metadata shells (MIP-0003 §2.3).
     pub recovery_evidence_keys: BTreeSet<ObjectKey>,
     /// Environment-owned `.status` fragments captured from prod before stripping.
@@ -40,10 +44,9 @@ fn matches_child_selector(obj: &StoredObject, selectors: &[ChildSelector]) -> bo
         if sel.match_labels.is_empty() {
             return true;
         }
-        let labels = obj.labels();
         sel.match_labels
             .iter()
-            .all(|(k, v)| labels.get(k) == Some(v))
+            .all(|(k, v)| obj.label(k) == Some(v.as_str()))
     })
 }
 
@@ -61,54 +64,120 @@ fn collect_input_parent_uids(
     uids
 }
 
-fn is_controller_owned_child(
-    obj: &StoredObject,
-    parent_uids: &BTreeSet<String>,
-    footprint: &DiscoveredFootprint,
-    extra_selectors: &[ChildSelector],
-) -> bool {
-    if matches_child_selector(obj, extra_selectors) {
+fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
+    prod.objects
+        .values()
+        .filter_map(|obj| obj.uid().map(ToString::to_string))
+        .collect()
+}
+
+fn kind_matches_resource(kind: &str, resource: &str) -> bool {
+    if kind.is_empty() || resource.is_empty() {
+        return false;
+    }
+    let k = kind.to_ascii_lowercase();
+    let r = resource.to_ascii_lowercase();
+    if k == r || format!("{k}s") == r {
         return true;
     }
-    let owner_refs = obj.owner_references();
-    let owns_via_ref = owner_refs.iter().any(|r| {
-        parent_uids.contains(&r.uid)
-            || (footprint.output_gvrs.contains(&obj.key.gvr)
-                && footprint
-                    .input_gvrs
-                    .iter()
-                    .any(|g| g.api_version() == r.api_version))
-    });
-    if owns_via_ref {
+    if (k.ends_with('s') || k.ends_with('x') || k.ends_with("ch") || k.ends_with("sh"))
+        && format!("{k}es") == r
+    {
         return true;
     }
-    if footprint.output_gvrs.contains(&obj.key.gvr) {
-        let mgrs = obj.managed_field_managers();
-        if !mgrs.is_empty()
-            && mgrs
-                .iter()
-                .all(|m| footprint.field_managers.contains(m.as_str()))
-        {
-            return true;
-        }
+    if let Some(stem) = k.strip_suffix('y')
+        && !matches!(
+            stem.as_bytes().last().copied(),
+            Some(b'a' | b'e' | b'i' | b'o' | b'u')
+        )
+        && format!("{stem}ies") == r
+    {
+        return true;
     }
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildOwnership {
+    None,
+    Strong,
+    ManagerOnly,
+}
+
+fn is_namespace_gvr(gvr: &GvrSelector) -> bool {
+    gvr.group.is_empty() && gvr.version == "v1" && gvr.resource == "namespaces"
+}
+
+fn classify_child_ownership(
+    obj: &StoredObject,
+    parent_uids: &BTreeSet<String>,
+    all_live_uids: &BTreeSet<String>,
+    footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
+) -> ChildOwnership {
+    if is_namespace_gvr(&obj.key.gvr) || is_noise_gvr(&obj.key.gvr) {
+        return ChildOwnership::None;
+    }
+    if matches_child_selector(obj, extra_selectors) {
+        return ChildOwnership::Strong;
+    }
+    let owner_refs = obj.owner_references();
+    if owner_refs.iter().any(|r| parent_uids.contains(&r.uid)) {
+        return ChildOwnership::Strong;
+    }
+    // If an object is owned by another live object outside our controller's
+    // input GVRs (for example a Pod owning a v1/Service), leave it untouched.
+    let owned_by_live_non_input = owner_refs
+        .iter()
+        .any(|r| all_live_uids.contains(&r.uid) && !parent_uids.contains(&r.uid));
+    if owned_by_live_non_input {
+        return ChildOwnership::None;
+    }
+    // Fail closed if malformed ownerReferences exist: do not guess ownership from
+    // dangling refs or managedFields when metadata.ownerReferences could not be parsed cleanly.
+    if obj.has_malformed_owner_references() {
+        return ChildOwnership::None;
+    }
+    if footprint.output_gvrs.contains(&obj.key.gvr) {
+        // An orphaned child whose input parent was deleted carries a dangling
+        // ownerReference whose apiVersion + kind match a watched input GVR.
+        let owns_via_deleted_input = owner_refs.iter().any(|r| {
+            !all_live_uids.contains(&r.uid)
+                && footprint.input_gvrs.iter().any(|g| {
+                    g.api_version() == r.api_version && kind_matches_resource(&r.kind, &g.resource)
+                })
+        });
+        if owns_via_deleted_input {
+            return ChildOwnership::Strong;
+        }
+        // Only explicit fieldManagers may attribute unowned children; never use
+        // generic inferred container/deployment names like "manager".
+        if !footprint.explicit_field_managers.is_empty() {
+            let mut mgrs = obj.managers().peekable();
+            if mgrs.peek().is_some() && mgrs.all(|m| footprint.explicit_field_managers.contains(m))
+            {
+                return ChildOwnership::ManagerOnly;
+            }
+        }
+    }
+    ChildOwnership::None
+}
+
 fn is_target_lease(obj: &StoredObject, footprint: &DiscoveredFootprint, target_ns: &str) -> bool {
-    let lease_gvr = GvrSelector::new("coordination.k8s.io", "v1", "leases");
-    if obj.key.gvr != lease_gvr {
+    if obj.key.gvr != lease_gvr() {
         return false;
     }
     if obj.key.namespace.as_deref() != Some(target_ns) {
         return false;
     }
-    let mgrs = obj.managed_field_managers();
-    if mgrs.iter().any(|m| footprint.field_managers.contains(m)) {
+    if obj
+        .managers()
+        .any(|m| footprint.target_managers.contains(m))
+    {
         return true;
     }
     footprint
-        .field_managers
+        .target_managers
         .iter()
         .any(|m| obj.key.name == *m || obj.key.name.starts_with(&format!("{m}-")))
 }
@@ -266,13 +335,8 @@ pub fn sanitize_snapshot(
 ) -> SanitizedSeed {
     let external_status_replay_map = capture_external_status(prod, spec);
     let parent_uids = collect_input_parent_uids(prod, footprint);
-
-    let shared_slice_gvrs: BTreeSet<GvrSelector> = spec
-        .status_strip
-        .iter()
-        .filter(|r| r.kind == StatusStripKind::SharedSliceByField)
-        .map(|r| r.gvr.clone())
-        .collect();
+    let all_live_uids = collect_all_live_uids(prod);
+    let status_ownership = StatusOwnership::new(spec, footprint);
 
     let mut seed = SanitizedSeed {
         external_status_replay_map,
@@ -283,39 +347,41 @@ pub fn sanitize_snapshot(
         if spec.pod_overrides.strip_leader_elect_flags
             && is_target_lease(obj, footprint, target_namespace)
         {
-            seed.stripped_children.push(key.clone());
+            seed.stripped_children.insert(key.clone());
             continue;
         }
 
-        if matches_child_selector(obj, &spec.discovery.recovery_evidence) {
+        if !is_namespace_gvr(&key.gvr)
+            && matches_child_selector(obj, &spec.discovery.recovery_evidence)
+        {
             seed.recovery_evidence_keys.insert(key.clone());
             seed.objects
                 .insert(key.clone(), build_recovery_evidence_shell(obj));
             continue;
         }
 
-        if is_controller_owned_child(
+        match classify_child_ownership(
             obj,
             &parent_uids,
+            &all_live_uids,
             footprint,
             &spec.discovery.extra_child_selectors,
         ) {
-            seed.stripped_children.push(key.clone());
-            continue;
+            ChildOwnership::Strong => {
+                seed.stripped_children.insert(key.clone());
+                continue;
+            }
+            ChildOwnership::ManagerOnly => {
+                seed.stripped_children.insert(key.clone());
+                seed.manager_only_stripped.insert(key.clone());
+                continue;
+            }
+            ChildOwnership::None => {}
         }
 
         let mut clean = obj.clone();
-        for rule in &spec.status_strip {
-            if rule.gvr == key.gvr {
-                apply_status_strip_rule(&mut clean.raw, rule);
-            }
-        }
-        if footprint.status_output_gvrs.contains(&key.gvr) && !shared_slice_gvrs.contains(&key.gvr)
-        {
-            apply_status_strip_rule(
-                &mut clean.raw,
-                &StatusStripRule::whole_status(key.gvr.clone()),
-            );
+        for rule in status_ownership.rules_for(&key.gvr) {
+            apply_status_strip_rule(&mut clean.raw, rule);
         }
         prune_empty_status(&mut clean.raw);
         seed.objects.insert(key.clone(), clean);
@@ -328,7 +394,8 @@ pub fn sanitize_snapshot(
 mod tests {
     use super::*;
     use cupeler_types::{
-        ChildSelector, DiscoveryPolicy, ExternalStatusRule, ReplayExternalStatusPolicy, TargetRef,
+        ChildSelector, DiffPolicy, DiscoveryPolicy, ExternalStatusRule, ReplayExternalStatusPolicy,
+        TargetRef,
     };
 
     fn test_spec() -> CupelSpec {
@@ -372,6 +439,7 @@ mod tests {
             },
             pod_overrides: Default::default(),
             sandbox: Default::default(),
+            diff: DiffPolicy::default(),
             remediation: Default::default(),
         }
     }
@@ -468,7 +536,9 @@ mod tests {
             input_gvrs: BTreeSet::from([gw_gvr.clone(), route_gvr.clone()]),
             output_gvrs: BTreeSet::from([svc_gvr, dep_gvr]),
             status_output_gvrs: BTreeSet::from([gw_gvr.clone(), route_gvr.clone()]),
-            field_managers: BTreeSet::from(["minkgw-controller".into()]),
+            explicit_field_managers: BTreeSet::new(),
+            target_managers: BTreeSet::from(["minkgw-controller".into()]),
+            ..DiscoveredFootprint::default()
         };
 
         let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "minkgw-system");
@@ -503,5 +573,205 @@ mod tests {
             route.raw.pointer("/status/parents"),
             Some(&json!([{"controllerName": "other.io/gw", "parentRef": {"name": "other"}}]))
         );
+    }
+
+    #[test]
+    fn unrelated_pod_owned_service_survives_sanitization_with_v1_configmap_input() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let svc_gvr = GvrSelector::core("v1", "services");
+
+        let cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "app-config");
+        let pod_key = ObjectKey::namespaced(pod_gvr, "apps", "web-0");
+        let pod_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "unrelated-pod-svc");
+        let dangling_pod_svc_key =
+            ObjectKey::namespaced(svc_gvr.clone(), "apps", "dangling-pod-svc");
+        let target_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "cm-derived-svc");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            cm_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "app-config", "namespace": "apps", "uid": "cm-uid-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "web-0", "namespace": "apps", "uid": "pod-uid-1"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            pod_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "unrelated-pod-svc",
+                    "namespace": "apps",
+                    "uid": "svc-pod-1",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "name": "web-0",
+                        "uid": "pod-uid-1",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            dangling_pod_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "dangling-pod-svc",
+                    "namespace": "apps",
+                    "uid": "svc-pod-2",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "name": "gone-pod",
+                        "uid": "pod-uid-deleted",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            target_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "cm-derived-svc",
+                    "namespace": "apps",
+                    "uid": "svc-cm-1",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "app-config",
+                        "uid": "cm-uid-1",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([cm_gvr]),
+            output_gvrs: BTreeSet::from([svc_gvr]),
+            status_output_gvrs: BTreeSet::new(),
+            explicit_field_managers: BTreeSet::from(["configmap-sync".into()]),
+            target_managers: BTreeSet::from(["configmap-sync".into()]),
+            ..DiscoveredFootprint::default()
+        };
+
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "apps");
+        assert!(seed.stripped_children.contains(&target_svc_key));
+        assert!(!seed.stripped_children.contains(&pod_svc_key));
+        assert!(!seed.stripped_children.contains(&dangling_pod_svc_key));
+        assert!(seed.objects.contains_key(&cm_key));
+        assert!(seed.objects.contains_key(&pod_svc_key));
+        assert!(seed.objects.contains_key(&dangling_pod_svc_key));
+        assert!(!seed.objects.contains_key(&target_svc_key));
+    }
+
+    #[test]
+    fn foreign_manager_configmap_namespace_and_malformed_owner_refs_survive_sanitization() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let ns_gvr = GvrSelector::core("v1", "namespaces");
+
+        let foreign_cm = ObjectKey::namespaced(cm_gvr.clone(), "kube-public", "foreign-cm");
+        let explicit_cm = ObjectKey::namespaced(cm_gvr.clone(), "apps", "my-op-cm");
+        let malformed_cm = ObjectKey::namespaced(cm_gvr.clone(), "apps", "malformed-owner-cm");
+        let ns_key = ObjectKey::cluster(ns_gvr.clone(), "apps");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            ns_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": "apps",
+                    "uid": "ns-uid-1",
+                    "managedFields": [{"manager": "explicit-op"}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            foreign_cm.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "foreign-cm",
+                    "namespace": "kube-public",
+                    "uid": "cm-foreign-1",
+                    "managedFields": [{"manager": "manager"}]
+                },
+                "data": {"k": "v"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            explicit_cm.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "my-op-cm",
+                    "namespace": "apps",
+                    "uid": "cm-explicit-1",
+                    "managedFields": [{"manager": "explicit-op"}]
+                },
+                "data": {"k": "v"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            malformed_cm.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "malformed-owner-cm",
+                    "namespace": "apps",
+                    "uid": "cm-bad-1",
+                    "ownerReferences": [{"kind": "Broken"}],
+                    "managedFields": [{"manager": "explicit-op"}]
+                }
+            }),
+        ));
+
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::new(),
+            output_gvrs: BTreeSet::from([cm_gvr, ns_gvr]),
+            status_output_gvrs: BTreeSet::new(),
+            explicit_field_managers: BTreeSet::from(["explicit-op".into()]),
+            target_managers: BTreeSet::from(["explicit-op".into(), "op-deploy".into()]),
+            ..DiscoveredFootprint::default()
+        };
+
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "apps");
+        assert!(seed.objects.contains_key(&foreign_cm));
+        assert!(!seed.stripped_children.contains(&foreign_cm));
+
+        assert!(seed.objects.contains_key(&ns_key));
+        assert!(!seed.stripped_children.contains(&ns_key));
+
+        assert!(seed.objects.contains_key(&malformed_cm));
+        assert!(!seed.stripped_children.contains(&malformed_cm));
+
+        assert!(!seed.objects.contains_key(&explicit_cm));
+        assert!(seed.stripped_children.contains(&explicit_cm));
+        assert!(seed.manager_only_stripped.contains(&explicit_cm));
     }
 }

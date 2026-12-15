@@ -77,16 +77,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       - name: Run doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features
+        run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -108,10 +108,10 @@ jobs:
           rustup default stable
 
       - name: Run doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features
+        run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -147,7 +147,7 @@ jobs:
           rustup component add --toolchain stable llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-llvm-cov@0.9.2
 
@@ -155,7 +155,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target/coverage
-          cargo coverage --json --summary-only --output-path target/coverage/coverage.json 2>&1 \
+          cargo coverage --locked --json --summary-only --output-path target/coverage/coverage.json 2>&1 \
             | tee target/coverage/coverage.log
 
       - name: Coverage summary
@@ -246,7 +246,7 @@ jobs:
           rustup default "$msrv"
 
       - name: Check
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --workspace --all-targets --all-features --locked
 
   # The one check to require in branch protection. A job skipped for a
   # docs-only change satisfies a required check, except a matrix job: it

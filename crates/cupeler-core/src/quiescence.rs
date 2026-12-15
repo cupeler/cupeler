@@ -14,6 +14,9 @@ pub struct ObjectVersionSample {
     pub resource_version: String,
     /// Manager name from the latest `managedFields` write, if available.
     pub last_manager: Option<String>,
+    /// Per-field-path owners (`fieldsV1` path -> manager) for fine-grained
+    /// write-war attribution across `metadata.generation` bumps.
+    pub field_owners: BTreeMap<String, String>,
 }
 
 /// Snapshot of watched object versions at a point in time.
@@ -40,7 +43,7 @@ pub enum QuiescenceVerdict {
         /// Consecutive quiet duration observed.
         quiet_secs: u64,
     },
-    /// Single field manager repeatedly wrote without advancing `generation`.
+    /// Target controller repeatedly wrote without advancing `generation`.
     SingleControllerHotLoop {
         /// Object experiencing write churn.
         key: ObjectKey,
@@ -49,60 +52,143 @@ pub enum QuiescenceVerdict {
         /// Number of `resourceVersion` transitions observed without spec change.
         rv_changes: usize,
     },
-    /// Two or more field managers alternated writes without advancing `generation`.
+    /// Two or more field managers alternated writes on the same resource or field path.
     TwoControllerWriteWar {
         /// Contested object key.
         key: ObjectKey,
         /// Alternating field managers observed.
         managers: Vec<String>,
-        /// Number of `resourceVersion` transitions observed without spec change.
+        /// Number of contested writes/alternations observed.
         rv_changes: usize,
     },
 }
 
+#[derive(Default)]
+struct WriteWarTracker {
+    seen_writers: BTreeSet<String>,
+    prev_writer: Option<String>,
+    true_bounces: usize,
+    alt_transitions: usize,
+    // Per field path: (seen_writers, prev_writer)
+    path_state: BTreeMap<String, (BTreeSet<String>, Option<String>)>,
+}
+
+impl WriteWarTracker {
+    fn observe(&mut self, curr: &ObjectVersionSample) {
+        if let Some(writer) = &curr.last_manager
+            && !writer.is_empty()
+        {
+            if let Some(prev) = &self.prev_writer
+                && prev != writer
+            {
+                self.alt_transitions += 1;
+                if self.seen_writers.contains(writer) {
+                    self.true_bounces += 1;
+                }
+            }
+            self.seen_writers.insert(writer.clone());
+            self.prev_writer = Some(writer.clone());
+        }
+
+        for (path, writer) in &curr.field_owners {
+            if writer.is_empty() {
+                continue;
+            }
+            let (seen, prev) = self.path_state.entry(path.clone()).or_default();
+            if let Some(prev_w) = prev
+                && prev_w != writer
+                && seen.contains(writer)
+            {
+                self.true_bounces += 1;
+                self.alt_transitions += 1;
+            }
+            seen.insert(writer.clone());
+            *prev = Some(writer.clone());
+        }
+    }
+}
+
 /// Evaluates whether production objects are quiescent or caught in an
 /// oscillation / multi-controller write war.
+///
+/// Only frames with `timestamp_secs >= since_ts` within the trailing
+/// `2 * quiet_period_secs` window are evaluated. When `target_managers` is
+/// `Some(set)`, non-target background writers (such as kubelet Node
+/// heartbeats) do not trigger `SingleControllerHotLoop`.
 #[must_use]
 pub fn evaluate_quiescence(
     frames: &[ObservationFrame],
     quiet_period_secs: u64,
     churn_threshold: usize,
+    target_managers: Option<&BTreeSet<String>>,
+    since_ts: Option<u64>,
 ) -> QuiescenceVerdict {
-    if frames.len() < 2 {
+    let min_ts = since_ts.unwrap_or(0);
+    let filtered: Vec<&ObservationFrame> = frames
+        .iter()
+        .filter(|f| f.timestamp_secs >= min_ts)
+        .collect();
+    if filtered.len() < 2 {
+        return QuiescenceVerdict::InsufficientSamples;
+    }
+
+    let latest_ts = filtered.last().map_or(0, |f| f.timestamp_secs);
+    let window_cutoff = latest_ts.saturating_sub(quiet_period_secs.max(1).saturating_mul(2));
+    let window: Vec<&ObservationFrame> = filtered
+        .into_iter()
+        .filter(|f| f.timestamp_secs >= window_cutoff)
+        .collect();
+    if window.len() < 2 {
         return QuiescenceVerdict::InsufficientSamples;
     }
 
     let threshold = churn_threshold.max(1);
-    let mut last_change_ts = frames[0].timestamp_secs;
-    let mut churn_counts: BTreeMap<ObjectKey, usize> = BTreeMap::new();
-    let mut churn_managers: BTreeMap<ObjectKey, BTreeSet<String>> = BTreeMap::new();
+    let war_bounce_threshold = threshold.saturating_sub(1).max(2);
+    let mut last_change_ts = window[0].timestamp_secs;
+    let mut non_gen_churn: BTreeMap<ObjectKey, usize> = BTreeMap::new();
+    let mut non_gen_managers: BTreeMap<ObjectKey, BTreeSet<String>> = BTreeMap::new();
+    let mut wars: BTreeMap<ObjectKey, WriteWarTracker> = BTreeMap::new();
 
-    for pair in frames.windows(2) {
-        let prev = &pair[0];
-        let curr = &pair[1];
+    for (key, sample) in &window[0].versions {
+        wars.entry(key.clone()).or_default().observe(sample);
+    }
+
+    for pair in window.windows(2) {
+        let prev = pair[0];
+        let curr = pair[1];
         let mut frame_changed = prev.versions.len() != curr.versions.len();
 
         for (key, curr_sample) in &curr.versions {
             match prev.versions.get(key) {
                 None => {
                     frame_changed = true;
+                    wars.entry(key.clone()).or_default().observe(curr_sample);
                 }
                 Some(prev_sample) => {
                     if prev_sample.resource_version != curr_sample.resource_version {
                         frame_changed = true;
+                        wars.entry(key.clone()).or_default().observe(curr_sample);
                         if prev_sample.generation == curr_sample.generation {
-                            *churn_counts.entry(key.clone()).or_default() += 1;
-                            let mgrs = churn_managers.entry(key.clone()).or_default();
-                            if let Some(m) = &prev_sample.last_manager {
-                                mgrs.insert(m.clone());
-                            }
-                            if let Some(m) = &curr_sample.last_manager {
-                                mgrs.insert(m.clone());
+                            let attributed_to_target =
+                                match (target_managers, &curr_sample.last_manager) {
+                                    (Some(targets), Some(mgr)) => targets.contains(mgr),
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                };
+                            if attributed_to_target {
+                                *non_gen_churn.entry(key.clone()).or_default() += 1;
+                                if let Some(m) = &curr_sample.last_manager {
+                                    non_gen_managers
+                                        .entry(key.clone())
+                                        .or_default()
+                                        .insert(m.clone());
+                                }
                             }
                         } else {
-                            // A spec generation advance resets churn tracking.
-                            churn_counts.remove(key);
-                            churn_managers.remove(key);
+                            // A spec generation advance resets single-writer non-gen churn
+                            // (though alternating writer tracking continues across spec edits).
+                            non_gen_churn.remove(key);
+                            non_gen_managers.remove(key);
                         }
                     }
                 }
@@ -114,27 +200,29 @@ pub fn evaluate_quiescence(
         }
     }
 
-    let latest_ts = frames.last().map_or(0, |f| f.timestamp_secs);
     let quiet_secs = latest_ts.saturating_sub(last_change_ts);
     let settled = quiet_secs >= quiet_period_secs && last_change_ts < latest_ts;
 
     if !settled {
-        for (key, rv_changes) in churn_counts {
+        // Prioritize alternating two-controller write wars (even when generation advances).
+        for (key, tracker) in wars {
+            if tracker.seen_writers.len() >= 2 && tracker.true_bounces >= war_bounce_threshold {
+                return QuiescenceVerdict::TwoControllerWriteWar {
+                    key,
+                    managers: tracker.seen_writers.into_iter().collect(),
+                    rv_changes: tracker.alt_transitions.max(threshold),
+                };
+            }
+        }
+
+        for (key, rv_changes) in non_gen_churn {
             if rv_changes >= threshold {
-                let managers: Vec<String> = churn_managers
+                let manager = non_gen_managers
                     .remove(&key)
-                    .map(|s| s.into_iter().collect())
-                    .unwrap_or_default();
-                if managers.len() >= 2 {
-                    return QuiescenceVerdict::TwoControllerWriteWar {
-                        key,
-                        managers,
-                        rv_changes,
-                    };
-                }
+                    .and_then(|s| s.into_iter().next());
                 return QuiescenceVerdict::SingleControllerHotLoop {
                     key,
-                    manager: managers.into_iter().next(),
+                    manager,
                     rv_changes,
                 };
             }
@@ -166,6 +254,17 @@ mod tests {
         rv: &str,
         mgr: Option<&str>,
     ) -> ObservationFrame {
+        frame_with_fields(ts, k, generation, rv, mgr, BTreeMap::new())
+    }
+
+    fn frame_with_fields(
+        ts: u64,
+        k: &ObjectKey,
+        generation: Option<i64>,
+        rv: &str,
+        mgr: Option<&str>,
+        field_owners: BTreeMap<String, String>,
+    ) -> ObservationFrame {
         let mut versions = BTreeMap::new();
         versions.insert(
             k.clone(),
@@ -173,6 +272,7 @@ mod tests {
                 generation,
                 resource_version: rv.to_string(),
                 last_manager: mgr.map(str::to_string),
+                field_owners,
             },
         );
         ObservationFrame {
@@ -185,7 +285,7 @@ mod tests {
     fn insufficient_settling_and_quiescent_transitions() {
         let k = key("svc");
         assert_eq!(
-            evaluate_quiescence(&[frame(0, &k, Some(1), "1", None)], 10, 3),
+            evaluate_quiescence(&[frame(0, &k, Some(1), "1", None)], 10, 3, None, None),
             QuiescenceVerdict::InsufficientSamples
         );
         assert_eq!(
@@ -196,7 +296,9 @@ mod tests {
                     frame(10, &k, Some(1), "2", None),
                 ],
                 10,
-                3
+                3,
+                None,
+                None,
             ),
             QuiescenceVerdict::Settling {
                 elapsed_quiet_secs: 5
@@ -210,7 +312,9 @@ mod tests {
                     frame(20, &k, Some(1), "2", None),
                 ],
                 10,
-                3
+                3,
+                None,
+                None,
             ),
             QuiescenceVerdict::Quiescent { quiet_secs: 15 }
         );
@@ -225,12 +329,27 @@ mod tests {
             frame(2, &k, Some(2), "12", Some("op-a")),
             frame(3, &k, Some(2), "13", Some("op-a")),
         ];
+        let targets = BTreeSet::from(["op-a".to_string()]);
         assert_eq!(
-            evaluate_quiescence(&hot, 30, 3),
+            evaluate_quiescence(&hot, 30, 3, Some(&targets), None),
             QuiescenceVerdict::SingleControllerHotLoop {
                 key: k.clone(),
                 manager: Some("op-a".into()),
                 rv_changes: 3
+            }
+        );
+
+        // Non-target writer (e.g. kubelet heartbeat) is ignored as SingleControllerHotLoop.
+        let kubelet = [
+            frame(0, &k, None, "10", Some("kubelet")),
+            frame(1, &k, None, "11", Some("kubelet")),
+            frame(2, &k, None, "12", Some("kubelet")),
+            frame(3, &k, None, "13", Some("kubelet")),
+        ];
+        assert_eq!(
+            evaluate_quiescence(&kubelet, 30, 3, Some(&targets), None),
+            QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 0
             }
         );
 
@@ -241,13 +360,56 @@ mod tests {
             frame(3, &k, Some(2), "13", Some("op-b")),
         ];
         assert_eq!(
-            evaluate_quiescence(&war, 30, 3),
+            evaluate_quiescence(&war, 30, 3, Some(&targets), None),
             QuiescenceVerdict::TwoControllerWriteWar {
                 key: k,
                 managers: vec!["op-a".into(), "op-b".into()],
                 rv_changes: 3
             }
         );
+    }
+
+    #[test]
+    fn detects_alternating_spec_write_war_across_generation_bumps() {
+        let k = key("deploy");
+        let frames = [
+            frame_with_fields(
+                0,
+                &k,
+                Some(1),
+                "10",
+                Some("hpa"),
+                BTreeMap::from([("f:spec.f:replicas".into(), "hpa".into())]),
+            ),
+            frame_with_fields(
+                2,
+                &k,
+                Some(2),
+                "11",
+                Some("op"),
+                BTreeMap::from([("f:spec.f:replicas".into(), "op".into())]),
+            ),
+            frame_with_fields(
+                4,
+                &k,
+                Some(3),
+                "12",
+                Some("hpa"),
+                BTreeMap::from([("f:spec.f:replicas".into(), "hpa".into())]),
+            ),
+            frame_with_fields(
+                6,
+                &k,
+                Some(4),
+                "13",
+                Some("op"),
+                BTreeMap::from([("f:spec.f:replicas".into(), "op".into())]),
+            ),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&frames, 30, 3, None, None),
+            QuiescenceVerdict::TwoControllerWriteWar { .. }
+        ));
     }
 
     #[test]
@@ -261,7 +423,7 @@ mod tests {
             frame(4, &k, Some(2), "4", Some("op-a")),
         ];
         assert_eq!(
-            evaluate_quiescence(&frames, 30, 2),
+            evaluate_quiescence(&frames, 30, 2, None, None),
             QuiescenceVerdict::Settling {
                 elapsed_quiet_secs: 1
             }

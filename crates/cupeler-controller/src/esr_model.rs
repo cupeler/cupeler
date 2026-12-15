@@ -1,44 +1,61 @@
 //! Bounded MIP-0003 Eventually Stable Reconciliation (ESR) state-space
-//! explorer verifying `cupeler`'s own [`reconcile_cupel_with_mutation`] loop.
+//! explorer verifying `cupeler`'s own [`reconcile_cupel`] loop.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cupeler_core::canonical::canonicalize_value;
-use cupeler_core::discovery::{ControllerTargetInfo, RbacRule};
+use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint, RbacRule};
+use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_sandbox::backend::{
     InMemorySandboxBackend, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
 };
 use cupeler_types::{
-    AssayMode, Cupel, CupelPhase, CupelSpec, GvrSelector, ObjectKey, StatusStripRule, TargetRef,
+    AssayMode, Cupel, CupelPhase, CupelSpec, CupelStatus, DiffPolicy, GvrSelector, ObjectKey,
+    StatusStripRule, TargetRef,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
 
-use crate::esr_checker::{EdgeKind, EsrReport, TransitionGraph, verify_transition_graph};
-use crate::port::{InMemoryCluster, TargetWorkloadState, WatchDelta};
+use crate::esr_checker::{
+    EdgeKind, EsrReport, EsrViolation, TransitionGraph, verify_transition_graph_with_invariant,
+};
+use crate::port::{
+    CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION, ClusterPort,
+    FENCE_PLAN_ANNOTATION, InMemoryCluster, ObjectPreconditions, PRE_FENCE_REPLICAS_ANNOTATION,
+    PortError, TargetWorkloadState, TargetWorkloadStatus, WatchDelta,
+};
 use crate::reconciler::{
-    BugMutation, CIRCUIT_BROKEN_ANNOTATION, EphemeralControllerMemory, FENCED_BY_ANNOTATION,
-    ReconcileOutcome, reconcile_cupel_with_mutation,
+    CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION, ReconcileOutcome, reconcile_cupel,
 };
 
 const TEST_NS: &str = "minkgw-system";
 const TEST_CUPEL: &str = "minkgw";
 const TEST_TARGET: &str = "minkgw-controller";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MutantMode {
+    #[default]
+    None,
+    SkipSandboxTeardown,
+    DropDurableFenceOwner,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum UserAction {
     CreateAudit,
     CreateRemediate,
     SwitchToRemediate,
+    AdvanceScheduleClock,
     DeleteCupel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Step {
     User(UserAction),
+    InjectNextWriteFault,
     ControllerRestart,
     WatchCupel,
     ReconcileCupel,
@@ -49,7 +66,7 @@ enum Step {
 impl Step {
     fn edge_kind(&self) -> EdgeKind {
         match self {
-            Self::User(_) | Self::ControllerRestart => EdgeKind::User,
+            Self::User(_) | Self::InjectNextWriteFault | Self::ControllerRestart => EdgeKind::User,
             Self::TimerRequeue => EdgeKind::SystemTimer,
             Self::WatchCupel | Self::ReconcileCupel | Self::SandboxAdvance => EdgeKind::System,
         }
@@ -119,10 +136,12 @@ fn simulate_shadow(seed: &SanitizedSeed) -> ClusterSnapshot {
     out
 }
 
-/// Sandbox backend wrapper that plugs [`simulate_shadow`] into [`SandboxBackend::ensure_sandbox`].
+/// Sandbox backend wrapper plugging [`simulate_shadow`] into
+/// [`SandboxBackend::ensure_sandbox`] and supporting [`MutantMode::SkipSandboxTeardown`].
 #[derive(Clone, Debug, Default)]
 struct ModelSandboxBackend {
     inner: InMemorySandboxBackend,
+    mutant: MutantMode,
 }
 
 impl SandboxBackend for ModelSandboxBackend {
@@ -140,6 +159,7 @@ impl SandboxBackend for ModelSandboxBackend {
             cupel_ns: req.cupel_ns,
             cupel_name: req.cupel_name,
             started_generation: req.started_generation,
+            snapshot_digest: req.snapshot_digest,
         };
         self.inner.entries.insert(
             req.assay_id,
@@ -157,6 +177,9 @@ impl SandboxBackend for ModelSandboxBackend {
     }
 
     fn teardown_sandbox(&mut self, assay_id: &str) -> Result<(), SandboxError> {
+        if self.mutant == MutantMode::SkipSandboxTeardown {
+            return Ok(());
+        }
         self.inner.teardown_sandbox(assay_id)
     }
 
@@ -169,23 +192,231 @@ impl SandboxBackend for ModelSandboxBackend {
     }
 }
 
+/// Model cluster wrapper adding generalized port write-fault injection and
+/// [`MutantMode::DropDurableFenceOwner`] on top of [`InMemoryCluster`].
+#[derive(Clone, Debug, Default)]
+struct ModelClusterPort {
+    inner: InMemoryCluster,
+    fail_next_write: bool,
+    mutant: MutantMode,
+}
+
+impl ModelClusterPort {
+    fn consume_fault(&mut self) -> Result<(), PortError> {
+        if self.fail_next_write {
+            self.fail_next_write = false;
+            return Err(PortError::Conflict("injected port write conflict".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ClusterPort for ModelClusterPort {
+    fn now_secs(&self) -> u64 {
+        self.inner.now_secs()
+    }
+
+    fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+        self.inner.get_cupel(ns, name)
+    }
+
+    fn patch_cupel_finalizers(
+        &mut self,
+        ns: &str,
+        name: &str,
+        resource_version: Option<&str>,
+        finalizers: Vec<String>,
+    ) -> Result<Cupel, PortError> {
+        self.consume_fault()?;
+        self.inner
+            .patch_cupel_finalizers(ns, name, resource_version, finalizers)
+    }
+
+    fn update_cupel_status(
+        &mut self,
+        ns: &str,
+        name: &str,
+        resource_version: Option<&str>,
+        status: CupelStatus,
+    ) -> Result<Cupel, PortError> {
+        self.consume_fault()?;
+        self.inner
+            .update_cupel_status(ns, name, resource_version, status)
+    }
+
+    fn inspect_target(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<ControllerTargetInfo, PortError> {
+        self.inner.inspect_target(ns, target_ref)
+    }
+
+    fn target_workload_status(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<TargetWorkloadStatus, PortError> {
+        self.inner.target_workload_status(ns, target_ref)
+    }
+
+    fn observation_frames(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        self.inner
+            .observation_frames(ns, target_ref, footprint, since_ts)
+    }
+
+    fn snapshot_cluster(
+        &self,
+        footprint: Option<&DiscoveredFootprint>,
+        target_ns: &str,
+    ) -> Result<ClusterSnapshot, PortError> {
+        self.inner.snapshot_cluster(footprint, target_ns)
+    }
+
+    fn apply_target_fence(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        fence_plan_json: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        let (owner, plan) = if self.mutant == MutantMode::DropDurableFenceOwner {
+            (None, None)
+        } else {
+            (fenced_by, fence_plan_json)
+        };
+        self.inner
+            .apply_target_fence(ns, target_ref, pause_annotation, owner, plan)
+    }
+
+    fn mark_target_scrub_completed(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        fenced_by: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner
+            .mark_target_scrub_completed(ns, target_ref, fenced_by)
+    }
+
+    fn unfence_and_restart_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner.unfence_and_restart_target(
+            ns,
+            target_ref,
+            pause_annotation,
+            fenced_by,
+            restart_token,
+        )
+    }
+
+    fn bounce_target_pods(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner.bounce_target_pods(ns, target_ref, restart_token)
+    }
+
+    fn circuit_break_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        owner: &str,
+        generation: i64,
+        allow_scale_zero: bool,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner.circuit_break_target(
+            ns,
+            target_ref,
+            pause_annotation,
+            owner,
+            generation,
+            allow_scale_zero,
+        )
+    }
+
+    fn clear_circuit_breaker(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        expected_owner: &str,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner.clear_circuit_breaker(
+            ns,
+            target_ref,
+            pause_annotation,
+            expected_owner,
+            restart_token,
+        )
+    }
+
+    fn delete_object(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner
+            .delete_object(target_ns, target_ref, key, preconditions)
+    }
+
+    fn strip_object_status(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        rules: &[StatusStripRule],
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.consume_fault()?;
+        self.inner
+            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ControllerState {
     cache: Option<Cupel>,
     queued: bool,
-    timer_pending: bool,
-    ephemeral: EphemeralControllerMemory,
+    timer_pending: Option<u64>,
 }
 
 #[derive(Clone)]
 struct Sim {
-    cluster: InMemoryCluster,
+    cluster: ModelClusterPort,
     sandboxes: ModelSandboxBackend,
     controller: ControllerState,
     allowed_actions: Vec<UserAction>,
+    initial_replicas: i32,
     user_budget: u8,
     restart_budget: u8,
-    mutation: BugMutation,
+    fault_budget: u8,
 }
 
 struct TwinHasher(DefaultHasher, DefaultHasher);
@@ -219,24 +450,70 @@ fn hash_canonical_json(v: &Value, h: &mut impl Hasher) {
     canonicalize_value(v, false).to_string().hash(h);
 }
 
+fn strip_run_seq_suffix(s: &str) -> String {
+    if let Some((prefix, tail)) = s.rsplit_once("-r")
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        format!("{prefix}-r0")
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_summary_json(summary: &mut serde_json::Map<String, Value>) {
+    if let Some(id) = summary.get("assayId").and_then(Value::as_str) {
+        summary.insert("assayId".into(), Value::String(strip_run_seq_suffix(id)));
+    }
+}
+
 fn canonical_cupel_json(c: &Cupel) -> Value {
-    canonicalize_value(&serde_json::to_value(c).expect("serialize cupel"), false)
+    let mut v = canonicalize_value(&serde_json::to_value(c).expect("serialize cupel"), false);
+    if let Some(st) = v.get_mut("status").and_then(Value::as_object_mut) {
+        if st.contains_key("assayRunCounter") {
+            st.insert("assayRunCounter".into(), Value::from(0));
+        }
+        if st.get("nextAssayAtSecs").is_some_and(Value::is_u64) {
+            st.insert("nextAssayAtSecs".into(), Value::from(0));
+        }
+        if st.get("lastRemediationAtSecs").is_some_and(Value::is_u64) {
+            st.insert("lastRemediationAtSecs".into(), Value::from(0));
+        }
+        if let Some(active) = st.get_mut("activeAssay").and_then(Value::as_object_mut) {
+            normalize_summary_json(active);
+            if let Some(ns) = active.get("sandboxNamespace").and_then(Value::as_str) {
+                active.insert(
+                    "sandboxNamespace".into(),
+                    Value::String(strip_run_seq_suffix(ns)),
+                );
+            }
+        }
+        if let Some(last) = st.get_mut("lastAssay").and_then(Value::as_object_mut) {
+            normalize_summary_json(last);
+        }
+    }
+    v
 }
 
 impl Sim {
     fn digest(&self) -> u128 {
         let mut h = TwinHasher::default();
 
-        for (k, cupel) in &self.cluster.cupels {
+        self.cluster.inner.now_secs.hash(&mut h);
+        self.cluster.fail_next_write.hash(&mut h);
+        self.initial_replicas.hash(&mut h);
+
+        for (k, cupel) in &self.cluster.inner.cupels {
             k.hash(&mut h);
             hash_canonical_json(&serde_json::to_value(cupel).expect("cupel"), &mut h);
         }
         0xa1u8.hash(&mut h);
 
-        for (k, w) in &self.cluster.workloads {
+        for (k, w) in &self.cluster.inner.workloads {
             k.hash(&mut h);
             w.replicas.hash(&mut h);
             w.write_war_active.hash(&mut h);
+            w.rollout_pending.hash(&mut h);
             w.annotations.hash(&mut h);
             // Only preserve whether a restart was requested, not transient assay id strings
             w.template_annotations
@@ -245,13 +522,13 @@ impl Sim {
         }
         0xa2u8.hash(&mut h);
 
-        for (k, obj) in &self.cluster.objects.objects {
+        for (k, obj) in &self.cluster.inner.objects.objects {
             k.hash(&mut h);
             hash_canonical_json(&obj.raw, &mut h);
         }
         0xa3u8.hash(&mut h);
 
-        for delta in &self.cluster.watch_queue {
+        for delta in &self.cluster.inner.watch_queue {
             match delta {
                 WatchDelta::Upsert(c) => {
                     1u8.hash(&mut h);
@@ -279,6 +556,10 @@ impl Sim {
                     2u8.hash(&mut h);
                     elapsed_secs.hash(&mut h);
                 }
+                ShadowPollStatus::Failed { reason } => {
+                    4u8.hash(&mut h);
+                    reason.hash(&mut h);
+                }
                 ShadowPollStatus::Quiescent(snap) => {
                     3u8.hash(&mut h);
                     for (k, obj) in &snap.objects {
@@ -298,9 +579,9 @@ impl Sim {
         }
         self.controller.queued.hash(&mut h);
         self.controller.timer_pending.hash(&mut h);
-        self.controller.ephemeral.fenced_targets.hash(&mut h);
         self.user_budget.hash(&mut h);
         self.restart_budget.hash(&mut h);
+        self.fault_budget.hash(&mut h);
 
         h.finish_u128()
     }
@@ -308,7 +589,7 @@ impl Sim {
     fn observable(&self) -> String {
         let mut out = String::new();
 
-        for ((ns, name), cupel) in &self.cluster.cupels {
+        for ((ns, name), cupel) in &self.cluster.inner.cupels {
             out.push_str(&format!(
                 "cupel {ns}/{name}: {}\n",
                 canonical_cupel_json(cupel)
@@ -316,36 +597,17 @@ impl Sim {
         }
 
         for id in self.sandboxes.inner.entries.keys() {
-            out.push_str(&format!("sandbox: {id}\n"));
+            out.push_str(&format!("sandbox: {}\n", strip_run_seq_suffix(id)));
         }
 
-        for ((ns, name), w) in &self.cluster.workloads {
+        for ((ns, name), w) in &self.cluster.inner.workloads {
             out.push_str(&format!(
                 "workload {ns}/{name}: replicas={} anns={:?}\n",
                 w.replicas, w.annotations
             ));
-            let cupel_converged = self
-                .cluster
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|s| s.phase == CupelPhase::Converged);
-            let cupel_absent = self.cluster.cupels.is_empty();
-            let circuit_broken = w
-                .annotations
-                .get(CIRCUIT_BROKEN_ANNOTATION)
-                .is_some_and(|v| v == "true");
-            if (cupel_absent || cupel_converged)
-                && !circuit_broken
-                && (w.replicas == 0
-                    || w.annotations.contains_key(FENCED_BY_ANNOTATION)
-                    || w.annotations.contains_key("cupeler.org/paused"))
-            {
-                out.push_str("DECLARATIVE_VIOLATION: target left fenced/paused at rest\n");
-            }
         }
 
-        for (k, obj) in &self.cluster.objects.objects {
+        for (k, obj) in &self.cluster.inner.objects.objects {
             out.push_str(&format!(
                 "object {k}: {}\n",
                 canonicalize_value(&obj.raw, false)
@@ -355,12 +617,81 @@ impl Sim {
         out
     }
 
+    fn check_resting_invariant(&self) -> Option<String> {
+        let cupel_absent = self.cluster.inner.cupels.is_empty();
+        let active_sandboxes: Vec<&str> = self
+            .sandboxes
+            .inner
+            .entries
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        if cupel_absent {
+            if !active_sandboxes.is_empty() {
+                return Some(format!(
+                    "leaked active sandboxes after Cupel deletion: {}",
+                    active_sandboxes.join(", ")
+                ));
+            }
+            for ((ns, name), w) in &self.cluster.inner.workloads {
+                let has_ctrl_ann = w.annotations.contains_key(FENCED_BY_ANNOTATION)
+                    || w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION)
+                    || w.annotations.contains_key(FENCE_PLAN_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_GEN_ANNOTATION)
+                    || w.annotations.contains_key("cupeler.org/paused");
+                if w.replicas != self.initial_replicas || has_ctrl_ann {
+                    return Some(format!(
+                        "workload {ns}/{name} left modified after Cupel deletion: replicas={} (expected {}), anns={:?}",
+                        w.replicas, self.initial_replicas, w.annotations
+                    ));
+                }
+            }
+            return None;
+        }
+
+        let cupel = self
+            .cluster
+            .inner
+            .cupels
+            .get(&(TEST_NS.into(), TEST_CUPEL.into()))?;
+        let phase = cupel.status.as_ref().map(|s| s.phase);
+        if phase != Some(CupelPhase::RunningShadow) && !active_sandboxes.is_empty() {
+            return Some(format!(
+                "active sandboxes present outside RunningShadow (phase={phase:?}): {}",
+                active_sandboxes.join(", ")
+            ));
+        }
+        if !matches!(
+            phase,
+            Some(CupelPhase::Remediating | CupelPhase::CircuitBroken)
+        ) {
+            for ((ns, name), w) in &self.cluster.inner.workloads {
+                if w.replicas != self.initial_replicas
+                    || w.annotations.contains_key(FENCED_BY_ANNOTATION)
+                    || w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION)
+                    || w.annotations.contains_key(FENCE_PLAN_ANNOTATION)
+                    || w.annotations.contains_key("cupeler.org/paused")
+                {
+                    return Some(format!(
+                        "workload {ns}/{name} left fenced/paused or wrong replica count at rest (phase={phase:?}): replicas={}, anns={:?}",
+                        w.replicas, w.annotations
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn enabled(&self) -> Vec<Step> {
         let mut steps = Vec::new();
 
         if self.user_budget > 0 {
             let live = self
                 .cluster
+                .inner
                 .cupels
                 .get(&(TEST_NS.into(), TEST_CUPEL.into()));
             for &action in &self.allowed_actions {
@@ -368,6 +699,12 @@ impl Sim {
                     UserAction::CreateAudit | UserAction::CreateRemediate => live.is_none(),
                     UserAction::SwitchToRemediate => live.is_some_and(|c| {
                         c.metadata.deletion_timestamp.is_none() && c.spec.mode == AssayMode::Audit
+                    }),
+                    UserAction::AdvanceScheduleClock => live.is_some_and(|c| {
+                        c.metadata.deletion_timestamp.is_none()
+                            && c.status
+                                .as_ref()
+                                .is_some_and(|s| s.next_assay_at_secs.is_some())
                     }),
                     UserAction::DeleteCupel => {
                         live.is_some_and(|c| c.metadata.deletion_timestamp.is_none())
@@ -379,15 +716,22 @@ impl Sim {
             }
         }
 
+        if self.fault_budget > 0
+            && !self.cluster.fail_next_write
+            && (self.controller.queued || !self.cluster.inner.watch_queue.is_empty())
+        {
+            steps.push(Step::InjectNextWriteFault);
+        }
+
         if self.restart_budget > 0
             && (self.controller.cache.is_some()
                 || self.controller.queued
-                || self.controller.timer_pending)
+                || self.controller.timer_pending.is_some())
         {
             steps.push(Step::ControllerRestart);
         }
 
-        if !self.cluster.watch_queue.is_empty() {
+        if !self.cluster.inner.watch_queue.is_empty() {
             steps.push(Step::WatchCupel);
         }
         if self.controller.queued {
@@ -398,10 +742,10 @@ impl Sim {
         }
 
         // Timed requeues come due only when no non-timer system step is ready.
-        let non_timer_ready = !self.cluster.watch_queue.is_empty()
+        let non_timer_ready = !self.cluster.inner.watch_queue.is_empty()
             || self.controller.queued
             || self.sandboxes.inner.entries.values().any(|e| e.settling);
-        if !non_timer_ready && self.controller.timer_pending {
+        if !non_timer_ready && self.controller.timer_pending.is_some() {
             steps.push(Step::TimerRequeue);
         }
 
@@ -414,26 +758,41 @@ impl Sim {
                 self.user_budget -= 1;
                 match action {
                     UserAction::CreateAudit => {
-                        self.cluster.upsert_cupel(make_cupel(AssayMode::Audit));
+                        self.cluster
+                            .inner
+                            .upsert_cupel(make_cupel(AssayMode::Audit));
                     }
                     UserAction::CreateRemediate => {
-                        self.cluster.upsert_cupel(make_cupel(AssayMode::Remediate));
+                        self.cluster
+                            .inner
+                            .upsert_cupel(make_cupel(AssayMode::Remediate));
                     }
                     UserAction::SwitchToRemediate => {
-                        self.cluster.upsert_cupel(make_cupel(AssayMode::Remediate));
+                        self.cluster
+                            .inner
+                            .upsert_cupel(make_cupel(AssayMode::Remediate));
+                    }
+                    UserAction::AdvanceScheduleClock => {
+                        self.cluster.inner.now_secs =
+                            self.cluster.inner.now_secs.saturating_add(300);
+                        self.controller.timer_pending = Some(self.cluster.inner.now_secs);
                     }
                     UserAction::DeleteCupel => {
-                        self.cluster.request_delete_cupel(TEST_NS, TEST_CUPEL);
+                        self.cluster.inner.request_delete_cupel(TEST_NS, TEST_CUPEL);
                     }
                 }
+            }
+            Step::InjectNextWriteFault => {
+                self.fault_budget -= 1;
+                self.cluster.fail_next_write = true;
             }
             Step::ControllerRestart => {
                 self.restart_budget -= 1;
                 self.controller = ControllerState::default();
-                self.cluster.enqueue_initial_list();
+                self.cluster.inner.enqueue_initial_list();
             }
             Step::WatchCupel => {
-                if let Some(delta) = self.cluster.watch_queue.pop_front() {
+                if let Some(delta) = self.cluster.inner.watch_queue.pop_front() {
                     match delta {
                         WatchDelta::Upsert(cupel) => {
                             self.controller.cache = Some(*cupel);
@@ -442,30 +801,26 @@ impl Sim {
                         WatchDelta::Deleted { .. } => {
                             self.controller.cache = None;
                             self.controller.queued = false;
-                            self.controller.timer_pending = false;
+                            self.controller.timer_pending = None;
                         }
                     }
                 }
             }
             Step::ReconcileCupel => {
                 self.controller.queued = false;
-                self.controller.timer_pending = false;
-                let outcome = reconcile_cupel_with_mutation(
-                    TEST_NS,
-                    TEST_CUPEL,
-                    &mut self.cluster,
-                    &mut self.sandboxes,
-                    &mut self.controller.ephemeral,
-                    self.mutation,
-                )
-                .expect("reconcile");
-                match outcome {
-                    ReconcileOutcome::AwaitChange => {}
-                    ReconcileOutcome::RequeueImmediate => {
+                self.controller.timer_pending = None;
+                match reconcile_cupel(TEST_NS, TEST_CUPEL, &mut self.cluster, &mut self.sandboxes) {
+                    Ok(ReconcileOutcome::AwaitChange) => {}
+                    Ok(ReconcileOutcome::RequeueImmediate) => {
                         self.controller.queued = true;
                     }
-                    ReconcileOutcome::RequeueAfterSecs(_) => {
-                        self.controller.timer_pending = true;
+                    Ok(ReconcileOutcome::RequeueAfterSecs(secs)) => {
+                        self.controller.timer_pending =
+                            Some(self.cluster.inner.now_secs.saturating_add(secs));
+                    }
+                    Err(_) => {
+                        self.controller.timer_pending =
+                            Some(self.cluster.inner.now_secs.saturating_add(1));
                     }
                 }
             }
@@ -474,7 +829,19 @@ impl Sim {
                 self.controller.queued = true;
             }
             Step::TimerRequeue => {
-                self.controller.timer_pending = false;
+                let _due_hint = self.controller.timer_pending.take();
+                if let Some(c) = self
+                    .cluster
+                    .inner
+                    .cupels
+                    .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                    && let Some(rem_ts) = c.status.as_ref().and_then(|s| s.last_remediation_at_secs)
+                {
+                    let quiet_due = rem_ts.saturating_add(c.spec.prod_quiet_period_seconds);
+                    if self.cluster.inner.now_secs < quiet_due {
+                        self.cluster.inner.now_secs = quiet_due;
+                    }
+                }
                 self.controller.queued = true;
             }
         }
@@ -484,23 +851,28 @@ impl Sim {
         let mut fresh = self.clone();
         fresh.user_budget = 0;
         fresh.restart_budget = 0;
-        fresh.mutation = BugMutation::None;
+        fresh.fault_budget = 0;
+        fresh.cluster.fail_next_write = false;
+        fresh.cluster.mutant = MutantMode::None;
+        fresh.sandboxes.mutant = MutantMode::None;
         fresh.sandboxes.inner.entries.clear();
         fresh.sandboxes.inner.start_settling = false;
         fresh.controller = ControllerState::default();
 
-        for cupel in fresh.cluster.cupels.values_mut() {
+        for cupel in fresh.cluster.inner.cupels.values_mut() {
             cupel.status = None;
         }
-        for w in fresh.cluster.workloads.values_mut() {
+        for w in fresh.cluster.inner.workloads.values_mut() {
             w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
+            w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
+            w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
             w.annotations.remove(FENCED_BY_ANNOTATION);
+            w.annotations.remove(PRE_FENCE_REPLICAS_ANNOTATION);
+            w.annotations.remove(FENCE_PLAN_ANNOTATION);
             w.annotations.remove("cupeler.org/paused");
-            if w.replicas == 0 {
-                w.replicas = 1;
-            }
+            w.replicas = fresh.initial_replicas;
         }
-        fresh.cluster.enqueue_initial_list();
+        fresh.cluster.inner.enqueue_initial_list();
 
         for _ in 0..100 {
             let before = fresh.observable();
@@ -562,13 +934,18 @@ fn make_cupel(mode: AssayMode) -> Cupel {
             replay_external_status: Default::default(),
             pod_overrides: Default::default(),
             sandbox: Default::default(),
+            diff: DiffPolicy::default(),
             remediation: Default::default(),
         },
         status: None,
     }
 }
 
-fn base_cluster(write_war_active: bool) -> InMemoryCluster {
+fn base_cluster(write_war_active: bool) -> ModelClusterPort {
+    base_cluster_with(write_war_active, 1)
+}
+
+fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClusterPort {
     let mut cluster = InMemoryCluster::default();
     let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
     let route_key = ObjectKey::namespaced(route_gvr, "apps", "r");
@@ -588,11 +965,13 @@ fn base_cluster(write_war_active: bool) -> InMemoryCluster {
                         api_groups: vec!["gateway.networking.k8s.io".into()],
                         resources: vec!["gateways".into(), "tcproutes".into()],
                         verbs: vec!["get".into(), "list".into(), "watch".into()],
+                        ..RbacRule::default()
                     },
                     RbacRule {
                         api_groups: vec!["gateway.networking.k8s.io".into()],
                         resources: vec!["tcproutes/status".into()],
                         verbs: vec!["patch".into()],
+                        ..RbacRule::default()
                     },
                     RbacRule {
                         api_groups: vec!["".into()],
@@ -604,17 +983,24 @@ fn base_cluster(write_war_active: bool) -> InMemoryCluster {
                             "create".into(),
                             "delete".into(),
                         ],
+                        ..RbacRule::default()
                     },
                 ],
+                ..ControllerTargetInfo::default()
             },
-            replicas: 1,
+            replicas: initial_replicas,
             annotations: BTreeMap::new(),
             template_annotations: BTreeMap::new(),
             write_war_active,
             contested_key: write_war_active.then_some(route_key),
+            rollout_pending: false,
         },
     );
-    cluster
+    ModelClusterPort {
+        inner: cluster,
+        fail_next_write: false,
+        mutant: MutantMode::None,
+    }
 }
 
 fn explore(initial: Sim, max_states: usize) -> EsrReport {
@@ -648,10 +1034,11 @@ fn explore(initial: Sim, max_states: usize) -> EsrReport {
         }
     }
 
-    verify_transition_graph(
+    verify_transition_graph_with_invariant(
         &mut graph,
         |id| states[id].observable(),
         |id| states[id].clean_start_oracle(),
+        |id| states[id].check_resting_invariant(),
     )
 }
 
@@ -662,7 +1049,7 @@ fn esr_clean_target_converges() {
     let svc_gvr = GvrSelector::core("v1", "services");
 
     let mut cluster = base_cluster(false);
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(gw_gvr, "infra", "gw"),
         json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -671,7 +1058,7 @@ fn esr_clean_target_converges() {
             "spec": {"gatewayClassName": "minkgw"}
         }),
     ));
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(route_gvr, "apps", "r"),
         json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -685,7 +1072,7 @@ fn esr_clean_target_converges() {
             }]}
         }),
     ));
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(svc_gvr, "infra", "gw-svc"),
         json!({
             "apiVersion": "v1",
@@ -714,12 +1101,14 @@ fn esr_clean_target_converges() {
                     start_settling: true,
                     ..Default::default()
                 },
+                mutant: MutantMode::None,
             },
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
             user_budget: 2,
             restart_budget: 1,
-            mutation: BugMutation::None,
+            fault_budget: 0,
         },
         10_000,
     );
@@ -739,7 +1128,7 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
     // Diverged world: Gateway was deleted, yet prod kept leftover TCPRoute
     // status and an orphaned Service owned by the deleted Gateway.
     let mut cluster = base_cluster(false);
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(route_gvr, "apps", "r"),
         json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -753,7 +1142,7 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
             }]}
         }),
     ));
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(svc_gvr, "infra", "leaked"),
         json!({
             "apiVersion": "v1",
@@ -782,6 +1171,7 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
                     start_settling: false,
                     ..Default::default()
                 },
+                mutant: MutantMode::None,
             },
             controller: ControllerState::default(),
             allowed_actions: vec![
@@ -789,9 +1179,10 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
                 UserAction::SwitchToRemediate,
                 UserAction::CreateRemediate,
             ],
+            initial_replicas: 1,
             user_budget: 2,
             restart_budget: 1,
-            mutation: BugMutation::None,
+            fault_budget: 0,
         },
         15_000,
     );
@@ -803,10 +1194,10 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
 }
 
 #[test]
-fn esr_oscillating_target_circuit_breaks() {
+fn esr_oscillating_target_circuit_breaks_and_cleans_up_on_delete() {
     let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
     let mut cluster = base_cluster(true);
-    cluster.objects.insert(StoredObject::new(
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(route_gvr, "apps", "r"),
         json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -820,12 +1211,13 @@ fn esr_oscillating_target_circuit_breaks() {
             cluster,
             sandboxes: ModelSandboxBackend::default(),
             controller: ControllerState::default(),
-            allowed_actions: vec![UserAction::CreateRemediate],
-            user_budget: 1,
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            user_budget: 2,
             restart_budget: 1,
-            mutation: BugMutation::None,
+            fault_budget: 0,
         },
-        5_000,
+        10_000,
     );
     assert!(
         report.violations.is_empty(),
@@ -845,12 +1237,14 @@ fn esr_delete_cupel_mid_assay_leaves_zero_sandboxes() {
                     start_settling: true,
                     ..Default::default()
                 },
+                mutant: MutantMode::None,
             },
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
             user_budget: 2,
             restart_budget: 1,
-            mutation: BugMutation::None,
+            fault_budget: 0,
         },
         10_000,
     );
@@ -872,18 +1266,24 @@ fn esr_mutation_leaked_sandbox_detected() {
                     start_settling: true,
                     ..Default::default()
                 },
+                mutant: MutantMode::SkipSandboxTeardown,
             },
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
             user_budget: 2,
             restart_budget: 0,
-            mutation: BugMutation::SkipSandboxCleanupOnDelete,
+            fault_budget: 0,
         },
         10_000,
     );
     assert!(
-        !report.violations.is_empty(),
-        "expected SkipSandboxCleanupOnDelete mutation to trigger ESR violation"
+        report.violations.iter().any(|v| matches!(
+            v,
+            EsrViolation::InvariantViolation { detail, .. } if detail.contains("leaked active sandboxes")
+        )),
+        "expected InvariantViolation naming leaked sandbox, got: {:#?}",
+        report.violations
     );
 }
 
@@ -891,7 +1291,8 @@ fn esr_mutation_leaked_sandbox_detected() {
 fn esr_mutation_ephemeral_memory_detected() {
     let svc_gvr = GvrSelector::core("v1", "services");
     let mut cluster = base_cluster(false);
-    cluster.objects.insert(StoredObject::new(
+    cluster.mutant = MutantMode::DropDurableFenceOwner;
+    cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(svc_gvr, "infra", "leaked"),
         json!({
             "apiVersion": "v1",
@@ -900,7 +1301,13 @@ fn esr_mutation_ephemeral_memory_detected() {
                 "name": "leaked",
                 "namespace": "infra",
                 "uid": "svc-leaked-1",
-                "managedFields": [{"manager": "minkgw-controller"}]
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "TCPRoute",
+                    "name": "gone",
+                    "uid": "gone-uid",
+                    "controller": true
+                }]
             },
             "spec": {"type": "ClusterIP"}
         }),
@@ -912,14 +1319,231 @@ fn esr_mutation_ephemeral_memory_detected() {
             sandboxes: ModelSandboxBackend::default(),
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateRemediate],
+            initial_replicas: 1,
             user_budget: 1,
             restart_budget: 1,
-            mutation: BugMutation::EphemeralOnlyFenceMemory,
+            fault_budget: 0,
         },
         10_000,
     );
     assert!(
-        !report.violations.is_empty(),
-        "expected EphemeralOnlyFenceMemory mutation to trigger ESR violation on restart"
+        report.violations.iter().any(|v| matches!(
+            v,
+            EsrViolation::InvariantViolation { detail, .. } if detail.contains("left fenced/paused or wrong replica count")
+        )),
+        "expected InvariantViolation naming stuck fenced workload, got: {:#?}",
+        report.violations
+    );
+}
+
+#[test]
+fn esr_generalized_port_fault_and_non_unit_replicas_converges() {
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    for initial_replicas in [3, 0] {
+        let mut cluster = base_cluster_with(false, initial_replicas);
+        cluster.inner.objects.insert(StoredObject::new(
+            ObjectKey::namespaced(route_gvr.clone(), "apps", "r"),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1},
+                "spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]},
+                "status": {"parents": [{
+                    "controllerName": "minkgw.io/gw",
+                    "parentRef": {"name": "gw", "namespace": "infra"},
+                    "conditions": [{"type": "Accepted", "status": "True"}]
+                }]}
+            }),
+        ));
+        cluster.inner.objects.insert(StoredObject::new(
+            ObjectKey::namespaced(svc_gvr.clone(), "infra", "leaked"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "leaked",
+                    "namespace": "infra",
+                    "uid": "svc-leaked-1",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "name": "gw",
+                        "uid": "deleted-gw-uid",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+
+        let report = explore(
+            Sim {
+                cluster,
+                sandboxes: ModelSandboxBackend::default(),
+                controller: ControllerState::default(),
+                allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+                initial_replicas,
+                user_budget: 2,
+                restart_budget: 1,
+                fault_budget: 1,
+            },
+            20_000,
+        );
+        assert!(
+            report.violations.is_empty(),
+            "ESR violations for initial_replicas={initial_replicas}: {:#?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn esr_persistent_spec_mismatch_terminates_and_converges() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    // Prod carries Gateway + Service with spec.type=LoadBalancer, while
+    // simulate_shadow produces Service with spec.type=ClusterIP -> persistent
+    // SpecMismatch that max_remediation_attempts must bound cleanly.
+    let mut cluster = base_cluster(false);
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]},
+            "status": {"parents": [{
+                "controllerName": "minkgw.io/gw",
+                "parentRef": {"name": "gw", "namespace": "infra"},
+                "conditions": [{"type": "Accepted", "status": "True"}]
+            }]}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr, "infra", "gw-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "svc-uid-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "LoadBalancer", "ports": [{"port": 9000}]}
+        }),
+    ));
+
+    let report = explore(
+        Sim {
+            cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+        },
+        15_000,
+    );
+    assert!(
+        report.violations.is_empty(),
+        "ESR violations: {:#?}",
+        report.violations
+    );
+}
+
+#[test]
+fn esr_periodic_timer_reassay_converges() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    let mut cluster = base_cluster(false);
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]},
+            "status": {"parents": [{
+                "controllerName": "minkgw.io/gw",
+                "parentRef": {"name": "gw", "namespace": "infra"},
+                "conditions": [{"type": "Accepted", "status": "True"}]
+            }]}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr, "infra", "gw-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "svc-uid-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+        }),
+    ));
+
+    let report = explore(
+        Sim {
+            cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateAudit,
+                UserAction::AdvanceScheduleClock,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 1,
+            user_budget: 3,
+            restart_budget: 1,
+            fault_budget: 0,
+        },
+        15_000,
+    );
+    assert!(
+        report.violations.is_empty(),
+        "ESR violations: {:#?}",
+        report.violations
     );
 }
