@@ -115,6 +115,12 @@ pub trait SandboxBackend {
 
     /// Lists active sandboxes owned by `cupel_ns/cupel_name`.
     fn active_sandboxes(&self, cupel_ns: &str, cupel_name: &str) -> Vec<ActiveSandboxInfo>;
+
+    /// Returns the boot-time [`SanitizedSeed`] used when `assay_id` was
+    /// provisioned, if retained by the backend.
+    fn boot_seed(&self, _assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+        None
+    }
 }
 
 /// Single entry inside [`InMemorySandboxBackend`].
@@ -122,6 +128,8 @@ pub trait SandboxBackend {
 pub struct InMemorySandboxEntry {
     /// Sandbox identity metadata.
     pub info: ActiveSandboxInfo,
+    /// Boot-time sanitized seed snapshot used to provision this sandbox.
+    pub boot_seed: Arc<SanitizedSeed>,
     /// Scripted outcome once the sandbox finishes settling.
     pub target_status: ShadowPollStatus,
     /// True while still settling; becomes false when advanced.
@@ -168,6 +176,7 @@ impl SandboxBackend for InMemorySandboxBackend {
             target_generation: req.target_generation,
             snapshot_digest: req.snapshot_digest,
         };
+        let boot_seed = Arc::clone(&req.seed);
         let target_status = self.default_outcome.clone().unwrap_or_else(|| {
             ShadowPollStatus::Quiescent(ClusterSnapshot {
                 objects: req.seed.objects.clone(),
@@ -178,6 +187,7 @@ impl SandboxBackend for InMemorySandboxBackend {
             req.assay_id,
             InMemorySandboxEntry {
                 info: info.clone(),
+                boot_seed,
                 target_status,
                 settling: self.start_settling,
             },
@@ -208,6 +218,10 @@ impl SandboxBackend for InMemorySandboxBackend {
             .filter(|e| e.info.cupel_ns == cupel_ns && e.info.cupel_name == cupel_name)
             .map(|e| e.info.clone())
             .collect()
+    }
+
+    fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+        self.entries.get(assay_id).map(|e| Arc::clone(&e.boot_seed))
     }
 }
 
@@ -250,6 +264,8 @@ mod tests {
             ShadowPollStatus::Settling { elapsed_secs: 1 }
         );
 
+        assert!(backend.boot_seed("assay-1").is_some());
+
         // Idempotent ensure with matching assay_id does not increment total_provisioned.
         let _ = backend.ensure_sandbox(req).expect("idempotent ensure");
         assert_eq!(backend.total_provisioned, 1);
@@ -261,6 +277,7 @@ mod tests {
         ));
 
         backend.teardown_sandbox("assay-1").expect("teardown");
+        assert!(backend.boot_seed("assay-1").is_none());
         assert!(backend.active_sandboxes("ns", "cpl").is_empty());
         assert!(backend.poll_sandbox("assay-1").is_err());
 

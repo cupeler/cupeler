@@ -182,6 +182,7 @@ impl SandboxBackend for ModelSandboxBackend {
             req.assay_id,
             cupeler_sandbox::backend::InMemorySandboxEntry {
                 info: info.clone(),
+                boot_seed: std::sync::Arc::clone(&req.seed),
                 target_status: ShadowPollStatus::Quiescent(shadow_out),
                 settling: self.inner.start_settling,
             },
@@ -206,6 +207,13 @@ impl SandboxBackend for ModelSandboxBackend {
         cupel_name: &str,
     ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
         self.inner.active_sandboxes(cupel_ns, cupel_name)
+    }
+
+    fn boot_seed(
+        &self,
+        assay_id: &str,
+    ) -> Option<std::sync::Arc<cupeler_core::sanitize::SanitizedSeed>> {
+        self.inner.boot_seed(assay_id)
     }
 }
 
@@ -558,6 +566,7 @@ impl Sim {
         for (k, w) in &self.cluster.inner.workloads {
             k.hash(&mut h);
             w.uid.hash(&mut h);
+            w.generation.hash(&mut h);
             w.replicas.hash(&mut h);
             w.fence_drain_pending.hash(&mut h);
             w.terminating_replicas.hash(&mut h);
@@ -596,6 +605,10 @@ impl Sim {
         for (id, entry) in &self.sandboxes.inner.entries {
             id.hash(&mut h);
             entry.info.hash(&mut h);
+            for (k, obj) in &entry.boot_seed.objects {
+                k.hash(&mut h);
+                hash_canonical_json(&obj.raw, &mut h);
+            }
             entry.settling.hash(&mut h);
             match &entry.target_status {
                 ShadowPollStatus::Settling { elapsed_secs } => {
@@ -1125,6 +1138,7 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
                 ..Default::default()
             },
             uid: "deploy-uid-1".into(),
+            generation: 1,
             replicas: initial_replicas,
             fence_drain_pending: false,
             terminating_replicas: None,

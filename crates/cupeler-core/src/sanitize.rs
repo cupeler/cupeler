@@ -11,8 +11,9 @@ use serde_json::{Map, Value, json};
 use crate::canonical::canonicalize_value;
 use crate::discovery::DiscoveredFootprint;
 use crate::ownership::{
-    ChildOwnership, StatusOwnership, classify_child_ownership, is_namespace_gvr, is_noise_gvr,
-    is_protected_identity_path, lease_gvr, matches_child_selector,
+    ChildOwnership, StatusOwnership, classify_child_ownership,
+    is_allowed_root_input_comanaged_path, is_namespace_gvr, is_noise_gvr,
+    is_protected_identity_path, is_root_input_object, lease_gvr, matches_child_selector,
 };
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, ListKeyScalar, StoredObject};
 
@@ -135,11 +136,11 @@ impl SanitizedSeed {
     }
 }
 
-fn collect_root_input_uids(
+fn collect_input_uid_sets(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     extra_selectors: &[ChildSelector],
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let all_input_uids: BTreeSet<String> = prod
         .objects
         .values()
@@ -161,7 +162,7 @@ fn collect_root_input_uids(
             root_uids.insert(uid.to_string());
         }
     }
-    root_uids
+    (all_input_uids, root_uids)
 }
 
 fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
@@ -421,7 +422,34 @@ fn remove_owned_field_path(
     }
 }
 
-fn prune_managed_fields_for_target(raw: &mut Value, footprint: &DiscoveredFootprint) {
+fn managed_fields_entry_touches_only_allowed_root_metadata(entry: &Value) -> bool {
+    let Some(v1) = entry.get("fieldsV1").and_then(Value::as_object) else {
+        return false;
+    };
+    for (k, val) in v1 {
+        if k == "." {
+            continue;
+        }
+        if k != "f:metadata" {
+            return false;
+        }
+        let Some(meta_map) = val.as_object() else {
+            return false;
+        };
+        if meta_map.keys().any(|mk| {
+            mk != "." && !matches!(mk.as_str(), "f:labels" | "f:annotations" | "f:finalizers")
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prune_managed_fields_for_target(
+    raw: &mut Value,
+    footprint: &DiscoveredFootprint,
+    is_root_input: bool,
+) {
     let Some(meta) = raw.get_mut("metadata").and_then(Value::as_object_mut) else {
         return;
     };
@@ -432,10 +460,16 @@ fn prune_managed_fields_for_target(raw: &mut Value, footprint: &DiscoveredFootpr
         if entry.get("subresource").and_then(Value::as_str) == Some("status") {
             return true;
         }
-        entry
-            .get("manager")
-            .and_then(Value::as_str)
-            .is_none_or(|mgr| !footprint.matches_attribution_manager(mgr))
+        let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
+            return true;
+        };
+        if !footprint.matches_unambiguous_comanaged_manager(mgr) {
+            return true;
+        }
+        if is_root_input && !managed_fields_entry_touches_only_allowed_root_metadata(entry) {
+            return true;
+        }
+        false
     });
     if arr.is_empty() {
         meta.remove("managedFields");
@@ -464,8 +498,8 @@ pub fn sanitize_snapshot(
     target_namespace: &str,
 ) -> SanitizedSeed {
     let external_status_replay_map = capture_external_status(prod, spec);
-    let root_input_uids =
-        collect_root_input_uids(prod, footprint, &spec.discovery.extra_child_selectors);
+    let (all_input_uids, root_input_uids) =
+        collect_input_uid_sets(prod, footprint, &spec.discovery.extra_child_selectors);
     let all_live_uids = collect_all_live_uids(prod);
     let status_ownership = StatusOwnership::new(spec, footprint);
 
@@ -521,6 +555,12 @@ pub fn sanitize_snapshot(
             ChildOwnership::None => {}
         }
 
+        let is_root_input = is_root_input_object(
+            obj,
+            &all_input_uids,
+            footprint,
+            &spec.discovery.extra_child_selectors,
+        );
         let mut clean = obj.clone();
         if footprint.allows_output(key)
             && (footprint.has_confirmed_managers() || !footprint.target_managers.is_empty())
@@ -531,7 +571,9 @@ pub fn sanitize_snapshot(
                 if is_protected_identity_path(&path) {
                     continue;
                 }
-                if footprint.matches_attribution_manager(&mgr) {
+                if footprint.matches_unambiguous_comanaged_manager(&mgr)
+                    && (!is_root_input || is_allowed_root_input_comanaged_path(&path))
+                {
                     target_paths.insert(path);
                 } else {
                     other_paths.insert(path);
@@ -559,7 +601,7 @@ pub fn sanitize_snapshot(
                 stripped_any = true;
             }
             if stripped_any {
-                prune_managed_fields_for_target(&mut clean.raw, footprint);
+                prune_managed_fields_for_target(&mut clean.raw, footprint, is_root_input);
             }
         }
         if footprint.allows_status_output(key) || spec.status_strip.iter().any(|r| r.gvr == key.gvr)
@@ -1432,12 +1474,13 @@ mod tests {
                 "spec": {"replicas": 1}
             }),
         ));
-        let learned = learn_shadow_field_managers(&seed_initial, &shadow);
+        let learned = learn_shadow_field_managers(&seed_initial, &shadow, &fp);
         assert!(learned.contains("manager"));
         fp.add_confirmed_managers(learned);
 
-        // With learned manager `"manager"`, owned children are still stripped, ReplicaSet Pod survives
-        // with only its target-owned label stripped, while kube-controller-manager labels remain intact.
+        // With learned generic `"manager"`, owned children (`dep`, `stale-cm`, `orphan-cm`)
+        // are stripped, while ReplicaSet Pod survives intact WITHOUT blindly stripping `"manager"`
+        // paths across the cluster before shadow execution.
         let seed_confirmed = sanitize_snapshot(&prod, &fp, &spec, "apps-system");
         assert!(seed_confirmed.stripped_children.contains(&dep_key));
         assert!(seed_confirmed.stripped_children.contains(&stale_cm_key));
@@ -1445,17 +1488,197 @@ mod tests {
         assert!(!seed_confirmed.stripped_children.contains(&pod_key));
         let clean_pod = &seed_confirmed.objects[&pod_key];
         assert_eq!(clean_pod.label("pod-template-hash"), Some("abc"));
-        assert_eq!(clean_pod.label("app.kubernetes.io/role"), None);
-        assert!(
-            seed_confirmed
-                .comanaged_field_paths
-                .get(&pod_key)
-                .is_some_and(|p| p.contains(&vec![
-                    FieldPathSegment::field("metadata"),
-                    FieldPathSegment::field("labels"),
-                    FieldPathSegment::field("app.kubernetes.io/role"),
-                ]))
+        assert_eq!(clean_pod.label("app.kubernetes.io/role"), Some("worker"));
+        assert!(!seed_confirmed.comanaged_field_paths.contains_key(&pod_key));
+
+        // Explicit `spec.discovery.fieldManagers` opt-in strips the Pod label pre-seed while
+        // still protecting `.spec` payloads on root input objects.
+        let mut prod_with_spec = prod.clone();
+        prod_with_spec.insert(StoredObject::new(
+            myapp_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps-system",
+                    "uid": "myapp-1",
+                    "managedFields": [
+                        {"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}}},
+                        {"manager": "manager", "subresource": "status", "fieldsV1": {"f:phase": {}}}
+                    ]
+                },
+                "spec": {"replicas": 2},
+                "status": {"phase": "Ready"}
+            }),
+        ));
+        let explicit_spec = CupelSpec {
+            discovery: DiscoveryPolicy {
+                field_managers: vec!["manager".into()],
+                ..DiscoveryPolicy::default()
+            },
+            ..spec
+        };
+        let explicit_fp = crate::discovery::discover_footprint(&target, &explicit_spec);
+        let seed_explicit =
+            sanitize_snapshot(&prod_with_spec, &explicit_fp, &explicit_spec, "apps-system");
+        assert_eq!(
+            seed_explicit.objects[&pod_key].label("app.kubernetes.io/role"),
+            None
         );
+        assert_eq!(
+            seed_explicit.objects[&myapp_key]
+                .raw
+                .pointer("/spec/replicas"),
+            Some(&json!(2))
+        );
+    }
+
+    #[test]
+    fn shared_kubebuilder_manager_preserves_foreign_configmap_data_and_root_input_spec() {
+        use crate::ownership::learn_shadow_field_managers;
+
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "platform-app");
+        let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "platform-app-dep");
+        let other_owner_key = ObjectKey::namespaced(
+            GvrSelector::new("other.io", "v1", "otherapps"),
+            "team-b",
+            "other-app",
+        );
+        let foreign_cm_key = ObjectKey::namespaced(cm_gvr, "team-b", "other-cm");
+
+        let mut prod = ClusterSnapshot::default();
+        // Root input created by a platform kubebuilder operator using generic `"manager"`.
+        prod.insert(StoredObject::new(
+            myapp_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "platform-app",
+                    "namespace": "apps",
+                    "uid": "myapp-1",
+                    "labels": {"platform.io/tier": "gold"},
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}, "f:metadata": {"f:labels": {"f:platform.io/tier": {}}}}}]
+                },
+                "spec": {"replicas": 2}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "platform-app-dep",
+                    "namespace": "apps",
+                    "uid": "dep-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "platform-app", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}}}]
+                },
+                "spec": {"replicas": 2}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            other_owner_key,
+            json!({
+                "apiVersion": "other.io/v1",
+                "kind": "OtherApp",
+                "metadata": {"name": "other-app", "namespace": "team-b", "uid": "other-uid-1"}
+            }),
+        ));
+        // Unrelated ConfigMap in team-b written by another kubebuilder operator as `"manager"`.
+        prod.insert(StoredObject::new(
+            foreign_cm_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "other-cm",
+                    "namespace": "team-b",
+                    "uid": "cm-foreign-1",
+                    "ownerReferences": [{"apiVersion": "other.io/v1", "kind": "OtherApp", "name": "other-app", "uid": "other-uid-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:data": {"f:k": {}}}}]
+                },
+                "data": {"k": "v"}
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-controller-manager".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-controller-manager".into(),
+            container_name: "manager".into(),
+            served_versions: BTreeMap::from([(
+                ("example.io".into(), "myapps".into()),
+                "v1".into(),
+            )]),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["example.io".into()],
+                    resources: vec!["myapps".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "update".into(),
+                        "patch".into(),
+                    ],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["apps".into()],
+                    resources: vec!["deployments".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "delete".into(),
+                    ],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["configmaps".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "patch".into(),
+                        "delete".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut spec = test_spec();
+        spec.status_strip.clear();
+        let mut fp = crate::discovery::discover_footprint(&target, &spec);
+        fp.add_confirmed_managers(learn_shadow_field_managers(
+            &SanitizedSeed::default(),
+            &prod,
+            &fp,
+        ));
+
+        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps");
+        // Both root input `MyApp.spec.replicas` and foreign `team-b/other-cm.data.k` stay intact!
+        assert_eq!(
+            seed.objects[&myapp_key].raw.pointer("/spec/replicas"),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            seed.objects[&foreign_cm_key].raw.pointer("/data/k"),
+            Some(&json!("v"))
+        );
+        assert!(seed.comanaged_field_paths.is_empty());
     }
 
     #[test]
@@ -1502,7 +1725,7 @@ mod tests {
                             }
                         },
                         {
-                            "manager": "manager",
+                            "manager": "myapp-controller-manager",
                             "fieldsV1": {
                                 "f:spec": {
                                     "f:containers": {
@@ -1560,7 +1783,7 @@ mod tests {
         let mut spec = test_spec();
         spec.status_strip.clear();
         let mut fp = crate::discovery::discover_footprint(&target, &spec);
-        fp.add_confirmed_managers(["manager"]);
+        fp.add_confirmed_managers(["myapp-controller-manager"]);
 
         let seed = sanitize_snapshot(&prod, &fp, &spec, "apps");
         assert!(!seed.stripped_children.contains(&pod_key));

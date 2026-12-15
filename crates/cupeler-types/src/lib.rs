@@ -935,6 +935,12 @@ pub struct CupelStatus {
     /// shadow operator inside the scratch sandbox for the current assay state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_field_managers: Vec<String>,
+    /// Target workload `metadata.uid` associated with `observed_field_managers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_managers_target_uid: Option<String>,
+    /// Target workload `metadata.generation` associated with `observed_field_managers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_managers_target_generation: Option<i64>,
     /// True when the latest discovery pass skipped wildcard (`*`) RBAC rules.
     #[serde(default, skip_serializing_if = "is_false")]
     pub discovery_has_wildcard_rbac: bool,
@@ -1156,6 +1162,8 @@ status:
         let schema_json = serde_json::to_string(&crd).expect("CRD JSON serializes cleanly");
         assert!(schema_json.contains("Inconclusive"));
         assert!(schema_json.contains("observedFieldManagers"));
+        assert!(schema_json.contains("observedManagersTargetUid"));
+        assert!(schema_json.contains("observedManagersTargetGeneration"));
         assert!(schema_json.contains("discoveryHasWildcardRbac"));
         assert!(schema_json.contains("discoveryHasUnversionedCrd"));
         assert!(schema_json.contains("confirmedFieldManagers"));
@@ -1164,12 +1172,16 @@ status:
         let default_val = serde_json::to_value(&default_status).expect("serialize default");
         let default_obj = default_val.as_object().expect("object");
         assert!(!default_obj.contains_key("observedFieldManagers"));
+        assert!(!default_obj.contains_key("observedManagersTargetUid"));
+        assert!(!default_obj.contains_key("observedManagersTargetGeneration"));
         assert!(!default_obj.contains_key("discoveryHasWildcardRbac"));
         assert!(!default_obj.contains_key("discoveryHasUnversionedCrd"));
 
         let populated = CupelStatus {
             phase: CupelPhase::Inconclusive,
             observed_field_managers: vec!["manager".into()],
+            observed_managers_target_uid: Some("u1".into()),
+            observed_managers_target_generation: Some(1),
             discovery_has_wildcard_rbac: true,
             discovery_has_unversioned_crd: true,
             active_assay: Some(ActiveAssayStatus {
@@ -1198,6 +1210,14 @@ status:
         assert_eq!(
             encoded["observedFieldManagers"],
             serde_json::json!(["manager"])
+        );
+        assert_eq!(
+            encoded["observedManagersTargetUid"],
+            serde_json::json!("u1")
+        );
+        assert_eq!(
+            encoded["observedManagersTargetGeneration"],
+            serde_json::json!(1)
         );
         assert_eq!(encoded["discoveryHasWildcardRbac"], serde_json::json!(true));
         assert_eq!(

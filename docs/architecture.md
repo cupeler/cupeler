@@ -88,11 +88,16 @@ flowchart TD
      `managedFields` filtering until confirmed so default kubebuilder `"manager"`
      names work without manual hints), plus `spec.discovery.extraChildSelectors`.
    - Preserve surviving co-managed objects (such as a ReplicaSet `Pod` patched
-     by the target operator) while stripping and comparing only the target-owned
-     non-status field paths (`comanaged_field_paths` / `SpecMismatch`), including
-     keyed associative list elements (`k:{"name":...}` -> `f:...`) without
-     clobbering sibling elements and without flattening unsupported selectors
-     (`v:...` / `i:...`) to parent objects.
+     by the target operator) while protecting root input payloads (never
+     stripping `.spec` or `.data` paths from root inputs). Unambiguously unique
+     or explicitly opted-in (`spec.discovery.fieldManagers`) paths are stripped
+     pre-seed (`comanaged_field_paths` / `SpecMismatch`), while shared default
+     managers (such as kubebuilder `"manager"`) are attributed by actual
+     shadow mutations relative to the boot seed rather than stripping other
+     operators' fields cluster-wide. Keyed associative list elements
+     (`k:{"name":...}` -> `f:...`) are handled without clobbering sibling
+     elements and without flattening unsupported selectors (`v:...` / `i:...`)
+     to parent objects.
    - Preserve `recoveryEvidence` objects as metadata shells (`uid`,
      `ownerReferences`, labels, annotations) with `.spec` and `.status` removed
      when a controller intentionally relies on durable existence across cold
@@ -118,22 +123,26 @@ flowchart TD
    `ShadowTimedOut` if `maxSettleTimeoutSeconds` is exceeded, or
    `CupelPhase::Inconclusive` / `SandboxFailed` on sandbox crashes or missing
    seed namespaces). Learn concrete `metadata.managedFields[].manager` names
-   written inside the sandbox (`learn_shadow_field_managers` via indexed
-   `(manager, operation, apiVersion, subresource)` seed lookups ->
-   `status.observedFieldManagers`), triggering a 1-pass `RefiningFieldManagers`
-   re-seed if newly confirmed managers change the sanitized seed. Re-verify
-   target `UID`, `generation`, rollout completion, and `SanitizedSeed::digest()`
-   before accepting results (ignoring target status/`resourceVersion` noise;
-   note that updates to `.status` on other watched input objects still
-   invalidate an active run via `SnapshotChanged`, bounding retries at
-   `MAX_SNAPSHOT_INVALIDATIONS = 3` and recording `CupelPhase::Inconclusive` /
-   `AssayVerdict::Inconclusive` rather than false divergence). Normalize
-   volatile fields (`resourceVersion`, `managedFields`, `lastTransitionTime`,
-   `selfLink`, empty vs. absent status slices, server-allocated Service/PVC/Pod
-   fields while preserving `"clusterIP": "None"` on headless Services,
-   intermediate child UID links, built-in controller metadata stamps, and
-   `spec.diff.ignorePaths`) and diff whole canonical objects (`Live Prod
-   Observable` vs. `Fresh Shadow Observable`).
+   written inside the sandbox (`learn_shadow_field_managers` comparing `shadow`
+   against the boot-time `SanitizedSeed`, skipping `/status` and reserved
+   control-plane writers such as `kubelet` and `kube-apiserver`, ignoring `time`
+   drift, and preferring newly created objects inside creatable scopes ->
+   `status.observedFieldManagers` bound to `observedManagersTargetUid` and
+   `observedManagersTargetGeneration` so subsequent scheduled assays reuse them
+   in 1 sandbox pass while new target generations reset cleanly), triggering a
+   1-pass `RefiningFieldManagers` re-seed if newly confirmed managers change
+   the sanitized seed. Re-verify target `UID`, `generation`, rollout completion,
+   and `SanitizedSeed::digest()` before accepting results (ignoring target
+   status/`resourceVersion` noise; note that updates to `.status` on other
+   watched input objects still invalidate an active run via
+   `SnapshotChanged`, bounding retries at `MAX_SNAPSHOT_INVALIDATIONS = 3` and
+   recording `CupelPhase::Inconclusive` / `AssayVerdict::Inconclusive` rather
+   than false divergence). Normalize volatile fields (`resourceVersion`,
+   `managedFields`, `lastTransitionTime`, `selfLink`, empty vs. absent status
+   slices, server-allocated Service/PVC/Pod fields while preserving `"clusterIP":
+   "None"` on headless Services, intermediate child UID links, built-in
+   controller metadata stamps, and `spec.diff.ignorePaths`) and diff whole
+   canonical objects (`Live Prod Observable` vs. `Fresh Shadow Observable`).
 6. **Guarded Remediation (`audit` vs. `remediate`):**
    - *Same-namespace & target-SA enforcement:* `Cupel` targets are validated
      against the `Cupel` namespace and `spec.discovery` selectors are bounded
@@ -235,7 +244,8 @@ ESR explorer**:
 - **Zero Ephemeral-Only State:** Progress across restarts relies exclusively on
   durable cluster state (`Cupel` finalizer `cupeler.org/finalizer`, `CupelStatus`
   with `assayRunCounter`, `activeTargetLock`, `snapshotInvalidationCount`,
-  `observedFieldManagers`, `discoveryHasWildcardRbac`,
+  `observedFieldManagers`, `observedManagersTargetUid`,
+  `observedManagersTargetGeneration`, `discoveryHasWildcardRbac`,
   `discoveryHasUnversionedCrd`, `nextAssayAtSecs`, `lastRemediationAtSecs`, and
   bounded `remediationAttempts`, target-UID/generation and
   `SanitizedSeed::digest()`-bound `cupeler-assay-*` sandboxes, and

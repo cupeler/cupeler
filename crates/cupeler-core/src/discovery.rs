@@ -311,9 +311,61 @@ pub struct DiscoveredFootprint {
     pub skipped_wildcard_rules: usize,
 }
 
+/// Returns `true` for reserved `cupeler` and Kubernetes control-plane/apiserver
+/// `managedFields[].manager` identities that must never be learned or treated as
+/// target-operator field ownership.
+#[must_use]
+pub fn is_reserved_system_manager(manager: &str) -> bool {
+    let lower = manager.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "cupeler"
+                | "cupeler-replay"
+                | "kube-apiserver"
+                | "apiserver"
+                | "apiextensions-apiserver"
+                | "kube-aggregator"
+                | "rbac-bootstrap-controller"
+                | "storage-version-gc"
+                | "storage-version-migrator"
+                | "crd-establishing-controller"
+                | "kube-controller-manager"
+                | "kube-scheduler"
+                | "kubelet"
+                | "cloud-controller-manager"
+        )
+        || lower.starts_with("kube-apiserver-")
+}
+
+/// Returns `true` for generic binary/client default `managedFields[].manager`
+/// names (e.g. kubebuilder `"manager"`, `"helm"`, `"kubectl"`) that are shared
+/// across unrelated operators and therefore cannot act as cluster-wide co-managed
+/// pre-seed stripping identities without explicit opt-in.
+#[must_use]
+pub fn is_generic_field_manager(manager: &str) -> bool {
+    let lower = manager.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "manager"
+            | "controller"
+            | "controller-manager"
+            | "operator"
+            | "agent"
+            | "webhook"
+            | "default"
+            | "go-http-client"
+            | "okhttp"
+            | "python-requests"
+            | "kubectl"
+            | "helm"
+    ) || lower.starts_with("kubectl-")
+}
+
 impl DiscoveredFootprint {
     /// Records confirmed SSA/REST field manager names (from shadow runs or spec),
-    /// inserting them into both `confirmed_field_managers` and `target_managers`.
+    /// skipping reserved control-plane managers and excluding generic shared defaults
+    /// (such as `"manager"`) from `target_managers`.
     pub fn add_confirmed_managers<I, S>(&mut self, managers: I)
     where
         I: IntoIterator<Item = S>,
@@ -321,8 +373,11 @@ impl DiscoveredFootprint {
     {
         for mgr in managers {
             let m = mgr.as_ref();
-            if !m.is_empty() {
-                self.confirmed_field_managers.insert(m.to_string());
+            if m.is_empty() || is_reserved_system_manager(m) {
+                continue;
+            }
+            self.confirmed_field_managers.insert(m.to_string());
+            if !is_generic_field_manager(m) {
                 self.target_managers.insert(m.to_string());
             }
         }
@@ -343,13 +398,24 @@ impl DiscoveredFootprint {
             || self.explicit_field_managers.contains(manager)
     }
 
-    /// Returns `true` if `manager` should be used for co-managed field
-    /// attribution (`confirmed` managers when available, falling back to
-    /// `target_managers`).
+    /// Returns `true` if `manager` can safely be used for pre-seed co-managed
+    /// field stripping across cluster objects (`explicit_field_managers` always
+    /// qualify, reserved system managers and generic shared defaults like
+    /// `"manager"` never qualify from shadow inference alone, and otherwise
+    /// `confirmed` or fallback `target_managers` must match).
     #[must_use]
-    pub fn matches_attribution_manager(&self, manager: &str) -> bool {
+    pub fn matches_unambiguous_comanaged_manager(&self, manager: &str) -> bool {
+        if is_reserved_system_manager(manager) {
+            return false;
+        }
+        if self.explicit_field_managers.contains(manager) {
+            return true;
+        }
+        if is_generic_field_manager(manager) {
+            return false;
+        }
         if self.has_confirmed_managers() {
-            self.is_confirmed_manager(manager)
+            self.confirmed_field_managers.contains(manager)
         } else {
             self.target_managers.contains(manager)
         }
@@ -519,27 +585,27 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
     let mut fp = DiscoveredFootprint::default();
 
     for mgr in &policy.field_managers {
-        if !mgr.is_empty() {
+        if !mgr.is_empty() && !is_reserved_system_manager(mgr) {
             fp.explicit_field_managers.insert(mgr.clone());
             fp.confirmed_field_managers.insert(mgr.clone());
-            fp.target_managers.insert(mgr.clone());
+            if !is_generic_field_manager(mgr) {
+                fp.target_managers.insert(mgr.clone());
+            }
         }
     }
-    if !target.deployment_name.is_empty() {
-        fp.target_managers.insert(target.deployment_name.clone());
-    }
-    if !target.service_account.is_empty() {
-        fp.target_managers.insert(target.service_account.clone());
-    }
-    // Generic kubebuilder container name `"manager"` is shared across unrelated
-    // operators and must never be used to identify this specific target.
-    if !target.container_name.is_empty() && target.container_name != "manager" {
-        fp.target_managers.insert(target.container_name.clone());
-    }
+    let mut insert_inferred_manager = |candidate: &str| {
+        if !candidate.is_empty()
+            && !is_reserved_system_manager(candidate)
+            && !is_generic_field_manager(candidate)
+        {
+            fp.target_managers.insert(candidate.to_string());
+        }
+    };
+    insert_inferred_manager(&target.deployment_name);
+    insert_inferred_manager(&target.service_account);
+    insert_inferred_manager(&target.container_name);
     for name in &policy.controller_names {
-        if !name.is_empty() {
-            fp.target_managers.insert(name.clone());
-        }
+        insert_inferred_manager(name);
     }
 
     if policy.auto_rbac {
@@ -1092,5 +1158,47 @@ mod tests {
         let errs = validate_discovery_rbac(&target, &explicit_non_listable, "apps")
             .expect_err("non-listable extraOutputGvr must be rejected");
         assert!(errs.iter().any(|e| e.contains("non-listable")));
+    }
+
+    #[test]
+    fn reserved_and_generic_managers_are_never_treated_as_unambiguous_target_identity() {
+        assert!(is_reserved_system_manager("kubelet"));
+        assert!(is_reserved_system_manager("kube-apiserver"));
+        assert!(is_reserved_system_manager("kube-apiserver-123"));
+        assert!(is_reserved_system_manager("kube-controller-manager"));
+        assert!(is_reserved_system_manager("kube-scheduler"));
+        assert!(is_reserved_system_manager("cupeler"));
+        assert!(is_reserved_system_manager("cupeler-replay"));
+        assert!(is_generic_field_manager("manager"));
+        assert!(is_generic_field_manager("helm"));
+        assert!(is_generic_field_manager("kubectl-client-side-apply"));
+
+        let target = ControllerTargetInfo {
+            deployment_name: "manager".into(),
+            namespace: "apps".into(),
+            service_account: "manager".into(),
+            container_name: "manager".into(),
+            ..Default::default()
+        };
+        let mut fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
+        assert!(fp.target_managers.is_empty());
+
+        fp.add_confirmed_managers(["kubelet", "kube-apiserver", "manager", "myapp-reconciler"]);
+        assert!(!fp.confirmed_field_managers.contains("kubelet"));
+        assert!(!fp.confirmed_field_managers.contains("kube-apiserver"));
+        assert!(fp.confirmed_field_managers.contains("manager"));
+        assert!(fp.confirmed_field_managers.contains("myapp-reconciler"));
+        assert!(!fp.matches_unambiguous_comanaged_manager("manager"));
+        assert!(!fp.matches_unambiguous_comanaged_manager("kubelet"));
+        assert!(fp.matches_unambiguous_comanaged_manager("myapp-reconciler"));
+
+        let explicit_fp = discover_footprint(
+            &target,
+            &test_spec(DiscoveryPolicy {
+                field_managers: vec!["manager".into()],
+                ..Default::default()
+            }),
+        );
+        assert!(explicit_fp.matches_unambiguous_comanaged_manager("manager"));
     }
 }

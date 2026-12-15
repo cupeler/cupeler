@@ -7,7 +7,7 @@ use cupeler_types::{ChildSelector, CupelSpec, GvrSelector, StatusStripKind, Stat
 use serde_json::Value;
 
 use crate::canonical::canonicalize_status;
-use crate::discovery::DiscoveredFootprint;
+use crate::discovery::{DiscoveredFootprint, is_reserved_system_manager};
 use crate::sanitize::{SanitizedSeed, apply_status_strip_rule};
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
 
@@ -99,7 +99,7 @@ pub fn kind_matches_resource(kind: &str, resource: &str) -> bool {
     false
 }
 
-fn is_builtin_subcontroller_edge(
+pub(crate) fn is_builtin_subcontroller_edge(
     owner_api_version: &str,
     owner_kind: &str,
     child_gvr: &GvrSelector,
@@ -147,6 +147,51 @@ pub fn is_protected_identity_path(path: &[FieldPathSegment]) -> bool {
     }
 }
 
+/// Returns `true` for metadata-only paths (`metadata.labels`,
+/// `metadata.annotations`, `metadata.finalizers`) that may be co-managed on a
+/// root input object without ever stripping `.spec` or `.data` payloads.
+#[must_use]
+pub fn is_allowed_root_input_comanaged_path(path: &[FieldPathSegment]) -> bool {
+    path.first().and_then(FieldPathSegment::as_field) == Some("metadata")
+        && matches!(
+            path.get(1).and_then(FieldPathSegment::as_field),
+            Some("labels" | "annotations" | "finalizers")
+        )
+}
+
+/// Returns `true` when `obj` acts as a root input object for the target
+/// controller rather than a selector-matched child, a provisioned subchild of
+/// another watched input, or a built-in subcontroller child.
+#[must_use]
+pub fn is_root_input_object(
+    obj: &StoredObject,
+    all_input_uids: &BTreeSet<String>,
+    footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
+) -> bool {
+    if !footprint.allows_input(&obj.key)
+        || is_namespace_gvr(&obj.key.gvr)
+        || is_noise_gvr(&obj.key.gvr)
+        || matches_child_selector(obj, extra_selectors)
+    {
+        return false;
+    }
+    let owner_refs = obj.owner_references();
+    if owner_refs.iter().any(|r| {
+        r.controller && is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr)
+    }) {
+        return false;
+    }
+    if footprint.allows_create(&obj.key)
+        && owner_refs
+            .iter()
+            .any(|r| r.controller && all_input_uids.contains(&r.uid))
+    {
+        return false;
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ManagedFieldIdentity<'a> {
     manager: &'a str,
@@ -165,28 +210,71 @@ fn managed_field_identity(entry: &Value) -> Option<ManagedFieldIdentity<'_>> {
     })
 }
 
+fn entries_match_against_boot_seed(seed_entry: &Value, shadow_entry: &Value) -> bool {
+    if seed_entry.get("fieldsV1") != shadow_entry.get("fieldsV1")
+        || seed_entry.get("fieldsType") != shadow_entry.get("fieldsType")
+    {
+        return false;
+    }
+    match (
+        seed_entry.get("time").and_then(Value::as_str),
+        shadow_entry.get("time").and_then(Value::as_str),
+    ) {
+        (Some(st), Some(sht)) => sht <= st,
+        (None, None) => true,
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
+fn collect_object_non_status_managers(obj: &StoredObject, out: &mut BTreeSet<String>) {
+    let Some(entries) = obj
+        .raw
+        .pointer("/metadata/managedFields")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for entry in entries {
+        if entry.get("subresource").and_then(Value::as_str) == Some("status") {
+            continue;
+        }
+        if let Some(mgr) = entry.get("manager").and_then(Value::as_str)
+            && !is_reserved_system_manager(mgr)
+        {
+            out.insert(mgr.to_string());
+        }
+    }
+}
+
 /// Learns SSA/REST field manager names written by the shadow operator inside
-/// the scratch sandbox by comparing `shadow` against the initial `seed`.
+/// the scratch sandbox by comparing `shadow` against the exact boot-time `boot_seed`,
+/// ignoring `time` and `subresource: "status"` entries for untouched objects while
+/// still detecting strictly newer shadow writes (`shadow_time > seed_time`), rejecting
+/// reserved control-plane/apiserver managers, scoping to `footprint`, and preferring
+/// objects newly created inside `footprint.allows_create`.
 #[must_use]
 pub fn learn_shadow_field_managers(
-    seed: &SanitizedSeed,
+    boot_seed: &SanitizedSeed,
     shadow: &ClusterSnapshot,
+    footprint: &DiscoveredFootprint,
 ) -> BTreeSet<String> {
-    let mut learned = BTreeSet::new();
-    let is_reserved = |mgr: &str| mgr.is_empty() || mgr == "cupeler" || mgr == "cupeler-replay";
+    let mut created_managers = BTreeSet::new();
+    let mut mutated_managers = BTreeSet::new();
 
     for (key, shadow_obj) in &shadow.objects {
         if is_noise_gvr(&key.gvr) || is_namespace_gvr(&key.gvr) {
             continue;
         }
-        let Some(seed_obj) = seed.objects.get(key) else {
-            for mgr in shadow_obj.managers() {
-                if !is_reserved(mgr) {
-                    learned.insert(mgr.to_string());
-                }
+        let Some(seed_obj) = boot_seed.objects.get(key) else {
+            if footprint.allows_create(key) {
+                collect_object_non_status_managers(shadow_obj, &mut created_managers);
             }
             continue;
         };
+
+        if !footprint.allows_output(key) {
+            continue;
+        }
 
         let empty: Vec<Value> = Vec::new();
         let seed_entries = seed_obj
@@ -208,26 +296,39 @@ pub fn learn_shadow_field_managers(
             let Some(id) = managed_field_identity(entry) else {
                 continue;
             };
-            if is_reserved(id.manager) || learned.contains(id.manager) {
+            if id.subresource == Some("status")
+                || is_reserved_system_manager(id.manager)
+                || mutated_managers.contains(id.manager)
+            {
                 continue;
             }
             let index = seed_index.get_or_insert_with(|| {
                 let mut by_id: BTreeMap<ManagedFieldIdentity<'_>, Vec<&Value>> = BTreeMap::new();
                 for seed_entry in seed_entries {
-                    if let Some(seed_id) = managed_field_identity(seed_entry) {
+                    if let Some(seed_id) = managed_field_identity(seed_entry)
+                        && seed_id.subresource != Some("status")
+                    {
                         by_id.entry(seed_id).or_default().push(seed_entry);
                     }
                 }
                 by_id
             });
-            let unchanged = index.get(&id).is_some_and(|bucket| bucket.contains(&entry));
+            let unchanged = index.get(&id).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|seed_entry| entries_match_against_boot_seed(seed_entry, entry))
+            });
             if !unchanged {
-                learned.insert(id.manager.to_string());
+                mutated_managers.insert(id.manager.to_string());
             }
         }
     }
 
-    learned
+    if !created_managers.is_empty() {
+        created_managers
+    } else {
+        mutated_managers
+    }
 }
 
 /// Determines whether `obj` is a target-provisioned child resource, requiring
@@ -619,7 +720,8 @@ mod tests {
 
     #[test]
     fn learn_shadow_field_managers_indexes_entries_and_get_managed_path_walks_lists() {
-        let pod_key = ObjectKey::namespaced(GvrSelector::core("v1", "pods"), "apps", "web-0");
+        let pod_gvr = GvrSelector::core("v1", "pods");
+        let pod_key = ObjectKey::namespaced(pod_gvr.clone(), "apps", "web-0");
         let seed_obj = StoredObject::new(
             pod_key.clone(),
             json!({
@@ -687,8 +789,10 @@ mod tests {
         seed.objects.insert(pod_key.clone(), seed_obj.clone());
         let mut shadow = ClusterSnapshot::default();
         shadow.insert(shadow_obj);
+        let mut fp = DiscoveredFootprint::default();
+        fp.output_gvrs.insert(pod_gvr);
 
-        let learned = learn_shadow_field_managers(&seed, &shadow);
+        let learned = learn_shadow_field_managers(&seed, &shadow, &fp);
         assert_eq!(
             learned,
             BTreeSet::from(["partial-op".to_string(), "manager".to_string()])
@@ -706,6 +810,164 @@ mod tests {
         assert_eq!(
             get_managed_path(&seed_obj.raw, &path),
             Some(&json!("sidecar:v2"))
+        );
+    }
+
+    #[test]
+    fn learn_shadow_field_managers_ignores_time_drift_status_and_control_plane_writers() {
+        let node_gvr = GvrSelector::core("v1", "nodes");
+        let ep_gvr = GvrSelector::core("v1", "endpoints");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let node_key = ObjectKey::cluster(node_gvr.clone(), "worker-1");
+        let k8s_ep_key = ObjectKey::namespaced(ep_gvr.clone(), "default", "kubernetes");
+        let dep_key = ObjectKey::namespaced(dep_gvr.clone(), "apps", "web-dep");
+        let foreign_cm_key = ObjectKey::namespaced(cm_gvr, "other-ns", "uncreatable-cm");
+
+        let mut seed = SanitizedSeed::default();
+        // Node in prod fallback seed has newer timestamp (`00:05`) than untouched boot-time
+        // shadow entry (`00:00`), plus kubelet entry.
+        seed.objects.insert(
+            node_key.clone(),
+            StoredObject::new(
+                node_key.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {
+                        "name": "worker-1",
+                        "managedFields": [
+                            {
+                                "manager": "kubelet",
+                                "operation": "Update",
+                                "apiVersion": "v1",
+                                "time": "2026-12-15T00:00:00Z",
+                                "fieldsType": "FieldsV1",
+                                "fieldsV1": {"f:metadata": {"f:labels": {"f:kubernetes.io/hostname": {}}}}
+                            },
+                            {
+                                "manager": "node-custom-labeler",
+                                "operation": "Apply",
+                                "apiVersion": "v1",
+                                "time": "2026-12-15T00:05:00Z",
+                                "fieldsType": "FieldsV1",
+                                "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}
+                            }
+                        ]
+                    }
+                }),
+            ),
+        );
+
+        let mut shadow = ClusterSnapshot::default();
+        // Shadow Node holds boot-time `node-custom-labeler` entry (`00:00` <= `00:05`) plus kubelet `/status` and advancing kubelet timestamp.
+        shadow.insert(StoredObject::new(
+            node_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "worker-1",
+                    "managedFields": [
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:05:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:kubernetes.io/hostname": {}}}}
+                        },
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "subresource": "status",
+                            "time": "2026-12-15T00:05:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:status": {"f:conditions": {}}}
+                        },
+                        {
+                            "manager": "custom-status-writer",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "subresource": "status",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:status": {"f:phase": {}}}
+                        },
+                        {
+                            "manager": "node-custom-labeler",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:00:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:role": {}}}}
+                        }
+                    ]
+                }
+            }),
+        ));
+        // Scratch kube-apiserver creates default/kubernetes Endpoints and ConfigMap outside creatable scope.
+        shadow.insert(StoredObject::new(
+            k8s_ep_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {
+                    "name": "kubernetes",
+                    "namespace": "default",
+                    "managedFields": [{"manager": "kube-apiserver", "fieldsV1": {"f:subsets": {}}}]
+                }
+            }),
+        ));
+        shadow.insert(StoredObject::new(
+            foreign_cm_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "uncreatable-cm",
+                    "namespace": "other-ns",
+                    "managedFields": [{"manager": "unrelated-creator", "fieldsV1": {"f:data": {}}}]
+                }
+            }),
+        ));
+
+        let mut fp = DiscoveredFootprint::default();
+        fp.output_gvrs.insert(node_gvr);
+        fp.output_gvrs.insert(ep_gvr.clone());
+        fp.creatable_output_scopes
+            .insert(ep_gvr, crate::discovery::ResourceScope::Cluster);
+        fp.output_gvrs.insert(dep_gvr.clone());
+        fp.creatable_output_scopes.insert(
+            dep_gvr,
+            crate::discovery::ResourceScope::Namespaces(BTreeSet::from(["apps".into()])),
+        );
+
+        // None of kubelet (timestamp drift + /status), custom-status-writer (/status),
+        // kube-apiserver (reserved), or unrelated-creator (outside creatable scope) are learned!
+        assert!(learn_shadow_field_managers(&seed, &shadow, &fp).is_empty());
+
+        // When the target creates a Deployment inside its creatable scope, only created
+        // non-reserved managers inside creatable scope are learned (preferring created evidence).
+        shadow.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "managedFields": [
+                        {"manager": "manager", "fieldsV1": {"f:spec": {}}},
+                        {"manager": "kube-controller-manager", "subresource": "status", "fieldsV1": {"f:status": {}}}
+                    ]
+                }
+            }),
+        ));
+        assert_eq!(
+            learn_shadow_field_managers(&seed, &shadow, &fp),
+            BTreeSet::from(["manager".to_string()])
         );
     }
 }

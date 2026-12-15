@@ -76,6 +76,10 @@ struct ReconcileCtx<'a> {
     lock_verified_absent: bool,
     prev_snapshot_invalidations: u32,
     prev_observed_managers: Vec<String>,
+    prev_observed_managers_target_uid: Option<String>,
+    prev_observed_managers_target_gen: Option<i64>,
+    active_target_id: Option<(String, i64)>,
+    target_changed: bool,
     prev_has_wildcard_rbac: bool,
     prev_has_unversioned_crd: bool,
 }
@@ -93,6 +97,10 @@ impl<'a> ReconcileCtx<'a> {
         let prev_has_unversioned_crd = prev_status.is_some_and(|s| s.discovery_has_unversioned_crd);
         let prev_observed_managers =
             prev_status.map_or_else(Vec::new, |s| s.observed_field_managers.clone());
+        let prev_observed_managers_target_uid =
+            prev_status.and_then(|s| s.observed_managers_target_uid.clone());
+        let prev_observed_managers_target_gen =
+            prev_status.and_then(|s| s.observed_managers_target_generation);
         let prev_snapshot_invalidations = if same_gen {
             prev_status.map_or(0, |s| s.snapshot_invalidation_count)
         } else {
@@ -118,8 +126,28 @@ impl<'a> ReconcileCtx<'a> {
             lock_verified_absent: false,
             prev_snapshot_invalidations,
             prev_observed_managers,
+            prev_observed_managers_target_uid,
+            prev_observed_managers_target_gen,
+            active_target_id: None,
+            target_changed: false,
             prev_has_wildcard_rbac,
             prev_has_unversioned_crd,
+        }
+    }
+
+    fn reusable_observed_managers(
+        &self,
+        target_st: &TargetWorkloadStatus,
+        target_changed: bool,
+    ) -> &[String] {
+        if !target_changed
+            && !self.prev_observed_managers.is_empty()
+            && self.prev_observed_managers_target_uid.as_deref() == Some(target_st.uid.as_str())
+            && self.prev_observed_managers_target_gen == Some(target_st.generation)
+        {
+            &self.prev_observed_managers
+        } else {
+            &[]
         }
     }
 
@@ -147,6 +175,25 @@ impl<'a> ReconcileCtx<'a> {
         } else {
             self.prev_target_lock.cloned()
         };
+        let carry_managers = !self.target_changed
+            && !self.prev_observed_managers.is_empty()
+            && self.active_target_id.as_ref().is_some_and(|(uid, gen_n)| {
+                self.prev_observed_managers_target_uid.as_deref() == Some(uid.as_str())
+                    && self.prev_observed_managers_target_gen == Some(*gen_n)
+            });
+        let (
+            observed_field_managers,
+            observed_managers_target_uid,
+            observed_managers_target_generation,
+        ) = if carry_managers {
+            (
+                self.prev_observed_managers.clone(),
+                self.prev_observed_managers_target_uid.clone(),
+                self.prev_observed_managers_target_gen,
+            )
+        } else {
+            (Vec::new(), None, None)
+        };
         StatusBuilder {
             ctx: self,
             phase,
@@ -155,7 +202,9 @@ impl<'a> ReconcileCtx<'a> {
             active_assay: None,
             active_target_lock: default_lock,
             snapshot_invalidation_count: self.prev_snapshot_invalidations,
-            observed_field_managers: self.prev_observed_managers.clone(),
+            observed_field_managers,
+            observed_managers_target_uid,
+            observed_managers_target_generation,
             last_assay: self.last_assay(),
             next_assay_at_secs: None,
             last_remediation_at_secs: self.prev_last_rem_at,
@@ -267,6 +316,8 @@ struct StatusBuilder<'a> {
     active_target_lock: Option<ActiveTargetLock>,
     snapshot_invalidation_count: u32,
     observed_field_managers: Vec<String>,
+    observed_managers_target_uid: Option<String>,
+    observed_managers_target_generation: Option<i64>,
     last_assay: Option<AssaySummary>,
     next_assay_at_secs: Option<u64>,
     last_remediation_at_secs: Option<u64>,
@@ -307,7 +358,17 @@ impl<'a> StatusBuilder<'a> {
     }
 
     fn observed_field_managers(mut self, managers: Vec<String>) -> Self {
-        self.observed_field_managers = managers;
+        if managers.is_empty() {
+            self.observed_field_managers = Vec::new();
+            self.observed_managers_target_uid = None;
+            self.observed_managers_target_generation = None;
+        } else {
+            self.observed_field_managers = managers;
+            if let Some((uid, gen_n)) = &self.ctx.active_target_id {
+                self.observed_managers_target_uid = Some(uid.clone());
+                self.observed_managers_target_generation = Some(*gen_n);
+            }
+        }
         self
     }
 
@@ -418,6 +479,8 @@ impl<'a> StatusBuilder<'a> {
             active_target_lock: self.active_target_lock,
             snapshot_invalidation_count: self.snapshot_invalidation_count,
             observed_field_managers: self.observed_field_managers,
+            observed_managers_target_uid: self.observed_managers_target_uid,
+            observed_managers_target_generation: self.observed_managers_target_generation,
             discovery_has_wildcard_rbac: self.has_wildcard_rbac,
             discovery_has_unversioned_crd: self.has_unversioned_crd,
             last_assay: self.last_assay,
@@ -1478,7 +1541,8 @@ struct QuiescentShadowCtx<'a> {
     run_seq: u64,
     prod: ClusterSnapshot,
     shadow_snap: ClusterSnapshot,
-    seed: SanitizedSeed,
+    boot_seed: SanitizedSeed,
+    baseline_seed: SanitizedSeed,
     target_info: ControllerTargetInfo,
     footprint: DiscoveredFootprint,
 }
@@ -1494,12 +1558,13 @@ fn handle_quiescent_shadow(
         run_seq,
         prod,
         shadow_snap,
-        seed,
+        boot_seed,
+        baseline_seed,
         target_info,
         footprint,
     } = q;
 
-    let learned = learn_shadow_field_managers(&seed, &shadow_snap);
+    let learned = learn_shadow_field_managers(&boot_seed, &shadow_snap, &footprint);
     let has_new_confirmed = learned
         .iter()
         .any(|mgr| !footprint.confirmed_field_managers.contains(mgr));
@@ -1509,7 +1574,7 @@ fn handle_quiescent_shadow(
     if has_new_confirmed {
         let refined_seed =
             sanitize_snapshot(&prod, &effective_footprint, &ctx.cupel.spec, ctx.target_ns);
-        if refined_seed != seed {
+        if refined_seed != baseline_seed {
             teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
             let confirmed_list: Vec<String> = effective_footprint
                 .confirmed_field_managers
@@ -1542,7 +1607,7 @@ fn handle_quiescent_shadow(
             run_seq,
             prod: &prod,
             shadow_snap: &shadow_snap,
-            seed: &seed,
+            seed: &boot_seed,
             target_info: &target_info,
             footprint: &effective_footprint,
             observed_managers,
@@ -1664,8 +1729,8 @@ fn poll_active_assay(
             };
             footprint.add_confirmed_managers(&active.confirmed_field_managers);
             let prod = cluster.snapshot_cluster(&footprint, ctx.target_ns)?;
-            let seed = sanitize_snapshot(&prod, &footprint, &ctx.cupel.spec, ctx.target_ns);
-            if seed.digest() != active.snapshot_digest {
+            let current_seed = sanitize_snapshot(&prod, &footprint, &ctx.cupel.spec, ctx.target_ns);
+            if current_seed.digest() != active.snapshot_digest {
                 return invalidate_active_sandbox(
                     ctx,
                     &active.assay_id,
@@ -1676,6 +1741,9 @@ fn poll_active_assay(
                 )
                 .map(Some);
             }
+            let boot_seed = sandboxes
+                .boot_seed(&active.assay_id)
+                .map_or_else(|| current_seed.clone(), |arc| (*arc).clone());
             handle_quiescent_shadow(
                 QuiescentShadowCtx {
                     ctx,
@@ -1683,7 +1751,8 @@ fn poll_active_assay(
                     run_seq,
                     prod,
                     shadow_snap,
-                    seed,
+                    boot_seed,
+                    baseline_seed: current_seed,
                     target_info,
                     footprint,
                 },
@@ -1991,6 +2060,7 @@ pub fn reconcile_cupel(
     let target_changed = ctx
         .prev_target_lock
         .is_some_and(|lock| !lock_matches_spec(lock, &ctx));
+    ctx.target_changed = target_changed;
     if let Some(lock) = ctx.prev_target_lock
         && target_changed
     {
@@ -2015,6 +2085,7 @@ pub fn reconcile_cupel(
         }
         Err(err) => return Err(err),
     };
+    ctx.active_target_id = Some((target_st.uid.clone(), target_st.generation));
 
     // 5. Drive own active fence before handling any external breaker latch.
     if let Some(outcome) = drive_active_fence(&ctx, &target_st, cluster, sandboxes)? {
@@ -2138,11 +2209,9 @@ pub fn reconcile_cupel(
         Ok(pair) => pair,
         Err(early) => return Ok(early),
     };
-    if ctx
-        .prev_status
-        .is_some_and(|s| has_ready_reason(s, &["RefiningFieldManagers"]))
-    {
-        footprint.add_confirmed_managers(&ctx.prev_observed_managers);
+    let reusable_managers = ctx.reusable_observed_managers(&target_st, target_changed);
+    if !reusable_managers.is_empty() {
+        footprint.add_confirmed_managers(reusable_managers);
     }
 
     // 11. Evaluate production quiescence and oscillation/write wars.
@@ -2317,20 +2386,24 @@ pub fn reconcile_cupel(
                     cluster,
                     sandboxes,
                 ),
-                ShadowPollStatus::Quiescent(shadow_snap) => handle_quiescent_shadow(
-                    QuiescentShadowCtx {
-                        ctx: &ctx,
-                        assay_id,
-                        run_seq,
-                        prod,
-                        shadow_snap,
-                        seed: Arc::try_unwrap(seed).unwrap_or_else(|arc| (*arc).clone()),
-                        target_info,
-                        footprint,
-                    },
-                    cluster,
-                    sandboxes,
-                ),
+                ShadowPollStatus::Quiescent(shadow_snap) => {
+                    let seed_val = Arc::try_unwrap(seed).unwrap_or_else(|arc| (*arc).clone());
+                    handle_quiescent_shadow(
+                        QuiescentShadowCtx {
+                            ctx: &ctx,
+                            assay_id,
+                            run_seq,
+                            prod,
+                            shadow_snap,
+                            boot_seed: seed_val.clone(),
+                            baseline_seed: seed_val,
+                            target_info,
+                            footprint,
+                        },
+                        cluster,
+                        sandboxes,
+                    )
+                }
             }
         }
     }
@@ -2444,6 +2517,7 @@ mod tests {
                     ..ControllerTargetInfo::default()
                 },
                 uid: "deploy-uid-1".into(),
+                generation: 1,
                 replicas: 1,
                 fence_drain_pending: false,
                 terminating_replicas: None,
@@ -3792,6 +3866,7 @@ mod tests {
                     ..ControllerTargetInfo::default()
                 },
                 uid: "deploy-uid-case-b".into(),
+                generation: 1,
                 replicas: 1,
                 fence_drain_pending: false,
                 terminating_replicas: None,
@@ -5776,6 +5851,7 @@ mod tests {
                     req.assay_id,
                     cupeler_sandbox::backend::InMemorySandboxEntry {
                         info: info.clone(),
+                        boot_seed: Arc::clone(&req.seed),
                         target_status: ShadowPollStatus::Quiescent(shadow),
                         settling: false,
                     },
@@ -5804,6 +5880,10 @@ mod tests {
             ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
                 self.0.active_sandboxes(cupel_ns, cupel_name)
             }
+
+            fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+                self.0.boot_seed(assay_id)
+            }
         }
 
         let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
@@ -5814,6 +5894,7 @@ mod tests {
 
         let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
         let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+        let helm_cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "web-helm-cm");
         let stale_cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "web-stale-cm");
         let orphan_cm_key = ObjectKey::namespaced(cm_gvr, "apps", "gone-orphan-cm");
         let rs_key = ObjectKey::namespaced(rs_gvr, "apps", "web-dep-rs");
@@ -5897,6 +5978,7 @@ mod tests {
                     ..Default::default()
                 },
                 uid: "myapp-deploy-uid".into(),
+                generation: 1,
                 replicas: 1,
                 fence_drain_pending: false,
                 terminating_replicas: None,
@@ -5925,6 +6007,21 @@ mod tests {
                     "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
                 },
                 "spec": {"replicas": 1}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            helm_cm_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "web-helm-cm",
+                    "namespace": "apps",
+                    "uid": "cm-helm-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "helm", "fieldsV1": {"f:data": {}}}]
+                },
+                "data": {"helm": "keep"}
             }),
         ));
         cluster.objects.insert(StoredObject::new(
@@ -5993,7 +6090,8 @@ mod tests {
         let mut sb = KubebuilderShadowBackend(InMemorySandboxBackend::default());
         reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
 
-        // Pass 1 learns "manager" and triggers 1-pass refinement because Pod co-managed label changed the seed.
+        // Pass 1 learns "manager" and triggers 1-pass refinement because preserving the helm-managed
+        // ConfigMap as an input changes the sanitized seed.
         assert_eq!(
             reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("refine"),
             ReconcileOutcome::RequeueImmediate
@@ -6009,8 +6107,13 @@ mod tests {
             st_refining.observed_field_managers,
             vec!["manager".to_string()]
         );
+        assert_eq!(
+            st_refining.observed_managers_target_uid.as_deref(),
+            Some("myapp-deploy-uid")
+        );
+        assert_eq!(st_refining.observed_managers_target_generation, Some(1));
 
-        // Pass 2 completes with confirmed "manager", no false DiscoveryIncomplete, and catches ONLY the 2 ConfigMaps!
+        // Pass 2 completes with confirmed "manager", preserves helm ConfigMap and Pod, and catches ONLY the 2 ConfigMaps!
         assert_eq!(
             reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("assay"),
             ReconcileOutcome::RequeueAfterSecs(300)
@@ -6024,6 +6127,11 @@ mod tests {
         assert_eq!(st.phase, CupelPhase::Diverged);
         assert!(!st.discovery_has_unversioned_crd);
         assert_eq!(st.observed_field_managers, vec!["manager".to_string()]);
+        assert_eq!(
+            st.observed_managers_target_uid.as_deref(),
+            Some("myapp-deploy-uid")
+        );
+        assert_eq!(st.observed_managers_target_generation, Some(1));
         let summary = st.last_assay.expect("summary");
         let diverged_keys: BTreeSet<ObjectKey> =
             summary.divergences.iter().map(|d| d.key.clone()).collect();
@@ -6436,5 +6544,836 @@ mod tests {
             .status
             .expect("st");
         assert_eq!(st_done.phase, CupelPhase::Converged);
+    }
+
+    #[test]
+    fn shared_kubebuilder_manager_preserves_root_input_spec_and_foreign_operator_configmap_in_remediate()
+     {
+        struct SpecDrivenKubebuilderBackend(InMemorySandboxBackend);
+        impl SandboxBackend for SpecDrivenKubebuilderBackend {
+            fn ensure_sandbox(
+                &mut self,
+                req: SandboxRequest,
+            ) -> Result<
+                cupeler_sandbox::backend::ActiveSandboxInfo,
+                cupeler_sandbox::backend::SandboxError,
+            > {
+                let myapp_key = ObjectKey::namespaced(
+                    GvrSelector::new("example.io", "v1", "myapps"),
+                    "apps",
+                    "platform-app",
+                );
+                let dep_key = ObjectKey::namespaced(
+                    GvrSelector::new("apps", "v1", "deployments"),
+                    "apps",
+                    "platform-app-dep",
+                );
+                let mut shadow = ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                };
+                if let Some(myapp) = req.seed.objects.get(&myapp_key)
+                    && let Some(replicas) =
+                        myapp.raw.pointer("/spec/replicas").and_then(|v| v.as_i64())
+                {
+                    let uid = myapp.uid().unwrap_or("myapp-1");
+                    shadow.insert(StoredObject::new(
+                        dep_key,
+                        json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "platform-app-dep",
+                                "namespace": "apps",
+                                "uid": "shadow-dep-1",
+                                "ownerReferences": [{
+                                    "apiVersion": "example.io/v1",
+                                    "kind": "MyApp",
+                                    "name": "platform-app",
+                                    "uid": uid,
+                                    "controller": true
+                                }],
+                                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}}}]
+                            },
+                            "spec": {"replicas": replicas}
+                        }),
+                    ));
+                }
+                let info = cupeler_sandbox::backend::ActiveSandboxInfo {
+                    assay_id: req.assay_id.clone(),
+                    run_seq: req.run_seq,
+                    sandbox_namespace: req.sandbox_namespace,
+                    cupel_ns: req.cupel_ns,
+                    cupel_name: req.cupel_name,
+                    started_generation: req.started_generation,
+                    target_uid: req.target_uid,
+                    target_generation: req.target_generation,
+                    snapshot_digest: req.snapshot_digest,
+                };
+                self.0.total_provisioned = self.0.total_provisioned.saturating_add(1);
+                self.0.entries.insert(
+                    req.assay_id,
+                    cupeler_sandbox::backend::InMemorySandboxEntry {
+                        info: info.clone(),
+                        boot_seed: Arc::clone(&req.seed),
+                        target_status: ShadowPollStatus::Quiescent(shadow),
+                        settling: false,
+                    },
+                );
+                Ok(info)
+            }
+
+            fn poll_sandbox(
+                &self,
+                assay_id: &str,
+            ) -> Result<ShadowPollStatus, cupeler_sandbox::backend::SandboxError> {
+                self.0.poll_sandbox(assay_id)
+            }
+
+            fn teardown_sandbox(
+                &mut self,
+                assay_id: &str,
+            ) -> Result<(), cupeler_sandbox::backend::SandboxError> {
+                self.0.teardown_sandbox(assay_id)
+            }
+
+            fn active_sandboxes(
+                &self,
+                cupel_ns: &str,
+                cupel_name: &str,
+            ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+                self.0.active_sandboxes(cupel_ns, cupel_name)
+            }
+
+            fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+                self.0.boot_seed(assay_id)
+            }
+        }
+
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "platform-app");
+        let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "platform-app-dep");
+        let other_owner_key = ObjectKey::namespaced(
+            GvrSelector::new("other.io", "v1", "otherapps"),
+            "team-b",
+            "other-app",
+        );
+        let foreign_cm_key = ObjectKey::namespaced(cm_gvr, "team-b", "other-cm");
+
+        let mut cluster = InMemoryCluster::default();
+        let mut cpl = sample_cupel(AssayMode::Remediate);
+        cpl.metadata.namespace = Some("apps".into());
+        cpl.spec.target_ref.name = "myapp-controller-manager".into();
+        cpl.spec.status_strip.clear();
+        cluster.upsert_cupel(cpl);
+        cluster.workloads.insert(
+            ("apps".into(), "myapp-controller-manager".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    deployment_name: "myapp-controller-manager".into(),
+                    namespace: "apps".into(),
+                    service_account: "myapp-controller-manager".into(),
+                    container_name: "manager".into(),
+                    served_versions: BTreeMap::from([(
+                        ("example.io".into(), "myapps".into()),
+                        "v1".into(),
+                    )]),
+                    rbac_rules: vec![
+                        RbacRule {
+                            api_groups: vec!["example.io".into()],
+                            resources: vec!["myapps".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "update".into(),
+                                "patch".into(),
+                            ],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["apps".into()],
+                            resources: vec!["deployments".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "create".into(),
+                                "delete".into(),
+                            ],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["".into()],
+                            resources: vec!["configmaps".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "create".into(),
+                                "patch".into(),
+                                "delete".into(),
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                uid: "myapp-deploy-uid".into(),
+                generation: 1,
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+            },
+        );
+        // Root input created by a platform kubebuilder operator with `"manager"` owning `spec.replicas`.
+        cluster.objects.insert(StoredObject::new(
+            myapp_key,
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "platform-app",
+                    "namespace": "apps",
+                    "uid": "myapp-1",
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}}}]
+                },
+                "spec": {"replicas": 2}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            dep_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "platform-app-dep",
+                    "namespace": "apps",
+                    "uid": "dep-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "platform-app", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {"f:replicas": {}}}}]
+                },
+                "spec": {"replicas": 2}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            other_owner_key,
+            json!({
+                "apiVersion": "other.io/v1",
+                "kind": "OtherApp",
+                "metadata": {"name": "other-app", "namespace": "team-b", "uid": "other-uid-1"}
+            }),
+        ));
+        // Another kubebuilder operator's ConfigMap in team-b written as `"manager"`.
+        cluster.objects.insert(StoredObject::new(
+            foreign_cm_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "other-cm",
+                    "namespace": "team-b",
+                    "uid": "cm-foreign-1",
+                    "ownerReferences": [{"apiVersion": "other.io/v1", "kind": "OtherApp", "name": "other-app", "uid": "other-uid-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:data": {"f:k": {}}}}]
+                },
+                "data": {"k": "v"}
+            }),
+        ));
+
+        let mut sb = SpecDrivenKubebuilderBackend(InMemorySandboxBackend::default());
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("assay"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let st = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st.phase, CupelPhase::Converged);
+        assert_eq!(st.observed_field_managers, vec!["manager".to_string()]);
+        assert!(cluster.objects.get(&dep_key).is_some());
+        assert!(cluster.objects.get(&foreign_cm_key).is_some());
+        assert_eq!(sb.0.total_provisioned, 1);
+    }
+
+    #[test]
+    fn kubelet_heartbeat_during_settling_shadow_is_not_learned_as_target_manager() {
+        struct SettlingShadowBackend(InMemorySandboxBackend);
+        impl SandboxBackend for SettlingShadowBackend {
+            fn ensure_sandbox(
+                &mut self,
+                req: SandboxRequest,
+            ) -> Result<
+                cupeler_sandbox::backend::ActiveSandboxInfo,
+                cupeler_sandbox::backend::SandboxError,
+            > {
+                let myapp_key = ObjectKey::namespaced(
+                    GvrSelector::new("example.io", "v1", "myapps"),
+                    "apps",
+                    "web",
+                );
+                let dep_key = ObjectKey::namespaced(
+                    GvrSelector::new("apps", "v1", "deployments"),
+                    "apps",
+                    "web-dep",
+                );
+                let mut shadow = ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                };
+                if let Some(myapp) = req.seed.objects.get(&myapp_key) {
+                    let uid = myapp.uid().unwrap_or("myapp-1");
+                    shadow.insert(StoredObject::new(
+                        dep_key,
+                        json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "web-dep",
+                                "namespace": "apps",
+                                "uid": "shadow-dep-1",
+                                "ownerReferences": [{
+                                    "apiVersion": "example.io/v1",
+                                    "kind": "MyApp",
+                                    "name": "web",
+                                    "uid": uid,
+                                    "controller": true
+                                }],
+                                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                            },
+                            "spec": {"replicas": 1}
+                        }),
+                    ));
+                }
+                let info = cupeler_sandbox::backend::ActiveSandboxInfo {
+                    assay_id: req.assay_id.clone(),
+                    run_seq: req.run_seq,
+                    sandbox_namespace: req.sandbox_namespace,
+                    cupel_ns: req.cupel_ns,
+                    cupel_name: req.cupel_name,
+                    started_generation: req.started_generation,
+                    target_uid: req.target_uid,
+                    target_generation: req.target_generation,
+                    snapshot_digest: req.snapshot_digest,
+                };
+                self.0.entries.insert(
+                    req.assay_id,
+                    cupeler_sandbox::backend::InMemorySandboxEntry {
+                        info: info.clone(),
+                        boot_seed: Arc::clone(&req.seed),
+                        target_status: ShadowPollStatus::Quiescent(shadow),
+                        settling: true,
+                    },
+                );
+                Ok(info)
+            }
+
+            fn poll_sandbox(
+                &self,
+                assay_id: &str,
+            ) -> Result<ShadowPollStatus, cupeler_sandbox::backend::SandboxError> {
+                self.0.poll_sandbox(assay_id)
+            }
+
+            fn teardown_sandbox(
+                &mut self,
+                assay_id: &str,
+            ) -> Result<(), cupeler_sandbox::backend::SandboxError> {
+                self.0.teardown_sandbox(assay_id)
+            }
+
+            fn active_sandboxes(
+                &self,
+                cupel_ns: &str,
+                cupel_name: &str,
+            ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+                self.0.active_sandboxes(cupel_ns, cupel_name)
+            }
+
+            fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+                self.0.boot_seed(assay_id)
+            }
+        }
+
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let node_gvr = GvrSelector::core("v1", "nodes");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
+        let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+        let node_key = ObjectKey::cluster(node_gvr, "worker-1");
+
+        let mut cluster = InMemoryCluster::default();
+        let mut cpl = sample_cupel(AssayMode::Audit);
+        cpl.metadata.namespace = Some("apps".into());
+        cpl.spec.target_ref.name = "myapp-controller-manager".into();
+        cpl.spec.status_strip.clear();
+        cluster.upsert_cupel(cpl);
+        cluster.workloads.insert(
+            ("apps".into(), "myapp-controller-manager".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    deployment_name: "myapp-controller-manager".into(),
+                    namespace: "apps".into(),
+                    service_account: "myapp-controller-manager".into(),
+                    container_name: "manager".into(),
+                    served_versions: BTreeMap::from([(
+                        ("example.io".into(), "myapps".into()),
+                        "v1".into(),
+                    )]),
+                    rbac_rules: vec![
+                        RbacRule {
+                            api_groups: vec!["example.io".into()],
+                            resources: vec!["myapps".into()],
+                            verbs: vec!["get".into(), "list".into(), "watch".into()],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["apps".into()],
+                            resources: vec!["deployments".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "create".into(),
+                                "delete".into(),
+                            ],
+                            ..Default::default()
+                        },
+                        RbacRule {
+                            api_groups: vec!["".into()],
+                            resources: vec!["nodes".into()],
+                            verbs: vec![
+                                "get".into(),
+                                "list".into(),
+                                "watch".into(),
+                                "patch".into(),
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                uid: "myapp-deploy-uid".into(),
+                generation: 1,
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+            },
+        );
+        cluster.objects.insert(StoredObject::new(
+            myapp_key,
+            json!({"apiVersion": "example.io/v1", "kind": "MyApp", "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1"}}),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "uid": "dep-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            node_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "worker-1",
+                    "uid": "node-1",
+                    "labels": {"kubernetes.io/hostname": "worker-1"},
+                    "managedFields": [
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:00:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:kubernetes.io/hostname": {}}}}
+                        },
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "subresource": "status",
+                            "time": "2026-12-15T00:00:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:status": {"f:conditions": {}}}
+                        }
+                    ]
+                },
+                "status": {"conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-12-15T00:00:00Z"}]}
+            }),
+        ));
+
+        let mut sb = SettlingShadowBackend(InMemorySandboxBackend::default());
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("boot"),
+            ReconcileOutcome::RequeueAfterSecs(7)
+        );
+
+        // Simulate a kubelet heartbeat in live prod while shadow is settling (digest remains equal).
+        cluster.objects.insert(StoredObject::new(
+            node_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {
+                    "name": "worker-1",
+                    "uid": "node-1",
+                    "labels": {"kubernetes.io/hostname": "worker-1"},
+                    "managedFields": [
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:05:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:kubernetes.io/hostname": {}}}}
+                        },
+                        {
+                            "manager": "kubelet",
+                            "operation": "Update",
+                            "apiVersion": "v1",
+                            "subresource": "status",
+                            "time": "2026-12-15T00:05:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:status": {"f:conditions": {}}}
+                        }
+                    ]
+                },
+                "status": {"conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-12-15T00:05:00Z"}]}
+            }),
+        ));
+
+        sb.0.advance_all();
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("finish"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let st = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st.phase, CupelPhase::Converged);
+        assert_eq!(st.observed_field_managers, vec!["manager".to_string()]);
+        assert!(!st.observed_field_managers.contains(&"kubelet".to_string()));
+        assert!(cluster.objects.get(&node_key).is_some());
+    }
+
+    #[test]
+    fn periodic_scheduled_assays_reuse_observed_managers_in_single_sandbox_and_reset_on_new_target_generation()
+     {
+        struct RolloutAwareLabelerShadow {
+            inner: InMemorySandboxBackend,
+            manager_name: String,
+        }
+        impl SandboxBackend for RolloutAwareLabelerShadow {
+            fn ensure_sandbox(
+                &mut self,
+                req: SandboxRequest,
+            ) -> Result<
+                cupeler_sandbox::backend::ActiveSandboxInfo,
+                cupeler_sandbox::backend::SandboxError,
+            > {
+                let myapp_key = ObjectKey::namespaced(
+                    GvrSelector::new("example.io", "v1", "myapps"),
+                    "apps",
+                    "web",
+                );
+                let mut shadow = ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                };
+                if let Some(mut myapp) = shadow.get(&myapp_key).cloned() {
+                    if let Some(meta) = myapp
+                        .raw
+                        .get_mut("metadata")
+                        .and_then(|m| m.as_object_mut())
+                    {
+                        meta.entry("labels")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .expect("labels")
+                            .insert("example.io/reconciled".into(), json!("true"));
+                        let mfs = meta
+                            .entry("managedFields")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .expect("managedFields");
+                        mfs.retain(|e| {
+                            e.get("manager").and_then(|v| v.as_str())
+                                != Some(self.manager_name.as_str())
+                        });
+                        mfs.push(json!({
+                            "manager": self.manager_name,
+                            "operation": "Apply",
+                            "apiVersion": "example.io/v1",
+                            "time": "2026-12-15T00:01:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:example.io/reconciled": {}}}}
+                        }));
+                    }
+                    shadow.insert(myapp);
+                }
+                let info = cupeler_sandbox::backend::ActiveSandboxInfo {
+                    assay_id: req.assay_id.clone(),
+                    run_seq: req.run_seq,
+                    sandbox_namespace: req.sandbox_namespace,
+                    cupel_ns: req.cupel_ns,
+                    cupel_name: req.cupel_name,
+                    started_generation: req.started_generation,
+                    target_uid: req.target_uid,
+                    target_generation: req.target_generation,
+                    snapshot_digest: req.snapshot_digest,
+                };
+                self.inner.total_provisioned = self.inner.total_provisioned.saturating_add(1);
+                self.inner.entries.insert(
+                    req.assay_id,
+                    cupeler_sandbox::backend::InMemorySandboxEntry {
+                        info: info.clone(),
+                        boot_seed: Arc::clone(&req.seed),
+                        target_status: ShadowPollStatus::Quiescent(shadow),
+                        settling: false,
+                    },
+                );
+                Ok(info)
+            }
+
+            fn poll_sandbox(
+                &self,
+                assay_id: &str,
+            ) -> Result<ShadowPollStatus, cupeler_sandbox::backend::SandboxError> {
+                self.inner.poll_sandbox(assay_id)
+            }
+
+            fn teardown_sandbox(
+                &mut self,
+                assay_id: &str,
+            ) -> Result<(), cupeler_sandbox::backend::SandboxError> {
+                self.inner.teardown_sandbox(assay_id)
+            }
+
+            fn active_sandboxes(
+                &self,
+                cupel_ns: &str,
+                cupel_name: &str,
+            ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+                self.inner.active_sandboxes(cupel_ns, cupel_name)
+            }
+
+            fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+                self.inner.boot_seed(assay_id)
+            }
+        }
+
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
+
+        let mut cluster = InMemoryCluster {
+            now_secs: 100,
+            ..Default::default()
+        };
+        let mut cpl = sample_cupel(AssayMode::Audit);
+        cpl.metadata.namespace = Some("apps".into());
+        cpl.spec.target_ref.name = "custom-op-deploy".into();
+        cpl.spec.status_strip.clear();
+        cluster.upsert_cupel(cpl);
+        cluster.workloads.insert(
+            ("apps".into(), "custom-op-deploy".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    deployment_name: "custom-op-deploy".into(),
+                    namespace: "apps".into(),
+                    service_account: "custom-op-sa".into(),
+                    container_name: "op".into(),
+                    served_versions: BTreeMap::from([(
+                        ("example.io".into(), "myapps".into()),
+                        "v1".into(),
+                    )]),
+                    rbac_rules: vec![RbacRule {
+                        api_groups: vec!["example.io".into()],
+                        resources: vec!["myapps".into()],
+                        verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                uid: "deploy-uid-1".into(),
+                generation: 1,
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+            },
+        );
+        cluster.objects.insert(StoredObject::new(
+            myapp_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps",
+                    "uid": "myapp-1",
+                    "labels": {"example.io/reconciled": "true"},
+                    "managedFields": [{
+                        "manager": "myapp-reconciler-v1",
+                        "operation": "Apply",
+                        "apiVersion": "example.io/v1",
+                        "time": "2026-12-15T00:00:00Z",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:metadata": {"f:labels": {"f:example.io/reconciled": {}}}}
+                    }]
+                }
+            }),
+        ));
+
+        let mut sb = RolloutAwareLabelerShadow {
+            inner: InMemorySandboxBackend::default(),
+            manager_name: "myapp-reconciler-v1".into(),
+        };
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+
+        // Initial assay: Pass 1 learns "myapp-reconciler-v1" and triggers 1-pass refinement;
+        // Pass 2 converges cleanly (2 sandboxes total).
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("pass1"),
+            ReconcileOutcome::RequeueImmediate
+        );
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("pass2"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let mut st = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("c")
+            .status
+            .expect("st");
+        assert_eq!(st.phase, CupelPhase::Converged);
+        assert_eq!(st.assay_run_counter, 2);
+        assert_eq!(sb.inner.total_provisioned, 2);
+        assert_eq!(
+            st.observed_field_managers,
+            vec!["myapp-reconciler-v1".to_string()]
+        );
+        assert_eq!(
+            st.observed_managers_target_uid.as_deref(),
+            Some("deploy-uid-1")
+        );
+        assert_eq!(st.observed_managers_target_generation, Some(1));
+
+        // Three consecutive scheduled assays with unchanged target UID & generation each boot
+        // exactly 1 sandbox and increment `assay_run_counter` by 1.
+        for cycle in 1..=3u64 {
+            cluster.now_secs = st.next_assay_at_secs.expect("deadline");
+            assert_eq!(
+                reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("scheduled"),
+                ReconcileOutcome::RequeueAfterSecs(300)
+            );
+            st = cluster
+                .get_cupel("apps", "cpl")
+                .expect("get")
+                .expect("c")
+                .status
+                .expect("st");
+            assert_eq!(st.phase, CupelPhase::Converged);
+            assert_eq!(st.assay_run_counter, 2 + cycle);
+            assert_eq!(
+                sb.inner.total_provisioned,
+                usize::try_from(2 + cycle).expect("u")
+            );
+            assert_eq!(
+                st.observed_field_managers,
+                vec!["myapp-reconciler-v1".to_string()]
+            );
+        }
+
+        // Rolling out a new target image (generation = 2, new field manager "myapp-reconciler-v2")
+        // invalidates cached v1 managers and re-learns cleanly.
+        cluster
+            .workloads
+            .get_mut(&("apps".into(), "custom-op-deploy".into()))
+            .expect("w")
+            .generation = 2;
+        sb.manager_name = "myapp-reconciler-v2".into();
+        cluster.objects.insert(StoredObject::new(
+            myapp_key,
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps",
+                    "uid": "myapp-1",
+                    "labels": {"example.io/reconciled": "true"},
+                    "managedFields": [{
+                        "manager": "myapp-reconciler-v2",
+                        "operation": "Apply",
+                        "apiVersion": "example.io/v1",
+                        "time": "2026-12-15T00:00:00Z",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:metadata": {"f:labels": {"f:example.io/reconciled": {}}}}
+                    }]
+                }
+            }),
+        ));
+        cluster.now_secs = st.next_assay_at_secs.expect("deadline");
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("v2-pass1"),
+            ReconcileOutcome::RequeueImmediate
+        );
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("v2-pass2"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+        let st_v2 = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("c")
+            .status
+            .expect("st");
+        assert_eq!(st_v2.phase, CupelPhase::Converged);
+        assert_eq!(
+            st_v2.observed_field_managers,
+            vec!["myapp-reconciler-v2".to_string()]
+        );
+        assert_eq!(
+            st_v2.observed_managers_target_uid.as_deref(),
+            Some("deploy-uid-1")
+        );
+        assert_eq!(st_v2.observed_managers_target_generation, Some(2));
     }
 }

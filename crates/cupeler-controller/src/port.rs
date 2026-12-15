@@ -338,6 +338,8 @@ pub struct TargetWorkloadState {
     pub info: ControllerTargetInfo,
     /// Stable Kubernetes `metadata.uid` of the target `Deployment`.
     pub uid: String,
+    /// Deployment `metadata.generation` (defaults to `1` when `<= 0`).
+    pub generation: i64,
     /// Current `spec.replicas`.
     pub replicas: i32,
     /// When `true`, at least one terminating pod remains after scaling desired replicas to `0`.
@@ -686,11 +688,12 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<TargetWorkloadStatus, PortError> {
         let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
         let w = self.workload(ns, target_ref)?;
+        let base_gen = w.generation.max(1);
         let (generation, observed_generation, updated_replicas, available_replicas) =
             if w.rollout_pending {
-                (2, 1, 0, 0)
+                (base_gen.saturating_add(1), base_gen, 0, 0)
             } else {
-                (1, 1, w.replicas, w.replicas)
+                (base_gen, base_gen, w.replicas, w.replicas)
             };
         // Kubernetes `DeploymentStatus.replicas` counts *non-terminating* pods only
         // (including surging pods from an older ReplicaSet during rolling updates).
@@ -1208,6 +1211,7 @@ mod tests {
             TargetWorkloadState {
                 info: ControllerTargetInfo::default(),
                 uid: "u1".into(),
+                generation: 1,
                 replicas: 2,
                 fence_drain_pending: false,
                 terminating_replicas: None,
