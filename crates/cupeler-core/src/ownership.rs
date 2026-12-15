@@ -443,11 +443,46 @@ pub fn match_ignore_path<'a>(
         (FieldPathSegment::ListKey(_), FieldPathSegment::Field(_)) => {
             match_ignore_path(&path[1..], ignore_steps)
         }
-        (FieldPathSegment::ListKey(a), FieldPathSegment::ListKey(b)) if a == b => {
+        (FieldPathSegment::ListKey(a), FieldPathSegment::ListKey(b))
+            if b.iter().all(|(k, val)| a.get(k) == Some(val)) =>
+        {
             match_ignore_path(&path[1..], &ignore_steps[1..])
         }
         _ => None,
     }
+}
+
+/// Pre-parsed [`IgnorePathRule`](cupeler_types::IgnorePathRule) reused across
+/// child canonicalization and co-managed field diffing within a single diff pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedIgnorePathRule {
+    /// Optional GVR scope (`None` matches every resource).
+    pub gvr: Option<GvrSelector>,
+    /// Pre-parsed path steps (`Field` and `ListKey` segments).
+    pub steps: Vec<FieldPathSegment>,
+}
+
+impl ParsedIgnorePathRule {
+    /// Returns `true` if this rule applies to `gvr`.
+    #[must_use]
+    pub fn applies_to(&self, gvr: &GvrSelector) -> bool {
+        self.gvr.as_ref().is_none_or(|g| g == gvr)
+    }
+}
+
+/// Pre-parses valid [`IgnorePathRule`](cupeler_types::IgnorePathRule) entries once
+/// per diff pass, dropping empty paths or malformed `k:` selectors.
+#[must_use]
+pub fn parse_ignore_rules(rules: &[cupeler_types::IgnorePathRule]) -> Vec<ParsedIgnorePathRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            parse_ignore_path(&rule.path).map(|steps| ParsedIgnorePathRule {
+                gvr: rule.gvr.clone(),
+                steps,
+            })
+        })
+        .collect()
 }
 
 fn owned_slice_entries(

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use cupeler_types::IgnorePathRule;
 use serde_json::{Map, Value};
 
-use crate::ownership::{parse_ignore_path, remove_ignored_path};
+use crate::ownership::{ParsedIgnorePathRule, parse_ignore_rules, remove_ignored_path};
 use crate::snapshot::StoredObject;
 
 const METADATA_VOLATILE_KEYS: &[&str] = &["resourceVersion", "managedFields", "selfLink"];
@@ -149,12 +149,25 @@ const BUILTIN_CONTROLLER_FINALIZERS: &[&str] = &[
 /// Compares the entire object minus `.status`, resolving recreated owner UIDs
 /// through `owner_uid_map`, removing server-allocated defaults (while preserving
 /// `"None"` on headless Services), stripping built-in/non-target stamped
-/// annotations and finalizers, and honoring user-configured [`IgnorePathRule`]s.
+/// annotations and finalizers, and honoring pre-parsed [`ParsedIgnorePathRule`]s.
 #[must_use]
 pub fn canonicalize_child_object_for_target(
     obj: &StoredObject,
     owner_uid_map: &BTreeMap<String, String>,
     ignore_paths: &[IgnorePathRule],
+    target_managers: Option<&std::collections::BTreeSet<String>>,
+) -> Value {
+    let parsed_rules = parse_ignore_rules(ignore_paths);
+    canonicalize_child_object_with_parsed_rules(obj, owner_uid_map, &parsed_rules, target_managers)
+}
+
+/// Normalizes a provisioned child object using pre-parsed [`ParsedIgnorePathRule`]s
+/// compiled once per diff pass.
+#[must_use]
+pub fn canonicalize_child_object_with_parsed_rules(
+    obj: &StoredObject,
+    owner_uid_map: &BTreeMap<String, String>,
+    ignore_rules: &[ParsedIgnorePathRule],
     target_managers: Option<&std::collections::BTreeSet<String>>,
 ) -> Value {
     let mut raw = obj.raw.clone();
@@ -243,11 +256,9 @@ pub fn canonicalize_child_object_for_target(
         }
     }
 
-    for rule in ignore_paths {
-        if rule.gvr.as_ref().is_none_or(|g| g == &obj.key.gvr)
-            && let Some(steps) = parse_ignore_path(&rule.path)
-        {
-            remove_ignored_path(&mut raw, &steps);
+    for rule in ignore_rules {
+        if rule.applies_to(&obj.key.gvr) {
+            remove_ignored_path(&mut raw, &rule.steps);
         }
     }
 

@@ -4,14 +4,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{CupelSpec, DivergenceKind, ObjectKey, ResourceDivergence};
+use cupeler_types::{CupelSpec, DivergenceKind, GvrSelector, ObjectKey, ResourceDivergence};
 use serde_json::Value;
 
-use crate::canonical::canonicalize_child_object_for_target;
+use crate::canonical::canonicalize_child_object_with_parsed_rules;
 use crate::discovery::DiscoveredFootprint;
 use crate::ownership::{
-    StatusOwnership, get_managed_path, is_noise_gvr, is_protected_identity_path, match_ignore_path,
-    parse_ignore_path, remove_ignored_path,
+    ParsedIgnorePathRule, StatusOwnership, get_managed_path, is_noise_gvr,
+    is_protected_identity_path, match_ignore_path, parse_ignore_rules, remove_ignored_path,
 };
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
@@ -19,12 +19,14 @@ use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
 fn masked_managed_value<'a>(
     obj: Option<&'a StoredObject>,
     path: &[FieldPathSegment],
-    ignore_rules: &[Vec<FieldPathSegment>],
+    gvr: &GvrSelector,
+    ignore_rules: &[ParsedIgnorePathRule],
 ) -> Option<Cow<'a, Value>> {
     let val = obj.and_then(|o| get_managed_path(&o.raw, path))?;
     let mut masked: Option<Value> = None;
     for rule in ignore_rules {
-        if let Some(rem) = match_ignore_path(path, rule)
+        if rule.applies_to(gvr)
+            && let Some(rem) = match_ignore_path(path, &rule.steps)
             && !rem.is_empty()
         {
             let cloned = masked.get_or_insert_with(|| val.clone());
@@ -89,6 +91,7 @@ pub fn diff_observables(
     let status_ownership = StatusOwnership::new(spec, footprint);
     let extra_status_keys = &spec.diff.extra_volatile_status_keys;
     let target_mgrs = (!footprint.target_managers.is_empty()).then_some(&footprint.target_managers);
+    let parsed_ignore_rules = parse_ignore_rules(&spec.diff.ignore_paths);
 
     // 1. Compare provisioned child objects.
     let mut child_keys = BTreeSet::new();
@@ -114,16 +117,16 @@ pub fn diff_observables(
                 mismatched_status_rules: Vec::new(),
             }),
             (Some(p), Some(s)) => {
-                let p_canon = canonicalize_child_object_for_target(
+                let p_canon = canonicalize_child_object_with_parsed_rules(
                     p,
                     &empty_uid_map,
-                    &spec.diff.ignore_paths,
+                    &parsed_ignore_rules,
                     target_mgrs,
                 );
-                let s_canon = canonicalize_child_object_for_target(
+                let s_canon = canonicalize_child_object_with_parsed_rules(
                     s,
                     &shadow_to_prod_uid,
-                    &spec.diff.ignore_paths,
+                    &parsed_ignore_rules,
                     target_mgrs,
                 );
                 if p_canon != s_canon {
@@ -167,22 +170,18 @@ pub fn diff_observables(
                 }
             }
         }
-        let parsed_rules: Vec<Vec<FieldPathSegment>> = spec
-            .diff
-            .ignore_paths
-            .iter()
-            .filter(|rule| rule.gvr.as_ref().is_none_or(|g| g == &key.gvr))
-            .filter_map(|rule| parse_ignore_path(&rule.path))
-            .collect();
+        if paths.is_empty() {
+            continue;
+        }
         paths.retain(|path| {
-            !parsed_rules
-                .iter()
-                .any(|rule| match_ignore_path(path, rule) == Some(&[]))
+            !parsed_ignore_rules.iter().any(|rule| {
+                rule.applies_to(&key.gvr) && match_ignore_path(path, &rule.steps) == Some(&[])
+            })
         });
         if !paths.is_empty()
             && paths.iter().any(|path| {
-                masked_managed_value(prod.get(key), path, &parsed_rules)
-                    != masked_managed_value(shadow.get(key), path, &parsed_rules)
+                masked_managed_value(prod.get(key), path, &key.gvr, &parsed_ignore_rules)
+                    != masked_managed_value(shadow.get(key), path, &key.gvr, &parsed_ignore_rules)
             })
         {
             divergences.push(ResourceDivergence {
@@ -1270,6 +1269,207 @@ mod tests {
         let divs = diff_observables(&prod, &shadow_app_diff, &seed, &footprint, &spec);
         let div_keys: BTreeSet<ObjectKey> = divs.iter().map(|d| d.key.clone()).collect();
         assert_eq!(div_keys, BTreeSet::from([child_pod_key, comanaged_pod_key]));
+        assert!(divs.iter().all(|d| d.kind == DivergenceKind::SpecMismatch));
+    }
+
+    #[test]
+    fn partial_multi_key_service_port_selector_matches_child_and_comanaged_ports_identically() {
+        let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let svc_gvr = GvrSelector::core("v1", "services");
+
+        let myapp_key = ObjectKey::namespaced(myapp_gvr.clone(), "apps", "web");
+        let child_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "child-svc");
+        let comanaged_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "comanaged-svc");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            myapp_key,
+            json!({"apiVersion": "example.io/v1", "kind": "MyApp", "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1"}}),
+        ));
+        prod.insert(StoredObject::new(
+            child_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "csvc-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}]
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 8080},
+                        {"port": 81, "protocol": "TCP", "targetPort": 8081}
+                    ]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            comanaged_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "comanaged-svc",
+                    "namespace": "apps",
+                    "uid": "msvc-1",
+                    "managedFields": [{
+                        "manager": "manager",
+                        "fieldsV1": {
+                            "f:spec": {
+                                "f:ports": {
+                                    ".": {},
+                                    "k:{\"port\":80,\"protocol\":\"TCP\"}": {".": {}, "f:targetPort": {}},
+                                    "k:{\"port\":81,\"protocol\":\"TCP\"}": {".": {}, "f:targetPort": {}}
+                                }
+                            }
+                        }
+                    }]
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 8080},
+                        {"port": 81, "protocol": "TCP", "targetPort": 8081}
+                    ]
+                }
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "myapp-controller".into(),
+            namespace: "apps".into(),
+            service_account: "myapp-controller".into(),
+            container_name: "manager".into(),
+            rbac_rules: vec![
+                crate::discovery::RbacRule {
+                    api_groups: vec!["example.io".into()],
+                    resources: vec!["myapps".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    ..Default::default()
+                },
+                crate::discovery::RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["services".into()],
+                    verbs: vec![
+                        "get".into(),
+                        "list".into(),
+                        "watch".into(),
+                        "create".into(),
+                        "patch".into(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            served_versions: BTreeMap::from([(
+                ("example.io".into(), "myapps".into()),
+                "v1".into(),
+            )]),
+            ..Default::default()
+        };
+
+        let mut spec = base_spec();
+        spec.status_strip.clear();
+        spec.diff.ignore_paths = vec![IgnorePathRule {
+            gvr: Some(svc_gvr),
+            path: vec![
+                "spec".into(),
+                "ports".into(),
+                "k:{\"port\":80}".into(),
+                "targetPort".into(),
+            ],
+        }];
+        let mut footprint = crate::discovery::discover_footprint(&target, &spec);
+        footprint.add_confirmed_managers(["manager"]);
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        assert!(seed.stripped_children.contains(&child_svc_key));
+        assert!(!seed.stripped_children.contains(&comanaged_svc_key));
+
+        // Differing only port 80 targetPort converges on BOTH child and co-managed Services.
+        let mut shadow_port80_diff = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        shadow_port80_diff.insert(StoredObject::new(
+            child_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "shadow-csvc-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}]
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 9090},
+                        {"port": 81, "protocol": "TCP", "targetPort": 8081}
+                    ]
+                }
+            }),
+        ));
+        shadow_port80_diff.insert(StoredObject::new(
+            comanaged_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "comanaged-svc",
+                    "namespace": "apps",
+                    "uid": "msvc-1"
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 9090},
+                        {"port": 81, "protocol": "TCP", "targetPort": 8081}
+                    ]
+                }
+            }),
+        ));
+        assert!(diff_observables(&prod, &shadow_port80_diff, &seed, &footprint, &spec).is_empty());
+
+        // Port 81 control drift remains visible on BOTH Services.
+        let mut shadow_port81_diff = shadow_port80_diff;
+        shadow_port81_diff.insert(StoredObject::new(
+            child_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "shadow-csvc-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "MyApp", "name": "web", "uid": "myapp-1", "controller": true}]
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 9090},
+                        {"port": 81, "protocol": "TCP", "targetPort": 9091}
+                    ]
+                }
+            }),
+        ));
+        shadow_port81_diff.insert(StoredObject::new(
+            comanaged_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "comanaged-svc",
+                    "namespace": "apps",
+                    "uid": "msvc-1"
+                },
+                "spec": {
+                    "ports": [
+                        {"port": 80, "protocol": "TCP", "targetPort": 9090},
+                        {"port": 81, "protocol": "TCP", "targetPort": 9091}
+                    ]
+                }
+            }),
+        ));
+        let divs = diff_observables(&prod, &shadow_port81_diff, &seed, &footprint, &spec);
+        let div_keys: BTreeSet<ObjectKey> = divs.iter().map(|d| d.key.clone()).collect();
+        assert_eq!(div_keys, BTreeSet::from([child_svc_key, comanaged_svc_key]));
         assert!(divs.iter().all(|d| d.kind == DivergenceKind::SpecMismatch));
     }
 }
