@@ -3,13 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{ChildSelector, CupelSpec, GvrSelector, StatusStripKind, StatusStripRule};
+use cupeler_types::{
+    ChildSelector, CupelSpec, GvrSelector, ObjectKey, StatusStripKind, StatusStripRule,
+};
 use serde_json::Value;
 
 use crate::canonical::canonicalize_status;
 use crate::discovery::{DiscoveredFootprint, is_reserved_system_manager};
 use crate::sanitize::{SanitizedSeed, apply_status_strip_rule};
-use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
+use crate::snapshot::{
+    ClusterSnapshot, FieldPathSegment, StoredObject, extract_non_status_entry_paths,
+};
 
 /// Returns the canonical `coordination.k8s.io/v1` `leases` [`GvrSelector`].
 #[must_use]
@@ -246,20 +250,77 @@ fn collect_object_non_status_managers(obj: &StoredObject, out: &mut BTreeSet<Str
     }
 }
 
-/// Learns SSA/REST field manager names written by the shadow operator inside
-/// the scratch sandbox by comparing `shadow` against the exact boot-time `boot_seed`,
-/// ignoring `time` and `subresource: "status"` entries for untouched objects while
-/// still detecting strictly newer shadow writes (`shadow_time > seed_time`), rejecting
-/// reserved control-plane/apiserver managers, scoping to `footprint`, and preferring
-/// objects newly created inside `footprint.allows_create`.
+/// Observed non-status write evidence produced by the shadow operator inside
+/// the scratch sandbox relative to the exact boot-time [`SanitizedSeed`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShadowWriteEvidence {
+    /// Non-reserved managers that created new objects inside `footprint.allows_create`.
+    pub created_managers: BTreeSet<String>,
+    /// Non-reserved managers whose non-status `managedFields` entries or owned
+    /// field values changed on surviving objects inside `footprint.allows_output`.
+    pub mutated_managers: BTreeSet<String>,
+    /// Object-local non-status field paths mutated inside `footprint.allows_output`
+    /// by any non-reserved writer (even when another manager created child objects),
+    /// keeping patch writers scoped to observed paths rather than cluster-wide ownership.
+    pub changed_comanaged_paths: BTreeMap<ObjectKey, BTreeSet<Vec<FieldPathSegment>>>,
+}
+
+impl ShadowWriteEvidence {
+    /// Returns the confirmed field-manager set used for child classification and
+    /// `status.observedFieldManagers` (preferring creation evidence inside
+    /// `footprint.allows_create`, falling back to surviving-object mutation writers).
+    #[must_use]
+    pub fn confirmed_managers(&self) -> BTreeSet<String> {
+        if !self.created_managers.is_empty() {
+            self.created_managers.clone()
+        } else {
+            self.mutated_managers.clone()
+        }
+    }
+}
+
+fn shadow_entry_is_shrunk_subset_without_time_advance(
+    seed_bucket: &[&Value],
+    shadow_entry: &Value,
+    shadow_paths: &[Vec<FieldPathSegment>],
+) -> bool {
+    let shadow_time = shadow_entry.get("time").and_then(Value::as_str);
+    seed_bucket.iter().any(|seed_entry| {
+        if seed_entry.get("fieldsType") != shadow_entry.get("fieldsType") {
+            return false;
+        }
+        let time_not_newer = match (seed_entry.get("time").and_then(Value::as_str), shadow_time) {
+            (Some(st), Some(sht)) => sht <= st,
+            (None, None) => true,
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !time_not_newer {
+            return false;
+        }
+        let seed_paths: BTreeSet<Vec<FieldPathSegment>> =
+            extract_non_status_entry_paths(seed_entry)
+                .into_iter()
+                .collect();
+        shadow_paths.iter().all(|p| seed_paths.contains(p))
+    })
+}
+
+/// Observes non-status writes made by the shadow operator inside the scratch
+/// sandbox relative to the exact boot-time `boot_seed`.
+///
+/// Creation managers (`footprint.allows_create`) are kept separate from
+/// surviving-object mutation writers (`footprint.allows_output`), while concrete
+/// mutated `(ObjectKey, path)` pairs from all in-scope non-reserved writers are
+/// captured locally in [`ShadowWriteEvidence::changed_comanaged_paths`] so
+/// multi-manager operators (e.g., separate create and SSA patch managers) are
+/// diffed accurately without granting patch writers cluster-wide ownership.
 #[must_use]
-pub fn learn_shadow_field_managers(
+pub fn observe_shadow_writes(
     boot_seed: &SanitizedSeed,
     shadow: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
-) -> BTreeSet<String> {
-    let mut created_managers = BTreeSet::new();
-    let mut mutated_managers = BTreeSet::new();
+) -> ShadowWriteEvidence {
+    let mut evidence = ShadowWriteEvidence::default();
 
     for (key, shadow_obj) in &shadow.objects {
         if is_noise_gvr(&key.gvr) || is_namespace_gvr(&key.gvr) {
@@ -267,12 +328,12 @@ pub fn learn_shadow_field_managers(
         }
         let Some(seed_obj) = boot_seed.objects.get(key) else {
             if footprint.allows_create(key) {
-                collect_object_non_status_managers(shadow_obj, &mut created_managers);
+                collect_object_non_status_managers(shadow_obj, &mut evidence.created_managers);
             }
             continue;
         };
 
-        if !footprint.allows_output(key) {
+        if !footprint.allows_output(key) || seed_obj.raw == shadow_obj.raw {
             continue;
         }
 
@@ -287,19 +348,13 @@ pub fn learn_shadow_field_managers(
             .pointer("/metadata/managedFields")
             .and_then(Value::as_array)
             .unwrap_or(&empty);
-        if shadow_entries.is_empty() {
-            continue;
-        }
 
         let mut seed_index: Option<BTreeMap<ManagedFieldIdentity<'_>, Vec<&Value>>> = None;
         for entry in shadow_entries {
             let Some(id) = managed_field_identity(entry) else {
                 continue;
             };
-            if id.subresource == Some("status")
-                || is_reserved_system_manager(id.manager)
-                || mutated_managers.contains(id.manager)
-            {
+            if id.subresource == Some("status") || is_reserved_system_manager(id.manager) {
                 continue;
             }
             let index = seed_index.get_or_insert_with(|| {
@@ -313,22 +368,82 @@ pub fn learn_shadow_field_managers(
                 }
                 by_id
             });
-            let unchanged = index.get(&id).is_some_and(|bucket| {
-                bucket
-                    .iter()
-                    .any(|seed_entry| entries_match_against_boot_seed(seed_entry, entry))
-            });
-            if !unchanged {
-                mutated_managers.insert(id.manager.to_string());
+            let seed_bucket = index.get(&id).map_or(&[][..], Vec::as_slice);
+            let meta_unchanged = seed_bucket
+                .iter()
+                .any(|seed_entry| entries_match_against_boot_seed(seed_entry, entry));
+
+            let entry_paths = extract_non_status_entry_paths(entry);
+            let mut value_changed = false;
+            for path in &entry_paths {
+                if is_protected_identity_path(path) {
+                    continue;
+                }
+                if get_managed_path(&seed_obj.raw, path) != get_managed_path(&shadow_obj.raw, path)
+                {
+                    evidence
+                        .changed_comanaged_paths
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(path.clone());
+                    value_changed = true;
+                }
+            }
+
+            if value_changed
+                || (!meta_unchanged
+                    && !shadow_entry_is_shrunk_subset_without_time_advance(
+                        seed_bucket,
+                        entry,
+                        &entry_paths,
+                    ))
+            {
+                evidence.mutated_managers.insert(id.manager.to_string());
+            }
+        }
+
+        // Also capture fields owned by a non-reserved manager in `boot_seed`
+        // that were deleted/pruned in `shadow` (removing or shrinking that entry).
+        for seed_entry in seed_entries {
+            let Some(id) = managed_field_identity(seed_entry) else {
+                continue;
+            };
+            if id.subresource == Some("status") || is_reserved_system_manager(id.manager) {
+                continue;
+            }
+            for path in extract_non_status_entry_paths(seed_entry) {
+                if is_protected_identity_path(&path) {
+                    continue;
+                }
+                if get_managed_path(&seed_obj.raw, &path)
+                    != get_managed_path(&shadow_obj.raw, &path)
+                {
+                    evidence
+                        .changed_comanaged_paths
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(path);
+                }
             }
         }
     }
 
-    if !created_managers.is_empty() {
-        created_managers
-    } else {
-        mutated_managers
-    }
+    evidence
+}
+
+/// Learns SSA/REST field manager names written by the shadow operator inside
+/// the scratch sandbox by comparing `shadow` against the exact boot-time `boot_seed`,
+/// ignoring `time` and `subresource: "status"` entries for untouched objects while
+/// still detecting strictly newer shadow writes (`shadow_time > seed_time`), rejecting
+/// reserved control-plane/apiserver managers, scoping to `footprint`, and preferring
+/// objects newly created inside `footprint.allows_create`.
+#[must_use]
+pub fn learn_shadow_field_managers(
+    boot_seed: &SanitizedSeed,
+    shadow: &ClusterSnapshot,
+    footprint: &DiscoveredFootprint,
+) -> BTreeSet<String> {
+    observe_shadow_writes(boot_seed, shadow, footprint).confirmed_managers()
 }
 
 /// Determines whether `obj` is a target-provisioned child resource, requiring
@@ -968,6 +1083,191 @@ mod tests {
         assert_eq!(
             learn_shadow_field_managers(&seed, &shadow, &fp),
             BTreeSet::from(["manager".to_string()])
+        );
+    }
+
+    #[test]
+    fn observe_shadow_writes_keeps_comanaged_path_evidence_alongside_separate_creator_manager() {
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let child_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "child-svc");
+        let shared_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "shared-svc");
+        let deleted_field_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "pruned-svc");
+        let untouched_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "untouched-svc");
+
+        let mut seed = SanitizedSeed::default();
+        seed.objects.insert(
+            shared_svc_key.clone(),
+            StoredObject::new(
+                shared_svc_key.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "shared-svc",
+                        "namespace": "apps",
+                        "labels": {"existing": "keep", "synced": "old"},
+                        "managedFields": [{
+                            "manager": "kubectl-apply",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:00:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:existing": {}, "f:synced": {}}}}
+                        }]
+                    }
+                }),
+            ),
+        );
+        seed.objects.insert(
+            deleted_field_svc_key.clone(),
+            StoredObject::new(
+                deleted_field_svc_key.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "pruned-svc",
+                        "namespace": "apps",
+                        "labels": {"legacy": "remove-me"},
+                        "managedFields": [{
+                            "manager": "label-patcher",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:legacy": {}}}}
+                        }]
+                    }
+                }),
+            ),
+        );
+        seed.objects.insert(
+            untouched_svc_key.clone(),
+            StoredObject::new(
+                untouched_svc_key.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "untouched-svc",
+                        "namespace": "apps",
+                        "labels": {"other": "stay"},
+                        "managedFields": [{
+                            "manager": "label-patcher",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:other": {}}}}
+                        }]
+                    }
+                }),
+            ),
+        );
+
+        let mut shadow = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        // `svc-creator` creates child Service.
+        shadow.insert(StoredObject::new(
+            child_svc_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "managedFields": [{
+                        "manager": "svc-creator",
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:spec": {"f:type": {}}}
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        // `label-patcher` takes over `synced` on `shared-svc`, shrinking `kubectl-apply` to `existing`.
+        shadow.insert(StoredObject::new(
+            shared_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "shared-svc",
+                    "namespace": "apps",
+                    "labels": {"existing": "keep", "synced": "true"},
+                    "managedFields": [
+                        {
+                            "manager": "kubectl-apply",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:00:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:existing": {}}}}
+                        },
+                        {
+                            "manager": "label-patcher",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "time": "2026-12-15T00:01:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:metadata": {"f:labels": {"f:synced": {}}}}
+                        }
+                    ]
+                }
+            }),
+        ));
+        // `pruned-svc` has `legacy` removed and its `label-patcher` entry dropped.
+        shadow.insert(StoredObject::new(
+            deleted_field_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "pruned-svc",
+                    "namespace": "apps"
+                }
+            }),
+        ));
+
+        let mut fp = DiscoveredFootprint::default();
+        fp.output_gvrs.insert(svc_gvr.clone());
+        fp.creatable_output_scopes
+            .insert(svc_gvr, crate::discovery::ResourceScope::Cluster);
+
+        let evidence = observe_shadow_writes(&seed, &shadow, &fp);
+        // Creation evidence stays clean for child classification (`svc-creator` only).
+        assert_eq!(
+            evidence.confirmed_managers(),
+            BTreeSet::from(["svc-creator".to_string()])
+        );
+        // `kubectl-apply` was only shrunk by takeover and must NOT appear in `mutated_managers`.
+        assert_eq!(
+            evidence.mutated_managers,
+            BTreeSet::from(["label-patcher".to_string()])
+        );
+        // Object-local path evidence captures both the patched label and the deleted label,
+        // without touching `untouched-svc`!
+        assert_eq!(
+            evidence.changed_comanaged_paths.get(&shared_svc_key),
+            Some(&BTreeSet::from([vec![
+                FieldPathSegment::field("metadata"),
+                FieldPathSegment::field("labels"),
+                FieldPathSegment::field("synced"),
+            ]]))
+        );
+        assert_eq!(
+            evidence.changed_comanaged_paths.get(&deleted_field_svc_key),
+            Some(&BTreeSet::from([vec![
+                FieldPathSegment::field("metadata"),
+                FieldPathSegment::field("labels"),
+                FieldPathSegment::field("legacy"),
+            ]]))
+        );
+        assert!(
+            !evidence
+                .changed_comanaged_paths
+                .contains_key(&untouched_svc_key)
         );
     }
 }

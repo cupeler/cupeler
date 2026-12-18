@@ -6,24 +6,25 @@
 //! `cupeler.org/fenced-by` / `cupeler.org/circuit-broken` annotations on the
 //! target workload), so mid-flight controller restarts recover deterministically.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use cupeler_core::diff::diff_observables;
+use cupeler_core::diff::diff_observables_with_shadow_writes;
 use cupeler_core::discovery::{
     ControllerTargetInfo, DiscoveredFootprint, discover_footprint, validate_discovery_rbac,
 };
-use cupeler_core::ownership::learn_shadow_field_managers;
+use cupeler_core::ownership::observe_shadow_writes;
 use cupeler_core::quiescence::{QuiescenceVerdict, evaluate_quiescence};
 use cupeler_core::remediate::{
     RemediationStep, plan_divergence_remediation, plan_oscillation_remediation,
 };
 use cupeler_core::sanitize::{SanitizedSeed, sanitize_snapshot};
-use cupeler_core::snapshot::ClusterSnapshot;
+use cupeler_core::snapshot::{ClusterSnapshot, FieldPathSegment};
 use cupeler_sandbox::backend::{SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus};
 use cupeler_types::{
     ActiveAssayStatus, ActiveTargetLock, AssayMode, AssaySummary, AssayVerdict, Cupel,
-    CupelCondition, CupelPhase, CupelSpec, CupelStatus, DriftClass, RemediationActionKind,
-    ResourceDivergence, TargetRef,
+    CupelCondition, CupelPhase, CupelSpec, CupelStatus, DriftClass, ObjectKey,
+    RemediationActionKind, ResourceDivergence, TargetRef,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
@@ -1144,6 +1145,7 @@ struct QuiescentAssayData<'a> {
     target_info: &'a ControllerTargetInfo,
     footprint: &'a DiscoveredFootprint,
     observed_managers: Vec<String>,
+    shadow_changed_paths: &'a BTreeMap<ObjectKey, BTreeSet<Vec<FieldPathSegment>>>,
 }
 
 fn find_unauthorized_scrub_step(
@@ -1192,12 +1194,13 @@ fn finish_quiescent_assay(
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    let divergences = diff_observables(
+    let divergences = diff_observables_with_shadow_writes(
         data.prod,
         data.shadow_snap,
         data.seed,
         data.footprint,
         &ctx.cupel.spec,
+        data.shadow_changed_paths,
     );
     if divergences.is_empty() {
         let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
@@ -1535,20 +1538,20 @@ fn invalidate_active_sandbox(
     Ok(ReconcileOutcome::RequeueImmediate)
 }
 
-struct QuiescentShadowCtx<'a> {
+struct QuiescentShadowCtx<'a, 's> {
     ctx: &'a ReconcileCtx<'a>,
     assay_id: String,
     run_seq: u64,
     prod: ClusterSnapshot,
     shadow_snap: ClusterSnapshot,
-    boot_seed: SanitizedSeed,
-    baseline_seed: SanitizedSeed,
+    boot_seed: &'s SanitizedSeed,
+    baseline_seed: &'s SanitizedSeed,
     target_info: ControllerTargetInfo,
     footprint: DiscoveredFootprint,
 }
 
 fn handle_quiescent_shadow(
-    q: QuiescentShadowCtx<'_>,
+    q: QuiescentShadowCtx<'_, '_>,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
@@ -1564,7 +1567,8 @@ fn handle_quiescent_shadow(
         footprint,
     } = q;
 
-    let learned = learn_shadow_field_managers(&boot_seed, &shadow_snap, &footprint);
+    let evidence = observe_shadow_writes(boot_seed, &shadow_snap, &footprint);
+    let learned = evidence.confirmed_managers();
     let has_new_confirmed = learned
         .iter()
         .any(|mgr| !footprint.confirmed_field_managers.contains(mgr));
@@ -1574,7 +1578,7 @@ fn handle_quiescent_shadow(
     if has_new_confirmed {
         let refined_seed =
             sanitize_snapshot(&prod, &effective_footprint, &ctx.cupel.spec, ctx.target_ns);
-        if refined_seed != baseline_seed {
+        if &refined_seed != baseline_seed {
             teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
             let confirmed_list: Vec<String> = effective_footprint
                 .confirmed_field_managers
@@ -1607,10 +1611,11 @@ fn handle_quiescent_shadow(
             run_seq,
             prod: &prod,
             shadow_snap: &shadow_snap,
-            seed: &boot_seed,
+            seed: boot_seed,
             target_info: &target_info,
             footprint: &effective_footprint,
             observed_managers,
+            shadow_changed_paths: &evidence.changed_comanaged_paths,
         },
         cluster,
         sandboxes,
@@ -1741,9 +1746,8 @@ fn poll_active_assay(
                 )
                 .map(Some);
             }
-            let boot_seed = sandboxes
-                .boot_seed(&active.assay_id)
-                .map_or_else(|| current_seed.clone(), |arc| (*arc).clone());
+            let boot_seed_arc = sandboxes.boot_seed(&active.assay_id);
+            let boot_seed = boot_seed_arc.as_deref().unwrap_or(&current_seed);
             handle_quiescent_shadow(
                 QuiescentShadowCtx {
                     ctx,
@@ -1752,7 +1756,7 @@ fn poll_active_assay(
                     prod,
                     shadow_snap,
                     boot_seed,
-                    baseline_seed: current_seed,
+                    baseline_seed: &current_seed,
                     target_info,
                     footprint,
                 },
@@ -2386,24 +2390,21 @@ pub fn reconcile_cupel(
                     cluster,
                     sandboxes,
                 ),
-                ShadowPollStatus::Quiescent(shadow_snap) => {
-                    let seed_val = Arc::try_unwrap(seed).unwrap_or_else(|arc| (*arc).clone());
-                    handle_quiescent_shadow(
-                        QuiescentShadowCtx {
-                            ctx: &ctx,
-                            assay_id,
-                            run_seq,
-                            prod,
-                            shadow_snap,
-                            boot_seed: seed_val.clone(),
-                            baseline_seed: seed_val,
-                            target_info,
-                            footprint,
-                        },
-                        cluster,
-                        sandboxes,
-                    )
-                }
+                ShadowPollStatus::Quiescent(shadow_snap) => handle_quiescent_shadow(
+                    QuiescentShadowCtx {
+                        ctx: &ctx,
+                        assay_id,
+                        run_seq,
+                        prod,
+                        shadow_snap,
+                        boot_seed: seed.as_ref(),
+                        baseline_seed: seed.as_ref(),
+                        target_info,
+                        footprint,
+                    },
+                    cluster,
+                    sandboxes,
+                ),
             }
         }
     }
@@ -7375,5 +7376,268 @@ mod tests {
             Some("deploy-uid-1")
         );
         assert_eq!(st_v2.observed_managers_target_generation, Some(2));
+    }
+
+    #[test]
+    fn separate_creator_and_patcher_managers_detect_comanaged_drift_without_global_ownership() {
+        struct DualManagerShadowBackend(InMemorySandboxBackend);
+        impl SandboxBackend for DualManagerShadowBackend {
+            fn ensure_sandbox(
+                &mut self,
+                req: SandboxRequest,
+            ) -> Result<
+                cupeler_sandbox::backend::ActiveSandboxInfo,
+                cupeler_sandbox::backend::SandboxError,
+            > {
+                let svc_gvr = GvrSelector::core("v1", "services");
+                let child_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "child-svc");
+                let shared_svc_key = ObjectKey::namespaced(svc_gvr, "apps", "shared-svc");
+
+                let mut shadow = ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                };
+                // Recreate selector-matched child Service identically as `svc-creator`.
+                shadow.insert(StoredObject::new(
+                    child_svc_key,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {
+                            "name": "child-svc",
+                            "namespace": "apps",
+                            "uid": "shadow-child-1",
+                            "labels": {"managed-by": "dual-op"},
+                            "managedFields": [{
+                                "manager": "svc-creator",
+                                "operation": "Apply",
+                                "apiVersion": "v1",
+                                "fieldsType": "FieldsV1",
+                                "fieldsV1": {"f:spec": {"f:type": {}}}
+                            }]
+                        },
+                        "spec": {"type": "ClusterIP"}
+                    }),
+                ));
+                // Patch `metadata.labels.synced = "true"` onto `shared-svc` via SSA as `label-patcher`.
+                if let Some(mut shared) = shadow.get(&shared_svc_key).cloned() {
+                    if let Some(meta) = shared
+                        .raw
+                        .get_mut("metadata")
+                        .and_then(|m| m.as_object_mut())
+                    {
+                        meta.entry("labels")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .expect("labels")
+                            .insert("synced".into(), json!("true"));
+                        meta.entry("managedFields")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .expect("managedFields")
+                            .push(json!({
+                                "manager": "label-patcher",
+                                "operation": "Apply",
+                                "apiVersion": "v1",
+                                "fieldsType": "FieldsV1",
+                                "fieldsV1": {"f:metadata": {"f:labels": {"f:synced": {}}}}
+                            }));
+                    }
+                    shadow.insert(shared);
+                }
+
+                let info = cupeler_sandbox::backend::ActiveSandboxInfo {
+                    assay_id: req.assay_id.clone(),
+                    run_seq: req.run_seq,
+                    sandbox_namespace: req.sandbox_namespace,
+                    cupel_ns: req.cupel_ns,
+                    cupel_name: req.cupel_name,
+                    started_generation: req.started_generation,
+                    target_uid: req.target_uid,
+                    target_generation: req.target_generation,
+                    snapshot_digest: req.snapshot_digest,
+                };
+                self.0.total_provisioned = self.0.total_provisioned.saturating_add(1);
+                self.0.entries.insert(
+                    req.assay_id,
+                    cupeler_sandbox::backend::InMemorySandboxEntry {
+                        info: info.clone(),
+                        boot_seed: Arc::clone(&req.seed),
+                        target_status: ShadowPollStatus::Quiescent(shadow),
+                        settling: self.0.start_settling,
+                    },
+                );
+                Ok(info)
+            }
+
+            fn poll_sandbox(
+                &self,
+                assay_id: &str,
+            ) -> Result<ShadowPollStatus, cupeler_sandbox::backend::SandboxError> {
+                self.0.poll_sandbox(assay_id)
+            }
+
+            fn teardown_sandbox(
+                &mut self,
+                assay_id: &str,
+            ) -> Result<(), cupeler_sandbox::backend::SandboxError> {
+                self.0.teardown_sandbox(assay_id)
+            }
+
+            fn active_sandboxes(
+                &self,
+                cupel_ns: &str,
+                cupel_name: &str,
+            ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+                self.0.active_sandboxes(cupel_ns, cupel_name)
+            }
+
+            fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+                self.0.boot_seed(assay_id)
+            }
+        }
+
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let child_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "child-svc");
+        let shared_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "shared-svc");
+        let foreign_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "foreign-svc");
+
+        let mut cluster = InMemoryCluster::default();
+        let mut cpl = sample_cupel(AssayMode::Audit);
+        cpl.metadata.namespace = Some("apps".into());
+        cpl.spec.target_ref.name = "dual-op-controller".into();
+        cpl.spec.status_strip.clear();
+        cpl.spec.discovery.extra_child_selectors = vec![ChildSelector {
+            gvr: svc_gvr,
+            namespace: Some("apps".into()),
+            match_labels: BTreeMap::from([("managed-by".into(), "dual-op".into())]),
+        }];
+        cluster.upsert_cupel(cpl);
+        cluster.workloads.insert(
+            ("apps".into(), "dual-op-controller".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    deployment_name: "dual-op-controller".into(),
+                    namespace: "apps".into(),
+                    service_account: "dual-op-sa".into(),
+                    container_name: "manager".into(),
+                    rbac_rules: vec![RbacRule {
+                        api_groups: vec!["".into()],
+                        resources: vec!["services".into()],
+                        verbs: vec![
+                            "get".into(),
+                            "list".into(),
+                            "watch".into(),
+                            "create".into(),
+                            "patch".into(),
+                            "delete".into(),
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                uid: "dual-op-uid".into(),
+                generation: 1,
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+            },
+        );
+        cluster.objects.insert(StoredObject::new(
+            child_svc_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "prod-child-1",
+                    "labels": {"managed-by": "dual-op"},
+                    "managedFields": [{
+                        "manager": "svc-creator",
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:spec": {"f:type": {}}}
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        cluster.objects.insert(StoredObject::new(
+            shared_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "shared-svc",
+                    "namespace": "apps",
+                    "uid": "prod-shared-1",
+                    "labels": {"app": "shared"}
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        // Unrelated Service carrying `label-patcher` in prod that the shadow never touches:
+        // keeping patcher evidence object-local avoids stripping or flagging this Service.
+        cluster.objects.insert(StoredObject::new(
+            foreign_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "foreign-svc",
+                    "namespace": "apps",
+                    "uid": "prod-foreign-1",
+                    "labels": {"foreign": "keep"},
+                    "managedFields": [{
+                        "manager": "label-patcher",
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:metadata": {"f:labels": {"f:foreign": {}}}}
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+
+        let mut sb = DualManagerShadowBackend(InMemorySandboxBackend {
+            start_settling: true,
+            ..Default::default()
+        });
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("boot"),
+            ReconcileOutcome::RequeueAfterSecs(7)
+        );
+        sb.0.advance_all();
+        assert_eq!(
+            reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("finish"),
+            ReconcileOutcome::RequeueAfterSecs(300)
+        );
+
+        let st = cluster
+            .get_cupel("apps", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st");
+        assert_eq!(st.phase, CupelPhase::Diverged);
+        // Creation evidence stays scoped to `svc-creator` (not granting `label-patcher` cluster-wide ownership).
+        assert_eq!(st.observed_field_managers, vec!["svc-creator".to_string()]);
+        let summary = st.last_assay.expect("summary");
+        assert_eq!(summary.divergences.len(), 1);
+        assert_eq!(summary.divergences[0].key, shared_svc_key);
+        assert_eq!(
+            summary.divergences[0].kind,
+            cupeler_types::DivergenceKind::SpecMismatch
+        );
+        assert_ne!(summary.divergences[0].key, foreign_svc_key);
     }
 }

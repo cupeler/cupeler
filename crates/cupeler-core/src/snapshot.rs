@@ -288,20 +288,15 @@ impl StoredObject {
             return out;
         };
         for entry in entries {
-            if entry.get("subresource").and_then(Value::as_str) == Some("status") {
-                continue;
-            }
             let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
                 continue;
             };
             if mgr.is_empty() {
                 continue;
             }
-            let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
-                continue;
-            };
-            let mut prefix = Vec::new();
-            collect_non_status_segments(&mut prefix, fields, mgr, 0, &mut out);
+            for path in extract_non_status_entry_paths(entry) {
+                out.push((mgr.to_string(), path));
+            }
         }
         out
     }
@@ -380,12 +375,24 @@ fn collect_fields_v1(
     }
 }
 
-fn collect_non_status_segments(
+pub(crate) fn extract_non_status_entry_paths(entry: &Value) -> Vec<Vec<FieldPathSegment>> {
+    let mut out = Vec::new();
+    if entry.get("subresource").and_then(Value::as_str) == Some("status") {
+        return out;
+    }
+    let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
+        return out;
+    };
+    let mut prefix = Vec::new();
+    collect_non_status_paths(&mut prefix, fields, 0, &mut out);
+    out
+}
+
+fn collect_non_status_paths(
     prefix: &mut Vec<FieldPathSegment>,
     map: &serde_json::Map<String, Value>,
-    mgr: &str,
     depth: usize,
-    out: &mut Vec<(String, Vec<FieldPathSegment>)>,
+    out: &mut Vec<Vec<FieldPathSegment>>,
 ) {
     for (k, v) in map {
         if k == "." {
@@ -403,10 +410,10 @@ fn collect_non_status_segments(
             .is_some_and(|sub| sub.keys().any(|ck| ck != "."));
         if has_child_selectors {
             if let Some(sub) = v.as_object() {
-                collect_non_status_segments(prefix, sub, mgr, depth + 1, out);
+                collect_non_status_paths(prefix, sub, depth + 1, out);
             }
         } else {
-            out.push((mgr.to_string(), prefix.clone()));
+            out.push(prefix.clone());
         }
         prefix.pop();
     }

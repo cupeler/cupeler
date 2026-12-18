@@ -123,13 +123,15 @@ flowchart TD
    `ShadowTimedOut` if `maxSettleTimeoutSeconds` is exceeded, or
    `CupelPhase::Inconclusive` / `SandboxFailed` on sandbox crashes or missing
    seed namespaces). Learn concrete `metadata.managedFields[].manager` names
-   written inside the sandbox (`learn_shadow_field_managers` comparing `shadow`
+   written inside the sandbox (`observe_shadow_writes` comparing `shadow`
    against the boot-time `SanitizedSeed`, skipping `/status` and reserved
    control-plane writers such as `kubelet` and `kube-apiserver`, ignoring `time`
-   drift, and preferring newly created objects inside creatable scopes ->
+   drift, preferring newly created objects inside creatable scopes for
    `status.observedFieldManagers` bound to `observedManagersTargetUid` and
    `observedManagersTargetGeneration` so subsequent scheduled assays reuse them
-   in 1 sandbox pass while new target generations reset cleanly), triggering a
+   in 1 sandbox pass while new target generations reset cleanly, and preserving
+   object-local `changed_comanaged_paths` from other in-scope non-reserved
+   patch writers without granting them cluster-wide ownership), triggering a
    1-pass `RefiningFieldManagers` re-seed if newly confirmed managers change
    the sanitized seed. Re-verify target `UID`, `generation`, rollout completion,
    and `SanitizedSeed::digest()` before accepting results (ignoring target

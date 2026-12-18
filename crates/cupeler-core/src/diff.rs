@@ -12,7 +12,7 @@ use crate::discovery::DiscoveredFootprint;
 use crate::ownership::{
     ParsedIgnorePathRule, StatusOwnership, get_managed_path, is_allowed_root_input_comanaged_path,
     is_noise_gvr, is_protected_identity_path, is_root_input_object, match_ignore_path,
-    parse_ignore_rules, remove_ignored_path,
+    observe_shadow_writes, parse_ignore_rules, remove_ignored_path,
 };
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
@@ -75,7 +75,8 @@ fn build_uid_map(prod: &ClusterSnapshot, shadow: &ClusterSnapshot) -> BTreeMap<S
 ///    `.status`, server-allocated network/port fields, intermediate UID links,
 ///    built-in/non-target stamped metadata, and `spec.diff.ignorePaths`), plus
 ///    target-owned non-status fields on surviving co-managed objects (for
-///    example labels patched onto a ReplicaSet-owned `Pod`).
+///    example labels patched onto a ReplicaSet-owned `Pod` or shared `Service`,
+///    including object-local paths mutated by separate in-scope shadow writers).
 /// 2. Controller-owned `.status` on input resources (either whole `.status` or
 ///    specific shared slices defined in `spec.statusStrip`).
 #[must_use]
@@ -85,6 +86,29 @@ pub fn diff_observables(
     seed: &SanitizedSeed,
     footprint: &DiscoveredFootprint,
     spec: &CupelSpec,
+) -> Vec<ResourceDivergence> {
+    let evidence = observe_shadow_writes(seed, shadow, footprint);
+    diff_observables_with_shadow_writes(
+        prod,
+        shadow,
+        seed,
+        footprint,
+        spec,
+        &evidence.changed_comanaged_paths,
+    )
+}
+
+/// Diffs production observables against clean-start shadow observables using
+/// pre-computed object-local `shadow_changed_paths` from [`observe_shadow_writes`]
+/// so callers that already inspected shadow writes avoid scanning twice.
+#[must_use]
+pub fn diff_observables_with_shadow_writes(
+    prod: &ClusterSnapshot,
+    shadow: &ClusterSnapshot,
+    seed: &SanitizedSeed,
+    footprint: &DiscoveredFootprint,
+    spec: &CupelSpec,
+    shadow_changed_paths: &BTreeMap<ObjectKey, BTreeSet<Vec<FieldPathSegment>>>,
 ) -> Vec<ResourceDivergence> {
     let mut divergences = Vec::new();
     let shadow_to_prod_uid = build_uid_map(prod, shadow);
@@ -168,46 +192,53 @@ pub fn diff_observables(
             .get(key)
             .cloned()
             .unwrap_or_default();
-        if check_comanaged_mgrs && footprint.allows_output(key) {
-            let is_root_input = prod.get(key).or_else(|| shadow.get(key)).is_some_and(|o| {
-                is_root_input_object(
-                    o,
-                    &all_input_uids,
-                    footprint,
-                    &spec.discovery.extra_child_selectors,
-                )
-            });
-            for obj in [prod.get(key), shadow.get(key)].into_iter().flatten() {
-                for (mgr, path) in obj.managed_non_status_field_paths() {
-                    if !is_protected_identity_path(&path)
-                        && footprint.matches_unambiguous_comanaged_manager(&mgr)
-                        && (!is_root_input || is_allowed_root_input_comanaged_path(&path))
-                    {
-                        paths.insert(path);
+        if footprint.allows_output(key) {
+            if let Some(observed_paths) = shadow_changed_paths.get(key) {
+                paths.extend(observed_paths.iter().cloned());
+            }
+            if check_comanaged_mgrs {
+                let is_root_input = prod.get(key).or_else(|| shadow.get(key)).is_some_and(|o| {
+                    is_root_input_object(
+                        o,
+                        &all_input_uids,
+                        footprint,
+                        &spec.discovery.extra_child_selectors,
+                    )
+                });
+                for obj in [prod.get(key), shadow.get(key)].into_iter().flatten() {
+                    for (mgr, path) in obj.managed_non_status_field_paths() {
+                        if !is_protected_identity_path(&path)
+                            && footprint.matches_unambiguous_comanaged_manager(&mgr)
+                            && (!is_root_input || is_allowed_root_input_comanaged_path(&path))
+                        {
+                            paths.insert(path);
+                        }
                     }
                 }
-            }
-            if let Some(shadow_obj) = shadow.get(key) {
-                let seed_obj = seed.objects.get(key);
-                for (mgr, path) in shadow_obj
-                    .managed_non_status_field_paths()
-                    .into_iter()
-                    .chain(
-                        seed_obj
-                            .into_iter()
-                            .flat_map(StoredObject::managed_non_status_field_paths),
-                    )
-                    .chain(
-                        prod.get(key)
-                            .into_iter()
-                            .flat_map(StoredObject::managed_non_status_field_paths),
-                    )
-                {
-                    if !is_protected_identity_path(&path) && footprint.is_confirmed_manager(&mgr) {
-                        let seed_val = seed_obj.and_then(|so| get_managed_path(&so.raw, &path));
-                        let shadow_val = get_managed_path(&shadow_obj.raw, &path);
-                        if seed_val != shadow_val {
-                            paths.insert(path);
+                if let Some(shadow_obj) = shadow.get(key) {
+                    let seed_obj = seed.objects.get(key);
+                    for (mgr, path) in shadow_obj
+                        .managed_non_status_field_paths()
+                        .into_iter()
+                        .chain(
+                            seed_obj
+                                .into_iter()
+                                .flat_map(StoredObject::managed_non_status_field_paths),
+                        )
+                        .chain(
+                            prod.get(key)
+                                .into_iter()
+                                .flat_map(StoredObject::managed_non_status_field_paths),
+                        )
+                    {
+                        if !is_protected_identity_path(&path)
+                            && footprint.is_confirmed_manager(&mgr)
+                        {
+                            let seed_val = seed_obj.and_then(|so| get_managed_path(&so.raw, &path));
+                            let shadow_val = get_managed_path(&shadow_obj.raw, &path);
+                            if seed_val != shadow_val {
+                                paths.insert(path);
+                            }
                         }
                     }
                 }
@@ -1661,5 +1692,135 @@ mod tests {
         let div_keys: BTreeSet<ObjectKey> = divs.iter().map(|d| d.key.clone()).collect();
         assert_eq!(div_keys, BTreeSet::from([child_svc_key, comanaged_svc_key]));
         assert!(divs.iter().all(|d| d.kind == DivergenceKind::SpecMismatch));
+    }
+
+    #[test]
+    fn separate_patch_manager_comanaged_write_reports_spec_mismatch_locally() {
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let child_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "child-svc");
+        let shared_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "shared-svc");
+        let foreign_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "foreign-svc");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            child_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "child-1",
+                    "labels": {"managed-by": "demo-op"},
+                    "managedFields": [{"manager": "svc-creator", "operation": "Apply", "apiVersion": "v1", "fieldsV1": {"f:spec": {"f:type": {}}}}]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            shared_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "shared-svc",
+                    "namespace": "apps",
+                    "uid": "shared-1",
+                    "labels": {"app": "shared"}
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        // Unrelated Service whose label is owned by `"label-patcher"` in prod, untouched by shadow.
+        prod.insert(StoredObject::new(
+            foreign_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "foreign-svc",
+                    "namespace": "apps",
+                    "uid": "foreign-1",
+                    "labels": {"other": "keep"},
+                    "managedFields": [{"manager": "label-patcher", "operation": "Apply", "apiVersion": "v1", "fieldsV1": {"f:metadata": {"f:labels": {"f:other": {}}}}}]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+
+        let target = crate::discovery::ControllerTargetInfo {
+            deployment_name: "demo-op".into(),
+            namespace: "apps".into(),
+            service_account: "demo-op".into(),
+            container_name: "manager".into(),
+            rbac_rules: vec![crate::discovery::RbacRule {
+                api_groups: vec!["".into()],
+                resources: vec!["services".into()],
+                verbs: vec![
+                    "get".into(),
+                    "list".into(),
+                    "watch".into(),
+                    "create".into(),
+                    "patch".into(),
+                    "delete".into(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut spec = base_spec();
+        spec.status_strip.clear();
+        spec.discovery.extra_child_selectors = vec![cupeler_types::ChildSelector {
+            gvr: svc_gvr,
+            namespace: Some("apps".into()),
+            match_labels: BTreeMap::from([("managed-by".into(), "demo-op".into())]),
+        }];
+        let mut footprint = crate::discovery::discover_footprint(&target, &spec);
+        footprint.add_confirmed_managers(["svc-creator"]);
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        assert!(seed.stripped_children.contains(&child_svc_key));
+        assert_eq!(seed.objects[&foreign_svc_key].label("other"), Some("keep"));
+
+        // Shadow recreates `child-svc` identically as `svc-creator` and adds `synced: "true"`
+        // onto `shared-svc` via SSA as `label-patcher`.
+        let mut shadow = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        shadow.insert(StoredObject::new(
+            child_svc_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "child-svc",
+                    "namespace": "apps",
+                    "uid": "shadow-child-1",
+                    "labels": {"managed-by": "demo-op"},
+                    "managedFields": [{"manager": "svc-creator", "operation": "Apply", "apiVersion": "v1", "fieldsV1": {"f:spec": {"f:type": {}}}}]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        shadow.insert(StoredObject::new(
+            shared_svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "shared-svc",
+                    "namespace": "apps",
+                    "uid": "shared-1",
+                    "labels": {"app": "shared", "synced": "true"},
+                    "managedFields": [{"manager": "label-patcher", "operation": "Apply", "apiVersion": "v1", "fieldsV1": {"f:metadata": {"f:labels": {"f:synced": {}}}}}]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+
+        let divs = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].key, shared_svc_key);
+        assert_eq!(divs[0].kind, DivergenceKind::SpecMismatch);
     }
 }
