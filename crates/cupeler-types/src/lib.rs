@@ -529,7 +529,9 @@ pub struct CupelSpec {
     #[serde(default = "default_oracle_quiet_period_seconds")]
     #[schemars(range(min = 1))]
     pub oracle_quiet_period_seconds: u64,
-    /// Upper bound for shadow convergence before flagging a liveness bug.
+    /// Upper bound for shadow convergence before flagging a liveness bug, and
+    /// for target `Deployment` rollout waits before transitioning to
+    /// `Inconclusive` (`TargetUnavailable`).
     #[serde(default = "default_max_settle_timeout_seconds")]
     #[schemars(range(min = 1))]
     pub max_settle_timeout_seconds: u64,

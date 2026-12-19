@@ -125,20 +125,44 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
     }
 }
 
+fn expanded_managers_would_oscillate(
+    ctx: &ReconcileCtx<'_>,
+    footprint: &DiscoveredFootprint,
+    frames: &[ObservationFrame],
+    extra_generics: &BTreeSet<String>,
+) -> bool {
+    let mut expanded = footprint.target_managers.clone();
+    expanded.extend(extra_generics.iter().cloned());
+    matches!(
+        evaluate_quiescence(
+            frames,
+            ctx.cupel.spec.prod_quiet_period_seconds,
+            PROD_OSCILLATION_CHURN_THRESHOLD,
+            Some(&expanded),
+            ctx.prev_last_rem_at,
+        ),
+        QuiescenceVerdict::SingleControllerHotLoop { .. }
+            | QuiescenceVerdict::TwoControllerWriteWar { .. }
+    )
+}
+
 /// Evaluates production quiescence, hot-loops, and two-controller write wars.
 ///
 /// - Unambiguous `footprint.target_managers` are attributed across the entire
 ///   footprint.
 /// - When the operator has a shadow-learned generic manager name (such as
 ///   kubebuilder's `"manager"`), attribution is scoped to objects demonstrably
-///   owned by the target (`ChildOwnership::Strong` children plus keys inside
-///   `status_output_scopes`).
+///   owned by the target (`ChildOwnership::Strong` children plus owned keys
+///   inside `status_output_scopes`).
 /// - When no shadow assay has confirmed a manager yet (brand-new `Cupel` or
 ///   fresh target generation) and `spec.discovery.fieldManagers` is empty,
 ///   generic controller runtime manager names (excluding `kubectl`/`helm`) are
 ///   attributed strictly on `ChildOwnership::Strong` children so already-active
 ///   `"manager"` hot-loops/write wars do not deadlock before the first shadow
 ///   run, while keeping `status_output_scopes` gated on shadow confirmation.
+/// - Before taking a full cluster snapshot to compute ownership, a zero-I/O
+///   in-memory pre-check verifies that expanding attribution with the candidate
+///   generic managers would actually yield an oscillation verdict on `frames`.
 fn evaluate_prod_quiescence(
     ctx: &ReconcileCtx<'_>,
     footprint: &DiscoveredFootprint,
@@ -155,6 +179,9 @@ fn evaluate_prod_quiescence(
     if matches!(verdict, QuiescenceVerdict::Settling { .. }) {
         let scoped_generics = footprint.scoped_generic_confirmed_managers();
         if !scoped_generics.is_empty() {
+            if !expanded_managers_would_oscillate(ctx, footprint, frames, &scoped_generics) {
+                return Ok(verdict);
+            }
             let prod = cluster.snapshot_cluster(footprint, ctx.target_ns)?;
             let frame_keys = frames.iter().flat_map(|f| f.versions.keys());
             let owned_keys = quiescence_owned_keys(&prod, footprint, &ctx.cupel.spec, frame_keys);
@@ -186,7 +213,9 @@ fn evaluate_prod_quiescence(
                     }
                 }
             }
-            if !unconfirmed_generics.is_empty() {
+            if !unconfirmed_generics.is_empty()
+                && expanded_managers_would_oscillate(ctx, footprint, frames, &unconfirmed_generics)
+            {
                 let prod = cluster.snapshot_cluster(footprint, ctx.target_ns)?;
                 let strong_keys = strong_child_keys(&prod, footprint, &ctx.cupel.spec);
                 if !strong_keys.is_empty() {
@@ -440,6 +469,10 @@ pub fn reconcile_cupel(
     }
 
     // 7. Terminal state idempotency while waiting for periodic re-assay deadline.
+    //    Never short-circuit transient target-availability `Inconclusive` states
+    //    once the target Deployment exists (`TargetNotFound`) or its rollout now
+    //    passes readiness (`TargetUnavailable`), so both one-shot and periodic
+    //    Cupels recover immediately on watch events.
     let active_sandboxes = sandboxes.active_sandboxes(ns, name);
     if !target_changed
         && let Some(st) = ctx.prev_status
@@ -448,16 +481,20 @@ pub fn reconcile_cupel(
         && active_sandboxes.is_empty()
         && is_settled_for_generation(st, &cupel.spec, ctx.generation)
     {
-        if cupel.spec.schedule_interval_seconds == 0 || has_ready_reason(st, &["InvalidSpec"]) {
-            return Ok(ReconcileOutcome::AwaitChange);
-        }
-        let due = st.next_assay_at_secs.is_none_or(|deadline| now >= deadline);
-        if !due {
-            return Ok(periodic(
-                now,
-                st.next_assay_at_secs,
-                cupel.spec.schedule_interval_seconds,
-            ));
+        let recovered_target = has_ready_reason(st, &["TargetNotFound"])
+            || (has_ready_reason(st, &["TargetUnavailable"]) && target_st.is_rollout_progressed());
+        if !recovered_target {
+            if cupel.spec.schedule_interval_seconds == 0 || has_ready_reason(st, &["InvalidSpec"]) {
+                return Ok(ReconcileOutcome::AwaitChange);
+            }
+            let due = st.next_assay_at_secs.is_none_or(|deadline| now >= deadline);
+            if !due {
+                return Ok(periodic(
+                    now,
+                    st.next_assay_at_secs,
+                    cupel.spec.schedule_interval_seconds,
+                ));
+            }
         }
     }
 
@@ -474,8 +511,11 @@ pub fn reconcile_cupel(
     //      progressed (`is_rollout_progressed`: observed generation, updated pods,
     //      no surge/terminating pods) so a partially degraded or crash-looping
     //      operator can still be assayed.
-    //    - Bound any rollout wait by `maxSettleTimeoutSeconds`, emitting terminal
+    //    - Bound any rollout wait by `maxSettleTimeoutSeconds`, emitting
     //      `Inconclusive` (`TargetUnavailable`) with a periodic deadline if exceeded.
+    //      On subsequent periodic re-checks while the target is still unavailable,
+    //      stay in `TargetUnavailable` instead of flapping back into a fresh
+    //      `WaitingTargetRollout` window.
     let in_post_remediation_rollout = ctx.prev_last_rem_at.is_some()
         && matches!(
             ctx.prev_ready_reason(),
@@ -494,7 +534,11 @@ pub fn reconcile_cupel(
     if !target_ready {
         let wait_started = ctx.prev_rollout_wait_started_at.unwrap_or(now);
         let wait_budget = cupel.spec.max_settle_timeout_seconds.max(1);
-        if now.saturating_sub(wait_started) >= wait_budget {
+        let already_unavailable = !in_post_remediation_rollout
+            && !target_changed
+            && ctx.prev_status.and_then(|s| s.observed_generation) == Some(ctx.generation)
+            && ctx.prev_ready_reason() == Some("TargetUnavailable");
+        if already_unavailable || now.saturating_sub(wait_started) >= wait_budget {
             let msg = if in_post_remediation_rollout {
                 format!(
                     "target Deployment did not become fully available within {wait_budget}s after remediation"

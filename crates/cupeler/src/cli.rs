@@ -38,13 +38,15 @@ fn format_path(path: &[PathSeg<'_>]) -> String {
 }
 
 /// Serde [`Deserializer`] wrapper over `&serde_json::Value` that records the
-/// dotted path of every field skipped via `deserialize_ignored_any`, tracking
-/// unknown fields with exact fidelity to `Cupel`'s `Deserialize` impls (including
+/// dotted path of every field skipped via `deserialize_ignored_any`, as well as
+/// the path of the first deserialization error, tracking unknown fields and
+/// type errors with exact fidelity to `Cupel`'s `Deserialize` impls (including
 /// `ObjectMeta`, nested structs, enums, maps, and `FieldsV1`).
 struct TrackingDeserializer<'de, 'a> {
     value: &'de serde_json::Value,
     path: &'a mut Vec<PathSeg<'de>>,
     ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
 }
 
 impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
@@ -71,12 +73,14 @@ impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
                 idx: 0,
                 path: self.path,
                 ignored: self.ignored,
+                error_path: self.error_path,
             }),
             serde_json::Value::Object(map) => visitor.visit_map(TrackingMapAccess {
                 iter: map.iter(),
                 pending: None,
                 path: self.path,
                 ignored: self.ignored,
+                error_path: self.error_path,
             }),
         }
     }
@@ -112,6 +116,7 @@ impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
                     value,
                     path: self.path,
                     ignored: self.ignored,
+                    error_path: self.error_path,
                 })
             }
             _ => self.value.deserialize_enum(name, variants, visitor),
@@ -134,6 +139,7 @@ struct TrackingSeqAccess<'de, 'a> {
     idx: usize,
     path: &'a mut Vec<PathSeg<'de>>,
     ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
 }
 
 impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
@@ -153,7 +159,11 @@ impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
             value: item,
             path: self.path,
             ignored: self.ignored,
+            error_path: self.error_path,
         });
+        if res.is_err() && self.error_path.is_none() {
+            *self.error_path = Some(format_path(self.path));
+        }
         self.path.pop();
         res.map(Some)
     }
@@ -164,6 +174,7 @@ struct TrackingMapAccess<'de, 'a> {
     pending: Option<(&'de str, &'de serde_json::Value)>,
     path: &'a mut Vec<PathSeg<'de>>,
     ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
 }
 
 impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
@@ -177,7 +188,13 @@ impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
             return Ok(None);
         };
         self.pending = Some((k.as_str(), v));
-        seed.deserialize(k.as_str().into_deserializer()).map(Some)
+        let res = seed.deserialize(k.as_str().into_deserializer());
+        if res.is_err() && self.error_path.is_none() {
+            self.path.push(PathSeg::Key(k.as_str()));
+            *self.error_path = Some(format_path(self.path));
+            self.path.pop();
+        }
+        res.map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -193,7 +210,11 @@ impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
             value: v,
             path: self.path,
             ignored: self.ignored,
+            error_path: self.error_path,
         });
+        if res.is_err() && self.error_path.is_none() {
+            *self.error_path = Some(format_path(self.path));
+        }
         self.path.pop();
         res
     }
@@ -204,6 +225,7 @@ struct TrackingEnumAccess<'de, 'a> {
     value: &'de serde_json::Value,
     path: &'a mut Vec<PathSeg<'de>>,
     ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
 }
 
 impl<'de, 'a> EnumAccess<'de> for TrackingEnumAccess<'de, 'a> {
@@ -222,6 +244,7 @@ impl<'de, 'a> EnumAccess<'de> for TrackingEnumAccess<'de, 'a> {
                 value: self.value,
                 path: self.path,
                 ignored: self.ignored,
+                error_path: self.error_path,
             },
         ))
     }
@@ -232,6 +255,7 @@ struct TrackingVariantAccess<'de, 'a> {
     value: &'de serde_json::Value,
     path: &'a mut Vec<PathSeg<'de>>,
     ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
 }
 
 impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
@@ -250,7 +274,11 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
             value: self.value,
             path: self.path,
             ignored: self.ignored,
+            error_path: self.error_path,
         });
+        if res.is_err() && self.error_path.is_none() {
+            *self.error_path = Some(format_path(self.path));
+        }
         self.path.pop();
         res
     }
@@ -265,8 +293,12 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
             value: self.value,
             path: self.path,
             ignored: self.ignored,
+            error_path: self.error_path,
         }
         .deserialize_seq(visitor);
+        if res.is_err() && self.error_path.is_none() {
+            *self.error_path = Some(format_path(self.path));
+        }
         self.path.pop();
         res
     }
@@ -281,8 +313,12 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
             value: self.value,
             path: self.path,
             ignored: self.ignored,
+            error_path: self.error_path,
         }
         .deserialize_map(visitor);
+        if res.is_err() && self.error_path.is_none() {
+            *self.error_path = Some(format_path(self.path));
+        }
         self.path.pop();
         res
     }
@@ -290,15 +326,17 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
 
 fn deserialize_tracking_unknown_fields<'de, T: Deserialize<'de>>(
     value: &'de serde_json::Value,
-) -> (Result<T, serde_json::Error>, Vec<String>) {
+) -> (Result<T, serde_json::Error>, Vec<String>, Option<String>) {
     let mut path = Vec::new();
     let mut ignored = Vec::new();
+    let mut error_path = None;
     let result = T::deserialize(TrackingDeserializer {
         value,
         path: &mut path,
         ignored: &mut ignored,
+        error_path: &mut error_path,
     });
-    (result, ignored)
+    (result, ignored, error_path)
 }
 
 /// Parsed CLI subcommand.
@@ -397,14 +435,17 @@ fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError>
     }
     let raw_json: serde_json::Value =
         serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
-    let (parsed, ignored) = deserialize_tracking_unknown_fields::<Cupel>(&raw_json);
+    let (parsed, ignored, error_path) = deserialize_tracking_unknown_fields::<Cupel>(&raw_json);
     if let Some(unknown) = ignored
         .into_iter()
         .find(|path| !matches!(path.as_str(), "apiVersion" | "kind"))
     {
         return Err(CliError::Validation(format!("unknown field `{unknown}`")));
     }
-    let cupel = parsed.map_err(|e| CliError::Validation(e.to_string()))?;
+    let cupel = parsed.map_err(|e| match error_path.filter(|p| !p.is_empty()) {
+        Some(path) => CliError::Validation(format!("{path}: {e}")),
+        None => CliError::Validation(e.to_string()),
+    })?;
     cupel
         .validate()
         .map_err(|errs| CliError::Validation(errs.join("; ")))?;
@@ -797,17 +838,19 @@ status:
             Struct { inner: Inner },
         }
 
-        let (res, ignored) =
+        let (res, ignored, err_path) =
             deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!("Unit"));
         assert_eq!(res.expect("unit"), SampleEnum::Unit);
         assert!(ignored.is_empty());
+        assert_eq!(err_path, None);
 
-        let (res, ignored) =
+        let (res, ignored, err_path) =
             deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({"Unit": null}));
         assert_eq!(res.expect("unit map"), SampleEnum::Unit);
         assert!(ignored.is_empty());
+        assert_eq!(err_path, None);
 
-        let (res, ignored) =
+        let (res, ignored, err_path) =
             deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
                 "Newtype": { "signed": -4, "ratio": 1.5, "typo": true }
             }));
@@ -819,8 +862,9 @@ status:
             })
         );
         assert_eq!(ignored, vec!["Newtype.typo".to_string()]);
+        assert_eq!(err_path, None);
 
-        let (res, ignored) =
+        let (res, ignored, err_path) =
             deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
                 "Tuple": [{ "signed": -1, "ratio": 0.5, "extra": 9 }, true]
             }));
@@ -835,8 +879,9 @@ status:
             )
         );
         assert_eq!(ignored, vec!["Tuple[0].extra".to_string()]);
+        assert_eq!(err_path, None);
 
-        let (res, ignored) =
+        let (res, ignored, err_path) =
             deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
                 "Struct": { "inner": { "signed": -2, "ratio": 2.25 }, "rogue": "x" }
             }));
@@ -850,9 +895,54 @@ status:
             }
         );
         assert_eq!(ignored, vec!["Struct.rogue".to_string()]);
+        assert_eq!(err_path, None);
+
+        // Type errors report the exact failing field path inside structs, arrays, and enums.
+        let (res, _, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Struct": { "inner": { "signed": "bad", "ratio": 2.25 } }
+            }));
+        assert!(res.is_err());
+        assert_eq!(err_path.as_deref(), Some("Struct.inner.signed"));
 
         // Non-string/non-single-key values fall through to serde_json error reporting.
-        let (res, _) = deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!(42));
+        let (res, _, _) = deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!(42));
         assert!(res.is_err());
+
+        // End-to-end CLI validate reports exact field path for type and enum variant errors.
+        let mut type_err_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            type_err_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: bad-type\nspec:\n  targetRef:\n    name: op\n  scheduleIntervalSeconds: \"abc\"\n"
+        )
+        .expect("write");
+        let type_err_path = type_err_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &type_err_path], &mut out, &mut err), 2);
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("spec.scheduleIntervalSeconds: invalid type"),
+            "expected field path prefix in type error, got: {stderr}"
+        );
+
+        let mut variant_err_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            variant_err_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: bad-variant\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - gvr:\n        group: gateway.networking.k8s.io\n        version: v1\n        resource: httproutes\n      kind: BogusKind\n"
+        )
+        .expect("write");
+        let variant_err_path = variant_err_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli(["validate", &variant_err_path], &mut out, &mut err),
+            2
+        );
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("spec.statusStrip[0].kind:"),
+            "expected indexed field path prefix in variant error, got: {stderr}"
+        );
     }
 }

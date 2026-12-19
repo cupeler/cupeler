@@ -842,8 +842,15 @@ pub fn strong_child_keys(
 
 /// Returns all object keys in `prod` (and any `extra_keys` from observation
 /// frames) demonstrably owned by the target operator for scoped generic
-/// field-manager quiescence and write-war attribution: keys classified as
-/// [`ChildOwnership::Strong`] plus any key inside `footprint.status_output_scopes`.
+/// field-manager quiescence and write-war attribution:
+/// - keys classified as [`ChildOwnership::Strong`];
+/// - keys inside `footprint.status_output_scopes` whose GVR declares
+///   `WholeStatus` or was discovered via RBAC alone (including frame-only
+///   `extra_keys`);
+/// - for GVRs governed exclusively by `SharedSliceByField` rules, only objects
+///   in `prod` whose status slice actually carries an element matching one of
+///   the target's `field == value` rules (excluding other operators' objects and
+///   frame-only keys).
 #[must_use]
 pub fn quiescence_owned_keys<'a>(
     prod: &ClusterSnapshot,
@@ -852,13 +859,32 @@ pub fn quiescence_owned_keys<'a>(
     extra_keys: impl IntoIterator<Item = &'a ObjectKey>,
 ) -> BTreeSet<ObjectKey> {
     let mut owned = strong_child_keys(prod, footprint, spec);
-    for key in prod.objects.keys() {
-        if footprint.allows_status_output(key) {
+    let status_ownership = StatusOwnership::new(spec, footprint);
+    let gvr_is_shared_slice_only = |gvr: &GvrSelector| -> bool {
+        let rules = status_ownership.rules_for(gvr);
+        !rules.is_empty()
+            && rules
+                .iter()
+                .all(|r| r.kind == StatusStripKind::SharedSliceByField)
+    };
+    for (key, obj) in &prod.objects {
+        if !footprint.allows_status_output(key) {
+            continue;
+        }
+        let owned_status = if gvr_is_shared_slice_only(&key.gvr) {
+            status_ownership
+                .rules_for(&key.gvr)
+                .iter()
+                .any(|rule| StatusOwnership::rule_present_in_object(obj, rule))
+        } else {
+            true
+        };
+        if owned_status {
             owned.insert(key.clone());
         }
     }
     for key in extra_keys {
-        if footprint.allows_status_output(key) {
+        if footprint.allows_status_output(key) && !gvr_is_shared_slice_only(&key.gvr) {
             owned.insert(key.clone());
         }
     }
@@ -1966,5 +1992,70 @@ mod tests {
         assert!(owned.contains(&child_deploy));
         assert!(owned.contains(&cr_key));
         assert!(!owned.contains(&unrelated_cm));
+
+        // SharedSliceByField GVR (HTTPRoute) must only include objects carrying the target's
+        // controllerName slice entry — excluding another operator's HTTPRoute and frame-only keys.
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "httproutes");
+        let own_route = ObjectKey::namespaced(route_gvr.clone(), "team-a", "my-route");
+        let other_route = ObjectKey::namespaced(route_gvr.clone(), "team-b", "other-route");
+        let frame_only_route = ObjectKey::namespaced(route_gvr.clone(), "team-b", "deleted-route");
+        let frame_only_cr = ObjectKey::namespaced(
+            GvrSelector::new("example.io", "v1", "myapps"),
+            "apps",
+            "app-b",
+        );
+
+        prod.insert(StoredObject::new(
+            own_route.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "my-route", "namespace": "team-a", "uid": "uid-r-a"},
+                "status": {
+                    "parents": [
+                        {"controllerName": "example.com/controller-a", "conditions": []}
+                    ]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            other_route.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {"name": "other-route", "namespace": "team-b", "uid": "uid-r-b"},
+                "status": {
+                    "parents": [
+                        {"controllerName": "example.com/controller-b", "conditions": []}
+                    ]
+                }
+            }),
+        ));
+        fp.status_output_gvrs.insert(route_gvr.clone());
+        fp.status_output_scopes
+            .insert(route_gvr.clone(), crate::discovery::ResourceScope::Cluster);
+        let mut shared_spec = spec;
+        shared_spec.status_strip = vec![StatusStripRule {
+            gvr: route_gvr,
+            kind: StatusStripKind::SharedSliceByField,
+            slice_path: vec!["status".into(), "parents".into()],
+            field: Some("controllerName".into()),
+            value: Some("example.com/controller-a".into()),
+        }];
+        let extra = [&other_route, &frame_only_route, &frame_only_cr];
+        let owned_shared = quiescence_owned_keys(&prod, &fp, &shared_spec, extra);
+        assert!(owned_shared.contains(&own_route));
+        assert!(
+            !owned_shared.contains(&other_route),
+            "another operator's HTTPRoute must not be attributed under SharedSliceByField"
+        );
+        assert!(
+            !owned_shared.contains(&frame_only_route),
+            "frame-only keys of a SharedSliceByField GVR must not be attributed"
+        );
+        assert!(
+            owned_shared.contains(&frame_only_cr),
+            "RBAC-discovered WholeStatus CR keys remain attributed including frame-only keys"
+        );
     }
 }
