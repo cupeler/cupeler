@@ -151,7 +151,6 @@ pub(super) fn wait_sibling_target_control(
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     let mut builder = ctx
         .status(CupelPhase::WaitingProdQuiescent)
         .last_assay(Some(conflict.summary))
@@ -174,6 +173,7 @@ pub(super) fn wait_sibling_target_control(
         builder = builder.run_seq(run_seq);
     }
     cluster.update_cupel_status(ctx.ns, ctx.name, conflict.rv, builder.build())?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     Ok(ReconcileOutcome::RequeueAfterSecs(
         ctx.cupel.spec.prod_quiet_period_seconds.max(1),
     ))
@@ -559,7 +559,6 @@ pub(super) fn reconcile_pending_bounce(
 
     // Bounce token has NOT landed on the expected Deployment UID yet.
     if ctx.cupel.spec.mode != AssayMode::Remediate || pending.generation != ctx.generation {
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
         let status = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
@@ -572,6 +571,7 @@ pub(super) fn reconcile_pending_bounce(
             )
             .build();
         cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
         return Ok(Some(ReconcileOutcome::RequeueImmediate));
     }
 
@@ -1055,8 +1055,6 @@ pub(super) fn handle_oscillation(
                     }
                     Err(err) => return Err(err),
                 }
-                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-
                 let ready_msg = if allow_scale_zero {
                     "target scaled to 0 after write war"
                 } else {
@@ -1075,6 +1073,7 @@ pub(super) fn handle_oscillation(
                     .ready("False", "CircuitBroken", ready_msg)
                     .build();
                 cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
+                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
                 Ok(ReconcileOutcome::AwaitChange)
             } else {
                 let deadline =

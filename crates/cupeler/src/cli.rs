@@ -33,6 +33,36 @@ fn collect_all_of_branches<'a>(schema: &'a JSONSchemaProps, out: &mut Vec<&'a JS
     }
 }
 
+fn schema_allows_null(schema: &JSONSchemaProps) -> bool {
+    if schema.nullable == Some(true)
+        || schema.type_.as_deref() == Some("null")
+        || schema.x_kubernetes_preserve_unknown_fields == Some(true)
+    {
+        return true;
+    }
+    if let Some(allowed) = &schema.enum_
+        && allowed.iter().any(|item| item.0.is_null())
+    {
+        return true;
+    }
+    for union_list in [&schema.any_of, &schema.one_of].into_iter().flatten() {
+        if union_list.iter().any(schema_allows_null) {
+            return true;
+        }
+    }
+    if let Some(all_of) = &schema.all_of
+        && !all_of.is_empty()
+    {
+        return all_of.iter().all(schema_allows_null);
+    }
+    schema.type_.is_none()
+        && schema.enum_.is_none()
+        && schema.any_of.is_none()
+        && schema.one_of.is_none()
+        && schema.properties.is_none()
+        && schema.items.is_none()
+}
+
 fn json_value_matches_schema_type(val: &serde_json::Value, schema_type: &str) -> bool {
     match schema_type {
         "object" => val.is_object(),
@@ -46,11 +76,26 @@ fn json_value_matches_schema_type(val: &serde_json::Value, schema_type: &str) ->
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnionMatchTier {
+    /// Match top-level type, enum, required keys, and nested property types/enums.
+    Strict,
+    /// Match top-level type, enum, and nested property types/enums (ignoring missing `required`).
+    RelaxedRequired,
+    /// Match top-level type and enum discriminators (ignoring nested property type mismatches).
+    DiscriminatorOnly,
+    /// Match top-level JSON value kind only.
+    TopLevelType,
+}
+
 fn value_matches_union_branch(
     val: &serde_json::Value,
     schema: &JSONSchemaProps,
-    check_required: bool,
+    tier: UnionMatchTier,
 ) -> bool {
+    if val.is_null() {
+        return schema_allows_null(schema);
+    }
     let mut sub_branches = Vec::new();
     collect_all_of_branches(schema, &mut sub_branches);
     for b in &sub_branches {
@@ -59,6 +104,9 @@ fn value_matches_union_branch(
         {
             return false;
         }
+        if matches!(tier, UnionMatchTier::TopLevelType) {
+            continue;
+        }
         if let Some(allowed) = &b.enum_
             && !allowed.is_empty()
             && !allowed.iter().any(|item| &item.0 == val)
@@ -66,7 +114,7 @@ fn value_matches_union_branch(
             return false;
         }
         if let serde_json::Value::Object(map) = val {
-            if check_required
+            if matches!(tier, UnionMatchTier::Strict)
                 && let Some(required) = &b.required
                 && required.iter().any(|k| !map.contains_key(k))
             {
@@ -74,10 +122,21 @@ fn value_matches_union_branch(
             }
             if let Some(props) = &b.properties {
                 for (k, prop_val) in map {
-                    if let Some(prop_schema) = props.get(k)
-                        && !value_matches_union_branch(prop_val, prop_schema, check_required)
-                    {
-                        return false;
+                    if let Some(prop_schema) = props.get(k) {
+                        if matches!(tier, UnionMatchTier::DiscriminatorOnly) {
+                            let mut prop_branches = Vec::new();
+                            collect_all_of_branches(prop_schema, &mut prop_branches);
+                            if prop_branches.iter().any(|pb| {
+                                pb.enum_.as_ref().is_some_and(|allowed| {
+                                    !allowed.is_empty()
+                                        && !allowed.iter().any(|item| &item.0 == prop_val)
+                                })
+                            }) {
+                                return false;
+                            }
+                        } else if !value_matches_union_branch(prop_val, prop_schema, tier) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -110,20 +169,22 @@ fn check_unknown_fields_against_schema(
                 .filter(|c| c.type_.as_deref() != Some("null"))
                 .collect();
             if non_null.len() > 1 {
-                let strict: Vec<&JSONSchemaProps> = non_null
-                    .iter()
-                    .copied()
-                    .filter(|c| value_matches_union_branch(val, c, true))
-                    .collect();
-                let candidates = if strict.is_empty() {
-                    non_null
+                let mut candidates = Vec::new();
+                for tier in [
+                    UnionMatchTier::Strict,
+                    UnionMatchTier::RelaxedRequired,
+                    UnionMatchTier::DiscriminatorOnly,
+                    UnionMatchTier::TopLevelType,
+                ] {
+                    candidates = non_null
                         .iter()
                         .copied()
-                        .filter(|c| value_matches_union_branch(val, c, false))
-                        .collect::<Vec<_>>()
-                } else {
-                    strict
-                };
+                        .filter(|c| value_matches_union_branch(val, c, tier))
+                        .collect();
+                    if !candidates.is_empty() {
+                        break;
+                    }
+                }
                 let mut first_err: Option<CliError> = None;
                 let mut matched = false;
                 for candidate in candidates {
@@ -858,5 +919,72 @@ mod tests {
         )
         .expect_err("Beta branch with additionalProperties=true must not accept Alpha variant");
         assert!(err.to_string().contains("spec.rule.typo"));
+
+        // Wrong property type alongside an unknown field must still reject the unknown field
+        // via DiscriminatorOnly / TopLevelType fallback instead of returning Ok(()).
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"kind": "Alpha", "alphaVal": 999, "typo": 2}),
+            &discriminated,
+            "spec.rule",
+        )
+        .expect_err("bad property type alongside unknown field must still report unknown field");
+        assert!(err.to_string().contains("spec.rule.typo"));
+
+        // Explicit `null` on nullable optional properties (`nullable: true` or `anyOf: [..., null]`)
+        // must remain matched to the owning union variant.
+        let mut nullable_props = std::collections::BTreeMap::new();
+        nullable_props.insert(
+            "optFlag".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                nullable: Some(true),
+                ..Default::default()
+            },
+        );
+        nullable_props.insert(
+            "optUnion".to_string(),
+            JSONSchemaProps {
+                any_of: Some(vec![
+                    JSONSchemaProps {
+                        type_: Some("string".to_string()),
+                        ..Default::default()
+                    },
+                    JSONSchemaProps {
+                        type_: Some("null".to_string()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        let nullable_union = JSONSchemaProps {
+            one_of: Some(vec![
+                JSONSchemaProps {
+                    type_: Some("string".to_string()),
+                    ..Default::default()
+                },
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(nullable_props),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            check_unknown_fields_against_schema(
+                &serde_json::json!({"optFlag": null, "optUnion": null}),
+                &nullable_union,
+                "spec.cfg"
+            )
+            .is_ok()
+        );
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"optFlag": null, "optUnion": null, "extra": 1}),
+            &nullable_union,
+            "spec.cfg",
+        )
+        .expect_err("explicit null on nullable properties must still reject unknown sibling key");
+        assert!(err.to_string().contains("spec.cfg.extra"));
     }
 }
