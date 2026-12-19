@@ -273,9 +273,11 @@ pub trait ClusterPort {
     /// to `footprint` (plus target namespace `coordination.k8s.io/v1` `Lease`s).
     ///
     /// Implementations MUST also include the real `v1/namespaces` (`Namespace`)
-    /// objects for every namespace referenced by returned objects (read with
-    /// `cupeler`'s own credentials) so `kine` pre-seeding never fails when a
-    /// namespaced target lacks `namespaces` RBAC.
+    /// objects for every namespace referenced by returned objects AND
+    /// unconditionally for `target_ns` (when non-empty), read with `cupeler`'s
+    /// own credentials so `kine` pre-seeding and shadow writes/leases in
+    /// `target_ns` never fail when `snap.objects` has zero objects in
+    /// `target_ns` or a namespaced target lacks `namespaces` RBAC.
     fn snapshot_cluster(
         &self,
         footprint: &DiscoveredFootprint,
@@ -607,10 +609,7 @@ impl InMemoryCluster {
 }
 
 fn validate_target_ref(target_ref: &TargetRef) -> Result<(), PortError> {
-    if target_ref.api_version != "apps/v1"
-        || target_ref.kind != "Deployment"
-        || target_ref.name.trim().is_empty()
-    {
+    if !target_ref.is_supported_deployment() {
         return Err(PortError::Invalid(format!(
             "unsupported targetRef {}/{} {:?}",
             target_ref.api_version, target_ref.kind, target_ref.name
@@ -967,11 +966,14 @@ impl ClusterPort for InMemoryCluster {
             }
         }
 
-        let referenced_namespaces: BTreeSet<String> = snap
+        let mut referenced_namespaces: BTreeSet<String> = snap
             .objects
             .keys()
             .filter_map(|k| k.namespace.clone())
             .collect();
+        if !target_ns.is_empty() {
+            referenced_namespaces.insert(target_ns.to_string());
+        }
         let ns_gvr = GvrSelector {
             group: String::new(),
             version: "v1".into(),
@@ -1578,5 +1580,45 @@ mod tests {
         cluster
             .delete_object("ns", &target_ref, &svc_key, &pre)
             .expect("idempotent retry");
+    }
+
+    #[test]
+    fn snapshot_cluster_unconditionally_includes_target_namespace() {
+        let mut cluster = InMemoryCluster::default();
+        let gc_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gatewayclasses");
+        let gc_key = ObjectKey::cluster(gc_gvr.clone(), "minkgw");
+        cluster.objects.insert(StoredObject::new(
+            gc_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "minkgw", "uid": "gc-1"}
+            }),
+        ));
+
+        let mut fp = DiscoveredFootprint::default();
+        fp.input_gvrs.insert(gc_gvr.clone());
+        fp.input_scopes
+            .insert(gc_gvr, cupeler_core::discovery::ResourceScope::Cluster);
+
+        // Zero objects exist in `minkgw-system`, yet `v1/Namespace` `minkgw-system`
+        // must still be snapshotted so shadow writes/leases in target_ns succeed.
+        let snap = cluster
+            .snapshot_cluster(&fp, "minkgw-system")
+            .expect("snapshot");
+        let target_ns_key =
+            ObjectKey::cluster(GvrSelector::core("v1", "namespaces"), "minkgw-system");
+        assert!(snap.objects.contains_key(&gc_key));
+        assert!(
+            snap.objects.contains_key(&target_ns_key),
+            "target_ns Namespace must be included even with zero objects in target_ns"
+        );
+
+        // Unseedable target_ns is still respected so missing-namespace failures can be tested.
+        cluster.unseedable_namespaces.insert("minkgw-system".into());
+        let snap_unseedable = cluster
+            .snapshot_cluster(&fp, "minkgw-system")
+            .expect("snapshot unseedable");
+        assert!(!snap_unseedable.objects.contains_key(&target_ns_key));
     }
 }

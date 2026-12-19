@@ -20,7 +20,8 @@ use cupeler_types::{
 };
 
 use super::status::{
-    ReconcileCtx, build_assay_id, next_schedule_deadline, periodic, shadow_poll_interval_secs,
+    ReconcileCtx, build_assay_id, next_schedule_deadline, periodic,
+    preserved_managers_across_restart, shadow_poll_interval_secs,
 };
 use super::target_control::{
     TargetControlConflict, handle_oscillation, wait_sibling_target_control,
@@ -68,6 +69,7 @@ pub(super) struct TerminalAssayOutcome<'a> {
     pub(super) reason: &'a str,
     pub(super) message: String,
     pub(super) drift_class: Option<DriftClass>,
+    pub(super) rv: Option<&'a str>,
     pub(super) has_wildcard_rbac: bool,
     pub(super) has_unversioned_crd: bool,
 }
@@ -105,7 +107,7 @@ pub(super) fn finish_timeout_or_failure(
         .unversioned_crd(outcome.has_unversioned_crd)
         .ready("False", outcome.reason, &outcome.message)
         .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    cluster.update_cupel_status(ctx.ns, ctx.name, outcome.rv, status)?;
     teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     Ok(periodic(
         ctx.now,
@@ -121,6 +123,7 @@ pub(super) struct ProvisionSandboxParams<'a> {
     pub(super) target_st: &'a TargetWorkloadStatus,
     pub(super) snapshot_digest: &'a str,
     pub(super) seed: Arc<SanitizedSeed>,
+    pub(super) rv: Option<&'a str>,
     pub(super) has_wildcard_rbac: bool,
     pub(super) has_unversioned_crd: bool,
 }
@@ -164,6 +167,7 @@ pub(super) fn provision_sandbox(
                         reason: "SandboxFailed",
                         message: msg,
                         drift_class: None,
+                        rv: params.rv,
                         has_wildcard_rbac: params.has_wildcard_rbac,
                         has_unversioned_crd: params.has_unversioned_crd,
                     },
@@ -506,6 +510,7 @@ fn finish_quiescent_assay(
     );
 
     let mut post_bounce_rv = ctx.cupel.metadata.resource_version.clone();
+    let observed_for_post_bounce = data.observed_managers.clone();
     if has_bounce {
         let pending = cupeler_types::PendingBounceStatus {
             assay_id: receipt_assay_id.clone(),
@@ -565,11 +570,33 @@ fn finish_quiescent_assay(
         }
     }
 
+    let preserved_managers = if has_bounce {
+        cluster
+            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+            .ok()
+            .and_then(|post_st| {
+                preserved_managers_across_restart(
+                    &observed_for_post_bounce,
+                    Some(data.target_st.uid.as_str()),
+                    Some(data.target_st.generation),
+                    &post_st,
+                )
+            })
+    } else if !observed_for_post_bounce.is_empty() {
+        Some((
+            observed_for_post_bounce,
+            data.target_st.uid.clone(),
+            data.target_st.generation,
+        ))
+    } else {
+        None
+    };
+
     let status = ctx
         .status(CupelPhase::Remediating)
         .run_seq(data.run_seq)
         .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
+        .observed_field_managers_preserved(preserved_managers)
         .last_assay(Some(summary))
         .target_lock(None)
         .pending_bounce(None)
@@ -698,18 +725,58 @@ pub(super) fn handle_quiescent_shadow(
             ctx.target_ns,
         ));
         if refined_seed.as_ref() != baseline_seed {
-            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
             let observed_list = non_explicit_confirmed_managers(&effective_footprint);
             let active_confirmed: Vec<String> = effective_footprint
                 .confirmed_field_managers
                 .iter()
                 .cloned()
                 .collect();
-            let pass2_run_seq = run_seq.saturating_add(1);
+            let max_active_seq = sandboxes
+                .active_sandboxes(ctx.ns, ctx.name)
+                .into_iter()
+                .map(|sb| sb.run_seq)
+                .max()
+                .unwrap_or(0);
+            let pass2_run_seq = run_seq
+                .max(ctx.prev_counter)
+                .max(max_active_seq)
+                .saturating_add(1);
             let pass2_assay_id =
                 build_assay_id(ctx.cupel, ctx.ns, ctx.name, ctx.generation, pass2_run_seq);
             let pass2_ns = sandbox_namespace_name(&pass2_assay_id);
             let refined_digest = refined_seed.digest();
+
+            // Persist learned managers, monotonic `assayRunCounter`, and Pass-2
+            // `activeAssay` BEFORE tearing down Pass 1 or provisioning Pass 2 so
+            // a failed status write leaves Pass 1 intact for retry and a failed
+            // teardown/provision never loses learned managers or collides on a
+            // terminating `cupeler-assay-*` Namespace.
+            let status = ctx
+                .status(CupelPhase::RunningShadow)
+                .run_seq(pass2_run_seq)
+                .snapshot_invalidations(ctx.prev_snapshot_invalidations)
+                .active_assay(Some(ActiveAssayStatus {
+                    assay_id: pass2_assay_id.clone(),
+                    run_seq: pass2_run_seq,
+                    sandbox_namespace: pass2_ns.clone(),
+                    started_generation: ctx.generation,
+                    target_uid: target_st.uid.clone(),
+                    target_generation: target_st.generation,
+                    snapshot_digest: refined_digest.clone(),
+                    confirmed_field_managers: active_confirmed,
+                }))
+                .observed_field_managers(observed_list)
+                .wildcard_rbac(effective_footprint.has_wildcard_rbac)
+                .unversioned_crd(effective_footprint.has_unversioned_custom_resources)
+                .ready(
+                    "False",
+                    "RefiningFieldManagers",
+                    "confirmed shadow field managers; booting refined shadow oracle",
+                )
+                .build();
+            let updated = cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+
+            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
             if let Some(early) = provision_sandbox(
                 ctx,
                 ProvisionSandboxParams {
@@ -719,6 +786,7 @@ pub(super) fn handle_quiescent_shadow(
                     target_st,
                     snapshot_digest: &refined_digest,
                     seed: Arc::clone(&refined_seed),
+                    rv: updated.metadata.resource_version.as_deref(),
                     has_wildcard_rbac: effective_footprint.has_wildcard_rbac,
                     has_unversioned_crd: effective_footprint.has_unversioned_custom_resources,
                 },
@@ -727,30 +795,6 @@ pub(super) fn handle_quiescent_shadow(
             )? {
                 return Ok(early);
             }
-            let status = ctx
-                .status(CupelPhase::RunningShadow)
-                .run_seq(pass2_run_seq)
-                .snapshot_invalidations(ctx.prev_snapshot_invalidations)
-                .active_assay(Some(ActiveAssayStatus {
-                    assay_id: pass2_assay_id.clone(),
-                    run_seq: pass2_run_seq,
-                    sandbox_namespace: pass2_ns,
-                    started_generation: ctx.generation,
-                    target_uid: target_st.uid.clone(),
-                    target_generation: target_st.generation,
-                    snapshot_digest: refined_digest,
-                    confirmed_field_managers: active_confirmed,
-                }))
-                .observed_field_managers(observed_list)
-                .wildcard_rbac(effective_footprint.has_wildcard_rbac)
-                .unversioned_crd(effective_footprint.has_unversioned_custom_resources)
-                .ready(
-                    "False",
-                    "RefiningFieldManagers",
-                    "confirmed shadow field managers; booted refined shadow oracle",
-                )
-                .build();
-            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
             let outcome = match sandboxes.poll_sandbox(&pass2_assay_id)? {
                 ShadowPollStatus::Settling { .. } => {
                     ReconcileOutcome::RequeueAfterSecs(shadow_poll_interval_secs(&ctx.cupel.spec))
@@ -806,6 +850,7 @@ pub(super) fn handle_terminal_poll(
                 reason: "ShadowTimedOut",
                 message: format!("shadow controller failed to settle within {elapsed_secs}s"),
                 drift_class: Some(DriftClass::WriteWarOrHotLoop),
+                rv: ctx.rv,
                 has_wildcard_rbac: poll.has_wildcard_rbac,
                 has_unversioned_crd: poll.has_unversioned_crd,
             },
@@ -821,6 +866,7 @@ pub(super) fn handle_terminal_poll(
                 reason: "SandboxFailed",
                 message: reason,
                 drift_class: None,
+                rv: ctx.rv,
                 has_wildcard_rbac: poll.has_wildcard_rbac,
                 has_unversioned_crd: poll.has_unversioned_crd,
             },

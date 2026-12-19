@@ -178,6 +178,11 @@ impl fmt::Display for ObjectKey {
     }
 }
 
+/// Annotation stamped onto scratch-only synthesized prerequisite resources
+/// (such as `<namespace>/default` `ServiceAccount`s seeded into `kine` so Pod
+/// admission works without copying production credentials).
+pub const SCRATCH_SYNTHESIZED_ANNOTATION: &str = "cupeler.org/scratch-synthesized";
+
 /// Reference to the target controller workload being assayed.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +198,15 @@ pub struct TargetRef {
     /// Target workload namespace; defaults to the `Cupel` object's namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+}
+
+impl TargetRef {
+    /// Returns `true` when this reference targets a supported non-empty
+    /// `apps/v1` `Deployment`.
+    #[must_use]
+    pub fn is_supported_deployment(&self) -> bool {
+        self.api_version == "apps/v1" && self.kind == "Deployment" && !self.name.trim().is_empty()
+    }
 }
 
 /// Operating mode of a [`Cupel`].

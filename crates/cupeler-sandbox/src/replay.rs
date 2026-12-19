@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use cupeler_core::canonical::{canonicalize_status, canonicalize_status_in_conditions};
 use cupeler_core::snapshot::ClusterSnapshot;
 use cupeler_types::ObjectKey;
 use serde_json::{Map, Value};
@@ -20,28 +21,103 @@ pub struct StatusReplayPatch {
     pub status_fragment: Value,
 }
 
-fn contains_fragment(existing: &Value, fragment: &Value) -> bool {
+fn list_map_key_match(field: Option<&str>, existing: &Value, item: &Value) -> bool {
+    let (Some(eo), Some(io)) = (existing.as_object(), item.as_object()) else {
+        return false;
+    };
+    if field == Some("conditions")
+        || (eo.contains_key("type")
+            && io.contains_key("type")
+            && eo.contains_key("status")
+            && io.contains_key("status"))
+    {
+        return eo.get("type").is_some() && eo.get("type") == io.get("type");
+    }
+    if field == Some("parents")
+        || (eo.contains_key("controllerName") && io.contains_key("controllerName"))
+    {
+        if eo.get("controllerName") != io.get("controllerName") {
+            return false;
+        }
+        return match (eo.get("parentRef"), io.get("parentRef")) {
+            (Some(ep), Some(ip)) => ep == ip,
+            (None, None) => true,
+            _ => false,
+        };
+    }
+    if let (Some(et), Some(it)) = (eo.get("type"), io.get("type")) {
+        if let (Some(ev), Some(iv)) = (eo.get("value"), io.get("value")) {
+            return et == it && ev == iv;
+        }
+        if let (Some(ea), Some(ia)) = (eo.get("address"), io.get("address")) {
+            return et == it && ea == ia;
+        }
+        if !eo.contains_key("value")
+            && !io.contains_key("value")
+            && !eo.contains_key("address")
+            && !io.contains_key("address")
+        {
+            return et == it;
+        }
+        return false;
+    }
+    if let (Some(en), Some(in_)) = (eo.get("name"), io.get("name")) {
+        return en == in_;
+    }
+    if let (Some(eip), Some(iip)) = (eo.get("ip"), io.get("ip")) {
+        return eip == iip;
+    }
+    if let (Some(eh), Some(ih)) = (eo.get("hostname"), io.get("hostname")) {
+        return eh == ih;
+    }
+    false
+}
+
+fn contains_fragment_canon(existing: &Value, fragment: &Value) -> bool {
     match (existing, fragment) {
         (Value::Object(e), Value::Object(f)) => f
             .iter()
-            .all(|(k, v)| e.get(k).is_some_and(|ev| contains_fragment(ev, v))),
+            .all(|(k, v)| e.get(k).is_some_and(|ev| contains_fragment_canon(ev, v))),
         (Value::Array(e), Value::Array(f)) => f
             .iter()
-            .all(|fi| e.iter().any(|ei| contains_fragment(ei, fi))),
+            .all(|fi| e.iter().any(|ei| contains_fragment_canon(ei, fi))),
         (a, b) => a == b,
     }
 }
 
-fn deep_merge(dst: &mut Value, src: &Value) {
+fn contains_fragment(existing: &Value, fragment: &Value) -> bool {
+    let e_canon = canonicalize_status(existing, &[]);
+    let f_canon = canonicalize_status(fragment, &[]);
+    contains_fragment_canon(&e_canon, &f_canon)
+}
+
+fn contains_fragment_in_field(existing: &Value, fragment: &Value, field: Option<&str>) -> bool {
+    let in_conditions = field == Some("conditions");
+    let e_canon = canonicalize_status_in_conditions(existing, in_conditions, &[]);
+    let f_canon = canonicalize_status_in_conditions(fragment, in_conditions, &[]);
+    contains_fragment_canon(&e_canon, &f_canon)
+}
+
+fn deep_merge_field(dst: &mut Value, src: &Value, field: Option<&str>) {
     match (dst, src) {
         (Value::Object(d), Value::Object(s)) => {
             for (k, v) in s {
-                deep_merge(d.entry(k.clone()).or_insert(Value::Null), v);
+                deep_merge_field(
+                    d.entry(k.clone()).or_insert(Value::Null),
+                    v,
+                    Some(k.as_str()),
+                );
             }
         }
         (Value::Array(d), Value::Array(s)) => {
             for item in s {
-                if !d.iter().any(|existing| contains_fragment(existing, item)) {
+                if let Some(existing) = d.iter_mut().find(|ex| list_map_key_match(field, ex, item))
+                {
+                    deep_merge_field(existing, item, None);
+                } else if !d
+                    .iter()
+                    .any(|existing| contains_fragment_in_field(existing, item, field))
+                {
                     d.push(item.clone());
                 }
             }
@@ -58,7 +134,7 @@ pub fn apply_status_replay(target: &mut Value, fragment: &Value) {
     let status = obj
         .entry("status".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    deep_merge(status, fragment);
+    deep_merge_field(status, fragment, None);
 }
 
 /// Computes `/status` replay patches for scratch objects whose saved
@@ -164,5 +240,74 @@ mod tests {
         );
         assert!(parents.iter().any(|p| p["controllerName"] == "other.io/gw"));
         assert!(compute_status_replays(&scratch, &replay_map).is_empty());
+    }
+
+    #[test]
+    fn upserts_conditions_without_duplicating_keys_and_ignores_volatile_timestamps() {
+        let dep_key =
+            ObjectKey::namespaced(GvrSelector::new("apps", "v1", "deployments"), "apps", "web");
+        let replay_map = BTreeMap::from([(
+            dep_key.clone(),
+            json!({
+                "conditions": [{
+                    "type": "Available",
+                    "status": "True",
+                    "reason": "MinimumReplicasAvailable",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z"
+                }],
+                "addresses": [
+                    {"type": "IPAddress", "value": "10.0.0.1"},
+                    {"type": "IPAddress", "value": "10.0.0.2"}
+                ]
+            }),
+        )]);
+
+        // Scratch already has Available=False with a newer timestamp and one IPAddress.
+        let mut scratch = ClusterSnapshot::default();
+        scratch.insert(StoredObject::new(
+            dep_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "apps"},
+                "status": {
+                    "conditions": [{
+                        "type": "Available",
+                        "status": "False",
+                        "reason": "MinimumReplicasUnavailable",
+                        "lastTransitionTime": "2026-01-02T00:00:00Z"
+                    }],
+                    "addresses": [
+                        {"type": "IPAddress", "value": "10.0.0.1"}
+                    ]
+                }
+            }),
+        ));
+
+        let patches = compute_status_replays(&scratch, &replay_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = scratch.get(&dep_key).expect("dep").clone();
+        apply_status_replay(&mut obj.raw, &patches[0].status_fragment);
+
+        // Must upsert the single Available condition (no duplicate type="Available")
+        // while keeping both distinct IPAddress values!
+        let conditions = obj.raw["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0]["type"], "Available");
+        assert_eq!(conditions[0]["status"], "True");
+        let addresses = obj.raw["status"]["addresses"]
+            .as_array()
+            .expect("addresses");
+        assert_eq!(addresses.len(), 2);
+
+        // Simulate scratch updating only lastTransitionTime on the condition: must remain quiescent!
+        obj.raw["status"]["conditions"][0]["lastTransitionTime"] = json!("2026-05-05T12:34:56Z");
+        scratch.insert(obj);
+        assert!(
+            compute_status_replays(&scratch, &replay_map).is_empty(),
+            "condition timestamp drift must not trigger repeated status replay patches"
+        );
     }
 }

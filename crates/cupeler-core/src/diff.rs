@@ -40,6 +40,23 @@ fn masked_managed_value<'a>(
     })
 }
 
+fn is_untouched_scratch_synthesized(obj: &StoredObject) -> bool {
+    if obj.key.gvr != GvrSelector::core("v1", "serviceaccounts") {
+        return false;
+    }
+    let is_synthesized = obj
+        .raw
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION))
+        .and_then(Value::as_str)
+        == Some("true");
+    is_synthesized
+        && !obj
+            .managers()
+            .any(|m| !crate::discovery::is_reserved_system_manager(m))
+}
+
 fn is_observable_child(
     key: &ObjectKey,
     shadow: &ClusterSnapshot,
@@ -52,7 +69,10 @@ fn is_observable_child(
     seed.stripped_children.contains(key)
         || seed.recovery_evidence_keys.contains(key)
         || (!seed.objects.contains_key(key)
-            && shadow.objects.contains_key(key)
+            && shadow
+                .objects
+                .get(key)
+                .is_some_and(|obj| !is_untouched_scratch_synthesized(obj))
             && footprint.allows_create(key))
 }
 
@@ -190,12 +210,7 @@ pub fn diff_observables_with_shadow_writes(
         }
     }
 
-    let all_input_uids: BTreeSet<String> = prod
-        .objects
-        .values()
-        .filter(|obj| footprint.allows_input(&obj.key))
-        .filter_map(|obj| obj.uid().map(ToString::to_string))
-        .collect();
+    let all_input_uids = footprint.collect_input_uids(prod);
 
     // 1a. Detect seeded non-child input existence mismatches (for example a stuck
     //     terminating input in prod whose finalizer was completed & deleted in shadow).
@@ -2077,5 +2092,72 @@ mod tests {
             cupeler_types::RemediationActionKind::None
         );
         assert!(payload_plan.executable_steps.is_empty());
+    }
+
+    #[test]
+    fn untouched_scratch_synthesized_default_sa_does_not_cause_unexpected_in_shadow() {
+        let sa_gvr = GvrSelector::core("v1", "serviceaccounts");
+        let sa_key = ObjectKey::namespaced(sa_gvr.clone(), "apps", "default");
+        let prod = ClusterSnapshot::default();
+        let seed = SanitizedSeed::default();
+
+        let mut footprint = DiscoveredFootprint::default();
+        footprint.output_gvrs.insert(sa_gvr.clone());
+        footprint
+            .output_scopes
+            .insert(sa_gvr.clone(), crate::discovery::ResourceScope::Cluster);
+        footprint
+            .creatable_output_scopes
+            .insert(sa_gvr, crate::discovery::ResourceScope::Cluster);
+
+        let mut shadow_untouched = ClusterSnapshot::default();
+        shadow_untouched.insert(StoredObject::new(
+            sa_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ServiceAccount",
+                "metadata": {
+                    "name": "default",
+                    "namespace": "apps",
+                    "annotations": {
+                        cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION: "true"
+                    },
+                    "managedFields": [
+                        {"manager": "kube-apiserver", "operation": "Update"}
+                    ]
+                },
+                "automountServiceAccountToken": false
+            }),
+        ));
+
+        let spec = base_spec();
+        assert!(
+            diff_observables(&prod, &shadow_untouched, &seed, &footprint, &spec).is_empty(),
+            "untouched scratch-synthesized default SA must not report UnexpectedInShadow"
+        );
+
+        // If a non-reserved operator manager mutates/recreates that SA in shadow, report it.
+        let mut shadow_mutated = ClusterSnapshot::default();
+        shadow_mutated.insert(StoredObject::new(
+            sa_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ServiceAccount",
+                "metadata": {
+                    "name": "default",
+                    "namespace": "apps",
+                    "annotations": {
+                        cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION: "true"
+                    },
+                    "managedFields": [
+                        {"manager": "tenant-op", "operation": "Apply"}
+                    ]
+                }
+            }),
+        ));
+        let divs = diff_observables(&prod, &shadow_mutated, &seed, &footprint, &spec);
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].key, sa_key);
+        assert_eq!(divs[0].kind, DivergenceKind::UnexpectedInShadow);
     }
 }

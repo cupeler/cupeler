@@ -14,7 +14,7 @@ use crate::hash::DeterministicHasher;
 use crate::ownership::{
     ChildOwnership, StatusOwnership, classify_all_children, get_path,
     is_allowed_root_input_comanaged_path, is_namespace_gvr, is_noise_gvr,
-    is_protected_identity_path, is_root_input_object, lease_gvr, matches_child_selector,
+    is_protected_identity_path, is_root_input_object, matches_child_selector,
 };
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, ListKeyScalar, StoredObject};
 
@@ -133,12 +133,7 @@ fn collect_input_uid_sets(
     extra_selectors: &[ChildSelector],
     recovery_evidence: &[ChildSelector],
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    let all_input_uids: BTreeSet<String> = prod
-        .objects
-        .values()
-        .filter(|obj| footprint.allows_input(&obj.key))
-        .filter_map(|obj| obj.uid().map(ToString::to_string))
-        .collect();
+    let all_input_uids = footprint.collect_input_uids(prod);
 
     let mut root_uids = BTreeSet::new();
     for obj in prod.objects.values() {
@@ -159,41 +154,6 @@ fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
         .values()
         .filter_map(|obj| obj.uid().map(ToString::to_string))
         .collect()
-}
-
-fn is_target_lease(obj: &StoredObject, footprint: &DiscoveredFootprint, target_ns: &str) -> bool {
-    if obj.key.gvr != lease_gvr() {
-        return false;
-    }
-    if obj.key.namespace.as_deref() != Some(target_ns) {
-        return false;
-    }
-    if obj
-        .managers()
-        .any(|m| footprint.target_managers.contains(m))
-    {
-        return true;
-    }
-    if footprint
-        .target_managers
-        .iter()
-        .any(|m| obj.key.name == *m || obj.key.name.starts_with(&format!("{m}-")))
-    {
-        return true;
-    }
-    if let Some(holder) = obj
-        .raw
-        .pointer("/spec/holderIdentity")
-        .and_then(Value::as_str)
-        && footprint.target_managers.iter().any(|m| {
-            holder == m
-                || holder.starts_with(&format!("{m}-"))
-                || holder.starts_with(&format!("{m}_"))
-        })
-    {
-        return true;
-    }
-    false
 }
 
 fn build_recovery_evidence_shell(obj: &StoredObject) -> StoredObject {
@@ -529,7 +489,7 @@ pub fn sanitize_snapshot(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     spec: &CupelSpec,
-    target_namespace: &str,
+    _target_namespace: &str,
 ) -> SanitizedSeed {
     let status_ownership = StatusOwnership::new(spec, footprint);
     let external_status_replay_map =
@@ -556,12 +516,6 @@ pub fn sanitize_snapshot(
     };
 
     for (key, obj) in &prod.objects {
-        if spec.pod_overrides.strip_leader_elect_flags
-            && is_target_lease(obj, footprint, target_namespace)
-        {
-            seed.stripped_children.insert(key.clone());
-            continue;
-        }
         if is_noise_gvr(&key.gvr) {
             continue;
         }
@@ -812,10 +766,11 @@ mod tests {
         };
 
         let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "minkgw-system");
-        // Child Service, extra-selector Secret, and Lease are stripped.
+        // Child Service and extra-selector Secret are stripped; noise Lease is dropped without entering stripped_children.
         assert!(seed.stripped_children.contains(&svc_key));
         assert!(seed.stripped_children.contains(&sec_key));
-        assert!(seed.stripped_children.contains(&lease_key));
+        assert!(!seed.stripped_children.contains(&lease_key));
+        assert!(!seed.objects.contains_key(&lease_key));
         assert!(!seed.objects.contains_key(&svc_key));
 
         // External LB status of stripped Service was captured for replay!
@@ -1971,14 +1926,19 @@ mod tests {
     }
 
     #[test]
-    fn noise_events_and_leases_are_dropped_and_holder_identity_matches_hashed_kubebuilder_lease() {
+    fn noise_events_and_leases_are_dropped_uniformly_without_mutating_seed_digest() {
         let ev_gvr = GvrSelector::core("v1", "events");
-        let lease = lease_gvr();
+        let lease = crate::ownership::lease_gvr();
         let cm_gvr = GvrSelector::core("v1", "configmaps");
 
         let ev_key = ObjectKey::namespaced(ev_gvr, "apps", "ev-1");
         let target_lease_key =
             ObjectKey::namespaced(lease.clone(), "minkgw-system", "8f3a1b2c.example.io");
+        let prefix_sibling_lease_key = ObjectKey::namespaced(
+            lease.clone(),
+            "minkgw-system",
+            "minkgw-controller-webhook-lock",
+        );
         let foreign_lease_key = ObjectKey::namespaced(lease, "minkgw-system", "other-controller");
         let cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "cfg");
 
@@ -2016,6 +1976,16 @@ mod tests {
             .get_mut(&foreign_lease_key)
             .expect("lease")
             .raw["spec"]["renewTime"] = json!("2026-01-01T00:00:02Z");
+        // Adding a sibling Deployment Lease with a colliding prefix in target_ns must not alter digest.
+        prod2.insert(StoredObject::new(
+            prefix_sibling_lease_key.clone(),
+            json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": "minkgw-controller-webhook-lock", "namespace": "minkgw-system"},
+                "spec": {"holderIdentity": "minkgw-controller-webhook-6b8f_1234", "renewTime": "2026-01-01T00:00:03Z"}
+            }),
+        ));
 
         let footprint = DiscoveredFootprint {
             input_gvrs: BTreeSet::from([cm_gvr]),
@@ -2026,9 +1996,12 @@ mod tests {
 
         let seed1 = sanitize_snapshot(&prod1, &footprint, &spec, "minkgw-system");
         let seed2 = sanitize_snapshot(&prod2, &footprint, &spec, "minkgw-system");
-        assert!(seed1.stripped_children.contains(&target_lease_key));
+        assert!(!seed1.stripped_children.contains(&target_lease_key));
+        assert!(!seed1.stripped_children.contains(&foreign_lease_key));
+        assert!(!seed2.stripped_children.contains(&prefix_sibling_lease_key));
         assert!(!seed1.objects.contains_key(&target_lease_key));
         assert!(!seed1.objects.contains_key(&foreign_lease_key));
+        assert!(!seed2.objects.contains_key(&prefix_sibling_lease_key));
         assert_eq!(seed1.objects.len(), 1);
         assert!(seed1.objects.contains_key(&cm_key));
         assert_eq!(seed1.digest(), seed2.digest());

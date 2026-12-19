@@ -412,8 +412,16 @@ pub fn reconcile_cupel(
     //    observed complete rollout (entering `WaitingPostRemediationQuiet`) even if
     //    the rollout finished between polls without observing `WaitingTargetRollout`.
     if !target_st.is_rollout_complete() {
+        let max_active_run_seq = sandboxes
+            .active_sandboxes(ns, name)
+            .into_iter()
+            .map(|sb| sb.run_seq)
+            .max()
+            .unwrap_or(0);
+        teardown_all_sandboxes(sandboxes, ns, name)?;
         let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
+            .run_seq(ctx.prev_counter.max(max_active_run_seq))
             .snapshot_invalidations(ctx.prev_snapshot_invalidations)
             .ready(
                 "False",
@@ -478,8 +486,16 @@ pub fn reconcile_cupel(
 
     match verdict {
         QuiescenceVerdict::InsufficientSamples | QuiescenceVerdict::Settling { .. } => {
+            let max_active_run_seq = sandboxes
+                .active_sandboxes(ns, name)
+                .into_iter()
+                .map(|sb| sb.run_seq)
+                .max()
+                .unwrap_or(0);
+            teardown_all_sandboxes(sandboxes, ns, name)?;
             let status = ctx
                 .status(CupelPhase::WaitingProdQuiescent)
+                .run_seq(ctx.prev_counter.max(max_active_run_seq))
                 .snapshot_invalidations(ctx.prev_snapshot_invalidations)
                 .wildcard_rbac(footprint.has_wildcard_rbac)
                 .unversioned_crd(footprint.has_unversioned_custom_resources)
@@ -518,7 +534,13 @@ pub fn reconcile_cupel(
             let confirmed_field_managers: Vec<String> =
                 footprint.confirmed_field_managers.iter().cloned().collect();
 
-            let existing_match = sandboxes.active_sandboxes(ns, name).into_iter().find(|sb| {
+            let active_sandboxes = sandboxes.active_sandboxes(ns, name);
+            let max_active_run_seq = active_sandboxes
+                .iter()
+                .map(|sb| sb.run_seq)
+                .max()
+                .unwrap_or(0);
+            let existing_match = active_sandboxes.into_iter().find(|sb| {
                 sb.started_generation == ctx.generation
                     && sb.snapshot_digest == snapshot_digest
                     && sb.target_uid == target_st.uid
@@ -530,7 +552,7 @@ pub fn reconcile_cupel(
                 (sb.assay_id, sb.sandbox_namespace, recovered_seq)
             } else {
                 teardown_all_sandboxes(sandboxes, ns, name)?;
-                let run_seq = ctx.prev_counter.saturating_add(1);
+                let run_seq = ctx.prev_counter.max(max_active_run_seq).saturating_add(1);
                 let assay_id = build_assay_id(&cupel, ns, name, ctx.generation, run_seq);
                 let sandbox_namespace = sandbox_namespace_name(&assay_id);
                 if let Some(early) = provision_sandbox(
@@ -542,6 +564,7 @@ pub fn reconcile_cupel(
                         target_st: &target_st,
                         snapshot_digest: &snapshot_digest,
                         seed: Arc::clone(&seed),
+                        rv: ctx.rv,
                         has_wildcard_rbac: footprint.has_wildcard_rbac,
                         has_unversioned_crd: footprint.has_unversioned_custom_resources,
                     },

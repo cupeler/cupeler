@@ -10,7 +10,10 @@ use cupeler_types::{
 };
 
 use super::shadow_assay::teardown_all_sandboxes;
-use super::status::{ReconcileCtx, build_assay_id, next_schedule_deadline, periodic};
+use super::status::{
+    ReconcileCtx, build_assay_id, next_schedule_deadline, periodic,
+    preserved_managers_across_restart,
+};
 use super::{FINALIZER_NAME, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome};
 use crate::port::{
     CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION,
@@ -19,9 +22,7 @@ use crate::port::{
 };
 
 pub(super) fn is_supported_target_ref(target_ref: &TargetRef) -> bool {
-    target_ref.api_version == "apps/v1"
-        && target_ref.kind == "Deployment"
-        && !target_ref.name.trim().is_empty()
+    target_ref.is_supported_deployment()
 }
 
 pub(super) fn same_target_ref(a: &TargetRef, b: &TargetRef, default_ns: &str) -> bool {
@@ -289,12 +290,14 @@ pub(super) fn handle_circuit_breaker(
 /// `lastRemediationAtSecs`) on `CupelStatus` *before* calling
 /// `unfence_and_restart_target`, ensuring a crash or status write conflict right
 /// after unfencing cannot lose attempt accounting or resume an aborted scrub.
+#[allow(clippy::too_many_arguments)]
 fn persist_remediation_receipt(
     ctx: &ReconcileCtx<'_>,
     receipt_assay_id: &str,
     outcome: RemediationReceiptOutcome,
     next_attempts: u32,
     updated_assay: Option<AssaySummary>,
+    preserved_managers: Option<(Vec<String>, String, i64)>,
     cluster: &mut impl ClusterPort,
 ) -> Result<(u32, u64, Option<String>), PortError> {
     let already_accounted = ctx.prev_last_rem_assay_id.as_deref() == Some(receipt_assay_id)
@@ -323,6 +326,7 @@ fn persist_remediation_receipt(
     let mut builder = ctx
         .status(CupelPhase::Remediating)
         .target_lock(Some(ctx.current_target_lock()))
+        .observed_field_managers_preserved(preserved_managers)
         .last_remediation_at(Some(ctx.now))
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(next_attempts)
@@ -357,6 +361,7 @@ fn abort_fence_scrub(
         RemediationReceiptOutcome::Aborted,
         next_attempts,
         updated_assay.clone(),
+        None,
         cluster,
     )?;
     cluster.unfence_and_restart_target(
@@ -455,12 +460,18 @@ pub(super) fn reconcile_pending_bounce(
         } else {
             CupelPhase::WaitingProdQuiescent
         };
+        let preserved = preserved_managers_across_restart(
+            &ctx.prev_observed_managers,
+            ctx.prev_observed_managers_target_uid.as_deref(),
+            ctx.prev_observed_managers_target_gen,
+            target_st,
+        );
         let status = ctx
             .status(phase)
             .target_lock(None)
             .pending_bounce(None)
             .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
+            .observed_field_managers_preserved(preserved)
             .last_remediation_at(Some(ctx.now))
             .remediation_generation(same_gen.then_some(ctx.generation))
             .remediation_attempts(if same_gen { pending.attempt_number } else { 0 })
@@ -537,12 +548,23 @@ pub(super) fn reconcile_pending_bounce(
         &pending.assay_id,
     ) {
         Ok(()) => {
+            let preserved = cluster
+                .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+                .ok()
+                .and_then(|post_st| {
+                    preserved_managers_across_restart(
+                        &ctx.prev_observed_managers,
+                        ctx.prev_observed_managers_target_uid.as_deref(),
+                        ctx.prev_observed_managers_target_gen,
+                        &post_st,
+                    )
+                });
             let status = ctx
                 .status(CupelPhase::Remediating)
                 .target_lock(None)
                 .pending_bounce(None)
                 .snapshot_invalidations(0)
-                .observed_field_managers(Vec::new())
+                .observed_field_managers_preserved(preserved)
                 .last_remediation_at(Some(ctx.now))
                 .remediation_generation(Some(ctx.generation))
                 .remediation_attempts(pending.attempt_number)
@@ -698,6 +720,13 @@ pub(super) fn drive_active_fence(
         .map(Some);
     };
 
+    let carried_fence_managers = preserved_managers_across_restart(
+        &ctx.prev_observed_managers,
+        ctx.prev_observed_managers_target_uid.as_deref(),
+        ctx.prev_observed_managers_target_gen,
+        target_st,
+    );
+
     if !target_st.are_pods_terminated() {
         let drain_timed_out = plan
             .fenced_at_secs
@@ -718,6 +747,7 @@ pub(super) fn drive_active_fence(
         let status = ctx
             .status(CupelPhase::Remediating)
             .target_lock(Some(ctx.current_target_lock()))
+            .observed_field_managers_preserved(carried_fence_managers)
             .ready(
                 "False",
                 "WaitingTargetFenceDrain",
@@ -784,6 +814,7 @@ pub(super) fn drive_active_fence(
         RemediationReceiptOutcome::Completed,
         next_attempts,
         None,
+        carried_fence_managers.clone(),
         cluster,
     )?;
 
@@ -794,11 +825,19 @@ pub(super) fn drive_active_fence(
         Some(&ctx.owner_tag),
         &format!("resume-g{}-r{}", ctx.generation, ctx.prev_counter),
     )?;
+    let post_unfence_managers = carried_fence_managers.and_then(|(mgrs, uid, gen_n)| {
+        cluster
+            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+            .ok()
+            .and_then(|post_st| {
+                preserved_managers_across_restart(&mgrs, Some(uid.as_str()), Some(gen_n), &post_st)
+            })
+    });
     let next_status = ctx
         .status(CupelPhase::Remediating)
         .target_lock(None)
         .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
+        .observed_field_managers_preserved(post_unfence_managers)
         .last_remediation_at(Some(accounted_rem_at))
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(accounted_attempts)

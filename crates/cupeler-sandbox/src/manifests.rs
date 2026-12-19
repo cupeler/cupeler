@@ -755,22 +755,57 @@ fn build_shadow_pod_security_context(
     }
 }
 
+fn is_unsafe_downward_api_items(
+    items: Option<&[k8s_openapi::api::core::v1::DownwardAPIVolumeFile]>,
+) -> bool {
+    items.unwrap_or(&[]).iter().any(|item| {
+        item.field_ref.as_ref().is_some_and(|fr| {
+            matches!(
+                fr.field_path.as_str(),
+                "metadata.namespace" | "metadata.name" | "metadata.uid" | "spec.serviceAccountName"
+            )
+        })
+    })
+}
+
 fn validate_shadow_volume(vol: &Volume) -> Result<(), SandboxError> {
+    let safe_config_map = vol
+        .config_map
+        .as_ref()
+        .is_some_and(|cm| cm.optional == Some(true));
+    let safe_secret = vol
+        .secret
+        .as_ref()
+        .is_some_and(|sec| sec.optional == Some(true));
+    let safe_downward_api = vol
+        .downward_api
+        .as_ref()
+        .is_some_and(|da| !is_unsafe_downward_api_items(da.items.as_deref()));
+    let safe_projected = vol.projected.as_ref().is_some_and(|p| {
+        let sources = p.sources.as_deref().unwrap_or(&[]);
+        !sources.is_empty()
+            && sources.iter().all(|s| {
+                s.service_account_token.is_none()
+                    && s.config_map
+                        .as_ref()
+                        .is_none_or(|cm| cm.optional == Some(true))
+                    && s.secret
+                        .as_ref()
+                        .is_none_or(|sec| sec.optional == Some(true))
+                    && s.downward_api
+                        .as_ref()
+                        .is_none_or(|da| !is_unsafe_downward_api_items(da.items.as_deref()))
+                    && (s.config_map.is_some()
+                        || s.secret.is_some()
+                        || s.downward_api.is_some()
+                        || s.cluster_trust_bundle.is_some())
+            })
+    });
     let has_safe_source = vol.empty_dir.is_some()
-        || vol.config_map.is_some()
-        || vol.secret.is_some()
-        || vol.downward_api.is_some()
-        || vol.projected.as_ref().is_some_and(|p| {
-            let sources = p.sources.as_deref().unwrap_or(&[]);
-            !sources.is_empty()
-                && sources.iter().all(|s| {
-                    s.service_account_token.is_none()
-                        && (s.config_map.is_some()
-                            || s.secret.is_some()
-                            || s.downward_api.is_some()
-                            || s.cluster_trust_bundle.is_some())
-                })
-        });
+        || safe_config_map
+        || safe_secret
+        || safe_downward_api
+        || safe_projected;
     let sanitized = Volume {
         name: vol.name.clone(),
         empty_dir: vol.empty_dir.clone(),
@@ -782,7 +817,7 @@ fn validate_shadow_volume(vol: &Volume) -> Result<(), SandboxError> {
     };
     if !has_safe_source || sanitized != *vol {
         return Err(SandboxError::InvalidManifest(format!(
-            "allowlisted volume `{}` uses an unsupported or unsafe source for a restricted shadow Pod",
+            "allowlisted volume `{}` uses an unsupported, non-optional unstaged Secret/ConfigMap, or sandbox-identity downwardAPI source for a restricted shadow Pod",
             vol.name
         )));
     }
@@ -1254,6 +1289,7 @@ mod tests {
                                 config_map: Some(
                                     k8s_openapi::api::core::v1::ConfigMapVolumeSource {
                                         name: "cfg".into(),
+                                        optional: Some(true),
                                         ..Default::default()
                                     },
                                 ),
@@ -1880,7 +1916,8 @@ mod tests {
             Some(&Some("10.96.0.10".into()))
         );
 
-        // Unsafe allowlisted volumes (hostPath, PVC, projected serviceAccountToken) must be rejected.
+        // Unsafe allowlisted volumes (hostPath, PVC, projected serviceAccountToken,
+        // non-optional unstaged Secret/ConfigMap, and sandbox-identity downwardAPI) must be rejected.
         let unsafe_volumes = [
             Volume {
                 name: "bad-vol".into(),
@@ -1912,6 +1949,74 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            Volume {
+                name: "bad-vol".into(),
+                secret: Some(k8s_openapi::api::core::v1::SecretVolumeSource {
+                    secret_name: Some("prod-tls".into()),
+                    optional: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                config_map: Some(k8s_openapi::api::core::v1::ConfigMapVolumeSource {
+                    name: "prod-cfg".into(),
+                    optional: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
+                    items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                        path: "namespace".into(),
+                        field_ref: Some(ObjectFieldSelector {
+                            field_path: "metadata.namespace".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                projected: Some(ProjectedVolumeSource {
+                    sources: Some(vec![VolumeProjection {
+                        downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIProjection {
+                            items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                                path: "pod-name".into(),
+                                field_ref: Some(ObjectFieldSelector {
+                                    field_path: "metadata.name".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }]),
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                projected: Some(ProjectedVolumeSource {
+                    sources: Some(vec![VolumeProjection {
+                        config_map: Some(k8s_openapi::api::core::v1::ConfigMapProjection {
+                            name: "unstaged-cm".into(),
+                            optional: None,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         ];
         for bad_vol in unsafe_volumes {
             let mut bad_dep = dep.clone();
@@ -1931,5 +2036,49 @@ mod tests {
                 .is_err()
             );
         }
+
+        // Optional ConfigMap/Secret and non-identity downwardAPI volumes remain accepted.
+        let safe_volumes = vec![
+            Volume {
+                name: "opt-cm".into(),
+                config_map: Some(k8s_openapi::api::core::v1::ConfigMapVolumeSource {
+                    name: "optional-cfg".into(),
+                    optional: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "safe-da".into(),
+                downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
+                    items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                        path: "labels".into(),
+                        field_ref: Some(ObjectFieldSelector {
+                            field_path: "metadata.labels".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let mut safe_dep = dep;
+        safe_dep.spec.template.spec.as_mut().expect("spec").volumes = Some(safe_volumes);
+        let safe_overrides = PodOverrides {
+            allowed_volume_names: vec!["opt-cm".into(), "safe-da".into()],
+            ..PodOverrides::default()
+        };
+        assert!(
+            build_shadow_pod(
+                &safe_dep,
+                "cupeler-assay-1",
+                "kc",
+                "10.96.0.10",
+                &safe_overrides
+            )
+            .is_ok()
+        );
     }
 }

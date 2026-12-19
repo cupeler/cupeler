@@ -7237,3 +7237,468 @@ fn unchanged_metadata_only_recovery_marker_converges_without_fencing_or_deleting
         .expect("st");
     assert_eq!(st.phase, CupelPhase::Converged);
 }
+
+#[test]
+fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespace() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    // Part A: Status write conflict during RefiningFieldManagers keeps Pass 1 alive
+    // and never loses learned managers or collides on a terminating Namespace.
+    let mut inner = setup_cluster(AssayMode::Audit);
+    inner
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .info
+        .rbac_rules[0]
+        .resources
+        .push("gateways".into());
+    inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr.clone(), "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1}
+        }),
+    ));
+    inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr.clone(), "infra", "helm-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "helm-svc",
+                "namespace": "infra",
+                "uid": "helm-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "helm", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 8080}]}
+        }),
+    ));
+    inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr.clone(), "infra", "gw-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "gw-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+        }),
+    ));
+    let mut cluster = FailOnceCluster {
+        inner,
+        fail_target_read_once: false,
+        fail_strip_once: false,
+        fail_status_update_once: false,
+    };
+    let svc_gvr_sim = svc_gvr.clone();
+    let mut sb = InMemorySandboxBackend::with_simulator(move |req| {
+        let mut out = ClusterSnapshot {
+            objects: req.seed.objects.clone(),
+        };
+        let gw_key = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+            "infra",
+            "gw",
+        );
+        if let Some(gw) = req.seed.objects.get(&gw_key) {
+            let gw_uid = gw.uid().unwrap_or("gw-uid-1");
+            out.insert(StoredObject::new(
+                ObjectKey::namespaced(svc_gvr_sim.clone(), "infra", "gw-svc"),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "gw-svc",
+                        "namespace": "infra",
+                        "ownerReferences": [{
+                            "apiVersion": "gateway.networking.k8s.io/v1",
+                            "kind": "Gateway",
+                            "name": "gw",
+                            "uid": gw_uid,
+                            "controller": true
+                        }],
+                        "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                    },
+                    "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+                }),
+            ));
+        }
+        ShadowPollStatus::Quiescent(out)
+    });
+    sb.start_settling = true;
+
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin");
+    // Boot Pass 1 (settling).
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("boot pass1"),
+        ReconcileOutcome::RequeueAfterSecs(7)
+    );
+    let pass1_id = sb.active_sandboxes("minkgw-system", "cpl")[0]
+        .assay_id
+        .clone();
+    assert_eq!(sb.total_provisioned, 1);
+
+    // Advance Pass 1 to Quiescent and inject status-write failure during RefiningFieldManagers.
+    sb.advance_all();
+    cluster.fail_status_update_once = true;
+    assert!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).is_err(),
+        "status write conflict during RefiningFieldManagers should surface error"
+    );
+    // Pass 1 sandbox MUST still be intact (not torn down) and Pass 2 MUST NOT have been provisioned yet!
+    let active_after_err = sb.active_sandboxes("minkgw-system", "cpl");
+    assert_eq!(active_after_err.len(), 1);
+    assert_eq!(active_after_err[0].assay_id, pass1_id);
+    assert_eq!(sb.total_provisioned, 1);
+
+    // Retry succeeds cleanly: persists learned manager, tears down Pass 1, boots Pass 2 (r2), settles & converges.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("retry refine"),
+        ReconcileOutcome::RequeueAfterSecs(7)
+    );
+    let pass2_info = sb.active_sandboxes("minkgw-system", "cpl")[0].clone();
+    assert_eq!(pass2_info.run_seq, 2);
+    assert_ne!(pass2_info.assay_id, pass1_id);
+    let st_refining = cluster
+        .inner
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_refining.observed_field_managers, vec!["manager"]);
+    assert_eq!(st_refining.assay_run_counter, 2);
+
+    sb.advance_all();
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("converge"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    assert_eq!(sb.total_provisioned, 2);
+    assert_eq!(
+        cluster
+            .inner
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st")
+            .phase,
+        CupelPhase::Converged
+    );
+
+    // Part B: Status write failure at Step 12 (`RunningShadow`) followed by a
+    // snapshot_digest shift must tear down r1 and allocate r2 (never reusing r1's Namespace).
+    let mut inner_b = setup_cluster(AssayMode::Audit);
+    inner_b
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .info
+        .rbac_rules[0]
+        .resources
+        .push("gateways".into());
+    let gw_key = ObjectKey::namespaced(gw_gvr, "infra", "gw");
+    inner_b.objects.insert(StoredObject::new(
+        gw_key.clone(),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    let mut cluster_b = FailOnceCluster {
+        inner: inner_b,
+        fail_target_read_once: false,
+        fail_strip_once: false,
+        fail_status_update_once: false,
+    };
+    let mut sb_b = InMemorySandboxBackend::with_simulator(|req| {
+        ShadowPollStatus::Quiescent(ClusterSnapshot {
+            objects: req.seed.objects.clone(),
+        })
+    });
+    sb_b.start_settling = true;
+
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("fin b");
+    cluster_b.fail_status_update_once = true;
+    assert!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).is_err(),
+        "Step 12 RunningShadow status conflict should fail after provisioning r1"
+    );
+    let orphaned_r1 = sb_b.active_sandboxes("minkgw-system", "cpl")[0].clone();
+    assert_eq!(orphaned_r1.run_seq, 1);
+
+    // Mutate prod input so snapshot_digest shifts before retry.
+    cluster_b.inner.objects.insert(StoredObject::new(
+        gw_key,
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 2},
+            "spec": {"gatewayClassName": "minkgw-v2"}
+        }),
+    ));
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("retry shifted"),
+        ReconcileOutcome::RequeueAfterSecs(7)
+    );
+    let active_b = sb_b.active_sandboxes("minkgw-system", "cpl");
+    assert_eq!(active_b.len(), 1);
+    assert_eq!(
+        active_b[0].run_seq, 2,
+        "must advance past orphaned r1 rather than colliding on terminating Namespace"
+    );
+    assert_ne!(active_b[0].sandbox_namespace, orphaned_r1.sandbox_namespace);
+}
+
+#[test]
+fn observed_field_managers_survive_self_initiated_bounce_and_fence_restarts() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let svc_gvr = GvrSelector::core("v1", "services");
+    let gw_key = ObjectKey::namespaced(gw_gvr, "infra", "gw");
+    let svc_key = ObjectKey::namespaced(svc_gvr.clone(), "infra", "gw-svc");
+    let helm_key = ObjectKey::namespaced(svc_gvr.clone(), "infra", "helm-svc");
+    let orphan_key = ObjectKey::namespaced(svc_gvr.clone(), "infra", "orphan-svc");
+
+    let make_sim = move |svc_gvr_sim: GvrSelector| {
+        InMemorySandboxBackend::with_simulator(move |req| {
+            let mut out = ClusterSnapshot {
+                objects: req.seed.objects.clone(),
+            };
+            let gw_k = ObjectKey::namespaced(
+                GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+                "infra",
+                "gw",
+            );
+            if let Some(gw) = req.seed.objects.get(&gw_k) {
+                let gw_uid = gw.uid().unwrap_or("gw-uid-1");
+                out.insert(StoredObject::new(
+                    ObjectKey::namespaced(svc_gvr_sim.clone(), "infra", "gw-svc"),
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {
+                            "name": "gw-svc",
+                            "namespace": "infra",
+                            "ownerReferences": [{
+                                "apiVersion": "gateway.networking.k8s.io/v1",
+                                "kind": "Gateway",
+                                "name": "gw",
+                                "uid": gw_uid,
+                                "controller": true
+                            }],
+                            "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                        },
+                        "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+                    }),
+                ));
+            }
+            ShadowPollStatus::Quiescent(out)
+        })
+    };
+
+    // Part A: BounceTargetPods preserves observedFieldManagers ("manager") onto the
+    // post-bounce Deployment generation so verification completes in ONE sandbox pass.
+    let mut cluster = setup_cluster(AssayMode::Remediate);
+    cluster
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .info
+        .rbac_rules[0]
+        .resources
+        .push("gateways".into());
+    cluster.objects.insert(StoredObject::new(
+        gw_key.clone(),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1}
+        }),
+    ));
+    cluster.objects.insert(StoredObject::new(
+        helm_key.clone(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "helm-svc",
+                "namespace": "infra",
+                "uid": "helm-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "helm", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 8080}]}
+        }),
+    ));
+    // Missing `gw-svc` in prod -> BounceTargetPods after Pass 1 learns "manager" and Pass 2 refines helm-svc.
+    let mut sb = make_sim(svc_gvr.clone());
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin");
+    // Pass 1 discovers "manager" and boots Pass 2 (RefiningFieldManagers).
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("pass1 refine"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    // Pass 2 detects missing `gw-svc` and executes BounceTargetPods.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("pass2 bounce"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    assert_eq!(sb.total_provisioned, 2);
+    let post_bounce_gen =
+        cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation;
+    let st_post_bounce = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_post_bounce.observed_field_managers, vec!["manager"]);
+    assert_eq!(
+        st_post_bounce.observed_managers_target_generation,
+        Some(post_bounce_gen)
+    );
+
+    // Simulate bounced controller recreating `gw-svc`, settle quiet window, and verify in 1 pass!
+    cluster.objects.insert(StoredObject::new(
+        svc_key.clone(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "gw-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+        }),
+    ));
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("start quiet"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    cluster.now_secs += 30;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("verify 1 pass"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    assert_eq!(
+        sb.total_provisioned, 3,
+        "post-bounce verification should reuse preserved observedFieldManagers in 1 sandbox pass"
+    );
+
+    // Part B: Fence -> scrub -> unfence preserves observedFieldManagers across both
+    // the scale-to-0 fence generation bump AND the unfence/restart generation bump.
+    cluster.objects.insert(StoredObject::new(
+        orphan_key,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "orphan-svc",
+                "namespace": "infra",
+                "uid": "orphan-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "deleted-gw",
+                    "uid": "deleted-uid",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP"}
+        }),
+    ));
+    cluster.now_secs += 300;
+    // Periodic re-assay runs in 1 pass (reuses "manager"), detects orphan, and fences target.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fence"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    assert_eq!(sb.total_provisioned, 4);
+    // Scrub + unfence preserves "manager" onto post-unfence generation.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("scrub unfence"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    let post_unfence_gen =
+        cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation;
+    let st_post_unfence = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_post_unfence.observed_field_managers, vec!["manager"]);
+    assert_eq!(
+        st_post_unfence.observed_managers_target_generation,
+        Some(post_unfence_gen)
+    );
+
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("start quiet2"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    cluster.now_secs += 30;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("verify unfence"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    assert_eq!(
+        sb.total_provisioned, 5,
+        "post-unfence verification must also reuse observedFieldManagers in 1 sandbox pass"
+    );
+
+    // Part C: A subsequent external human rollout (generation + 1) STILL invalidates
+    // observedFieldManagers and triggers fresh 2-pass discovery.
+    cluster
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .generation += 1;
+    cluster.now_secs += 300;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("external rollout"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    assert_eq!(
+        sb.total_provisioned, 7,
+        "external rollout must invalidate cached managers and run Pass 1 + RefiningFieldManagers Pass 2"
+    );
+}

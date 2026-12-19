@@ -10,32 +10,27 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
     JSONSchemaProps, JSONSchemaPropsOrArray, JSONSchemaPropsOrBool,
 };
 use kube::CustomResourceExt;
+use serde::Deserialize;
 
-fn effective_schema(schema: &JSONSchemaProps) -> &JSONSchemaProps {
-    if schema.properties.is_some()
-        || schema.additional_properties.is_some()
-        || schema.items.is_some()
-    {
-        return schema;
+fn collect_all_of_branches<'a>(schema: &'a JSONSchemaProps, out: &mut Vec<&'a JSONSchemaProps>) {
+    if schema.type_.as_deref() == Some("null") {
+        return;
     }
-    for list in [&schema.all_of, &schema.any_of, &schema.one_of]
-        .into_iter()
-        .flatten()
-    {
-        for candidate in list {
-            if candidate.type_.as_deref() != Some("null")
-                && (candidate.properties.is_some()
-                    || candidate.additional_properties.is_some()
-                    || candidate.items.is_some()
-                    || candidate.all_of.is_some()
-                    || candidate.any_of.is_some()
-                    || candidate.one_of.is_some())
-            {
-                return effective_schema(candidate);
-            }
+    out.push(schema);
+    if let Some(all_of) = &schema.all_of {
+        for sub in all_of {
+            collect_all_of_branches(sub, out);
         }
     }
-    schema
+    for union_list in [&schema.any_of, &schema.one_of].into_iter().flatten() {
+        let non_null: Vec<&JSONSchemaProps> = union_list
+            .iter()
+            .filter(|c| c.type_.as_deref() != Some("null"))
+            .collect();
+        if non_null.len() == 1 {
+            collect_all_of_branches(non_null[0], out);
+        }
+    }
 }
 
 fn check_unknown_fields_against_schema(
@@ -43,72 +38,100 @@ fn check_unknown_fields_against_schema(
     schema: &JSONSchemaProps,
     path: &str,
 ) -> Result<(), CliError> {
-    if schema.x_kubernetes_preserve_unknown_fields == Some(true) {
+    let mut branches = Vec::new();
+    collect_all_of_branches(schema, &mut branches);
+    if branches
+        .iter()
+        .any(|b| b.x_kubernetes_preserve_unknown_fields == Some(true))
+    {
         return Ok(());
     }
-    let eff = effective_schema(schema);
-    if eff.x_kubernetes_preserve_unknown_fields == Some(true) {
-        return Ok(());
-    }
-    match val {
-        serde_json::Value::Object(map) => {
-            if let Some(props) = &eff.properties {
-                for (k, child) in map {
-                    let child_path = if path.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{path}.{k}")
-                    };
-                    if let Some(prop_schema) = props.get(k) {
-                        check_unknown_fields_against_schema(child, prop_schema, &child_path)?;
-                    } else if let Some(JSONSchemaPropsOrBool::Schema(ap)) =
-                        &eff.additional_properties
-                    {
-                        check_unknown_fields_against_schema(child, ap, &child_path)?;
-                    } else if matches!(
-                        &eff.additional_properties,
-                        None | Some(JSONSchemaPropsOrBool::Bool(false))
-                    ) {
-                        return Err(CliError::Validation(format!(
-                            "unknown field `{child_path}`"
-                        )));
+
+    // Handle genuine multi-branch anyOf / oneOf unions: succeed if any non-null branch accepts `val`.
+    for branch in &branches {
+        for union_list in [&branch.any_of, &branch.one_of].into_iter().flatten() {
+            let non_null: Vec<&JSONSchemaProps> = union_list
+                .iter()
+                .filter(|c| c.type_.as_deref() != Some("null"))
+                .collect();
+            if non_null.len() > 1 {
+                let mut first_err: Option<CliError> = None;
+                let mut matched = false;
+                for candidate in non_null {
+                    match check_unknown_fields_against_schema(val, candidate, path) {
+                        Ok(()) => {
+                            matched = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
                     }
                 }
-            } else if let Some(JSONSchemaPropsOrBool::Schema(ap)) = &eff.additional_properties {
-                for (k, child) in map {
-                    let child_path = format!("{path}.{k}");
-                    check_unknown_fields_against_schema(child, ap, &child_path)?;
+                if !matched && let Some(err) = first_err {
+                    return Err(err);
                 }
-            } else if matches!(
-                &eff.additional_properties,
-                Some(JSONSchemaPropsOrBool::Bool(false))
-            ) && let Some((k, _)) = map.iter().next()
-            {
+            }
+        }
+    }
+
+    match val {
+        serde_json::Value::Object(map) => {
+            let has_any_props = branches.iter().any(|b| b.properties.is_some());
+            let allows_any_additional = branches.iter().any(|b| {
+                matches!(
+                    &b.additional_properties,
+                    Some(JSONSchemaPropsOrBool::Bool(true))
+                )
+            });
+            let forbid_additional = branches.iter().any(|b| {
+                matches!(
+                    &b.additional_properties,
+                    Some(JSONSchemaPropsOrBool::Bool(false))
+                )
+            });
+            let additional_schemas: Vec<&JSONSchemaProps> = branches
+                .iter()
+                .filter_map(|b| match &b.additional_properties {
+                    Some(JSONSchemaPropsOrBool::Schema(ap)) => Some(ap.as_ref()),
+                    _ => None,
+                })
+                .collect();
+
+            for (k, child) in map {
                 let child_path = if path.is_empty() {
                     k.clone()
                 } else {
                     format!("{path}.{k}")
                 };
-                return Err(CliError::Validation(format!(
-                    "unknown field `{child_path}`"
-                )));
+                let matching_prop_schemas: Vec<&JSONSchemaProps> = branches
+                    .iter()
+                    .filter_map(|b| b.properties.as_ref().and_then(|p| p.get(k)))
+                    .collect();
+
+                if !matching_prop_schemas.is_empty() {
+                    for prop_schema in matching_prop_schemas {
+                        check_unknown_fields_against_schema(child, prop_schema, &child_path)?;
+                    }
+                } else if !additional_schemas.is_empty() {
+                    for ap in &additional_schemas {
+                        check_unknown_fields_against_schema(child, ap, &child_path)?;
+                    }
+                } else if !allows_any_additional && (has_any_props || forbid_additional) {
+                    return Err(CliError::Validation(format!(
+                        "unknown field `{child_path}`"
+                    )));
+                }
             }
             Ok(())
         }
         serde_json::Value::Array(items) => {
-            match &eff.items {
-                Some(JSONSchemaPropsOrArray::Schema(item_schema)) => {
-                    for (idx, item) in items.iter().enumerate() {
-                        check_unknown_fields_against_schema(
-                            item,
-                            item_schema,
-                            &format!("{path}[{idx}]"),
-                        )?;
-                    }
-                }
-                Some(JSONSchemaPropsOrArray::Schemas(schemas)) => {
-                    for (idx, item) in items.iter().enumerate() {
-                        if let Some(item_schema) = schemas.get(idx) {
+            for branch in &branches {
+                match &branch.items {
+                    Some(JSONSchemaPropsOrArray::Schema(item_schema)) => {
+                        for (idx, item) in items.iter().enumerate() {
                             check_unknown_fields_against_schema(
                                 item,
                                 item_schema,
@@ -116,8 +139,19 @@ fn check_unknown_fields_against_schema(
                             )?;
                         }
                     }
+                    Some(JSONSchemaPropsOrArray::Schemas(schemas)) => {
+                        for (idx, item) in items.iter().enumerate() {
+                            if let Some(item_schema) = schemas.get(idx) {
+                                check_unknown_fields_against_schema(
+                                    item,
+                                    item_schema,
+                                    &format!("{path}[{idx}]"),
+                                )?;
+                            }
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
             }
             Ok(())
         }
@@ -202,6 +236,81 @@ where
     }
 }
 
+fn validate_cupel_document(
+    raw: serde_yaml_ng::Value,
+    root_props: Option<&std::collections::BTreeMap<String, JSONSchemaProps>>,
+) -> Result<Cupel, CliError> {
+    let map = raw
+        .as_mapping()
+        .ok_or_else(|| CliError::Validation("Cupel manifest must be a YAML mapping".into()))?;
+    for key in map.keys() {
+        let Some(k) = key.as_str() else {
+            return Err(CliError::Validation("non-string top-level key".into()));
+        };
+        if !matches!(k, "apiVersion" | "kind" | "metadata" | "spec" | "status") {
+            return Err(CliError::Validation(format!(
+                "unknown top-level field `{k}`"
+            )));
+        }
+    }
+    if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
+        return Err(CliError::Validation(
+            "apiVersion must be `cupeler.org/v1alpha1`".into(),
+        ));
+    }
+    if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
+        return Err(CliError::Validation("kind must be `Cupel`".into()));
+    }
+    let raw_json: serde_json::Value =
+        serde_yaml_ng::from_value(raw.clone()).map_err(|e| CliError::Validation(e.to_string()))?;
+    if let Some(meta_val) = raw_json.get("metadata") {
+        let Some(meta_obj) = meta_val.as_object() else {
+            return Err(CliError::Validation(
+                "`metadata` must be a YAML mapping".into(),
+            ));
+        };
+        for k in meta_obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "annotations"
+                    | "creationTimestamp"
+                    | "deletionGracePeriodSeconds"
+                    | "deletionTimestamp"
+                    | "finalizers"
+                    | "generateName"
+                    | "generation"
+                    | "labels"
+                    | "managedFields"
+                    | "name"
+                    | "namespace"
+                    | "ownerReferences"
+                    | "resourceVersion"
+                    | "selfLink"
+                    | "uid"
+            ) {
+                return Err(CliError::Validation(format!(
+                    "unknown field `metadata.{k}`"
+                )));
+            }
+        }
+    }
+    if let Some(root_props) = root_props {
+        for section in ["spec", "status"] {
+            if let (Some(section_val), Some(section_schema)) =
+                (raw_json.get(section), root_props.get(section))
+            {
+                check_unknown_fields_against_schema(section_val, section_schema, section)?;
+            }
+        }
+    }
+    let cupel: Cupel =
+        serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
+    cupel
+        .validate()
+        .map_err(|errs| CliError::Validation(errs.join("; ")))?;
+    Ok(cupel)
+}
+
 /// Executes a parsed [`Command`], writing output to `out`.
 pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
     match cmd {
@@ -214,91 +323,54 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
         }
         Command::Validate { file } => {
             let content = fs::read_to_string(&file).map_err(|e| CliError::Io(e.to_string()))?;
-            let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content)
-                .map_err(|e| CliError::Validation(e.to_string()))?;
-            let map = raw.as_mapping().ok_or_else(|| {
-                CliError::Validation("Cupel manifest must be a YAML mapping".into())
-            })?;
-            for key in map.keys() {
-                let Some(k) = key.as_str() else {
-                    return Err(CliError::Validation("non-string top-level key".into()));
-                };
-                if !matches!(k, "apiVersion" | "kind" | "metadata" | "spec" | "status") {
-                    return Err(CliError::Validation(format!(
-                        "unknown top-level field `{k}`"
-                    )));
+            let mut docs = Vec::new();
+            for doc in serde_yaml_ng::Deserializer::from_str(&content) {
+                let raw = serde_yaml_ng::Value::deserialize(doc)
+                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                if raw.is_null() {
+                    continue;
                 }
+                docs.push(raw);
             }
-            if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
+            if docs.is_empty() {
                 return Err(CliError::Validation(
-                    "apiVersion must be `cupeler.org/v1alpha1`".into(),
+                    "Cupel manifest must contain at least one YAML document".into(),
                 ));
             }
-            if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
-                return Err(CliError::Validation("kind must be `Cupel`".into()));
-            }
-            let raw_json: serde_json::Value = serde_yaml_ng::from_value(raw.clone())
-                .map_err(|e| CliError::Validation(e.to_string()))?;
-            if let Some(meta_val) = raw_json.get("metadata") {
-                let Some(meta_obj) = meta_val.as_object() else {
-                    return Err(CliError::Validation(
-                        "`metadata` must be a YAML mapping".into(),
-                    ));
-                };
-                for k in meta_obj.keys() {
-                    if !matches!(
-                        k.as_str(),
-                        "annotations"
-                            | "creationTimestamp"
-                            | "deletionGracePeriodSeconds"
-                            | "deletionTimestamp"
-                            | "finalizers"
-                            | "generateName"
-                            | "generation"
-                            | "labels"
-                            | "managedFields"
-                            | "name"
-                            | "namespace"
-                            | "ownerReferences"
-                            | "resourceVersion"
-                            | "selfLink"
-                            | "uid"
-                    ) {
-                        return Err(CliError::Validation(format!(
-                            "unknown field `metadata.{k}`"
-                        )));
-                    }
-                }
-            }
             let crd = Cupel::crd();
-            if let Some(root_schema) = crd
+            let root_props = crd
                 .spec
                 .versions
                 .first()
                 .and_then(|v| v.schema.as_ref())
                 .and_then(|s| s.open_api_v3_schema.as_ref())
-                && let Some(root_props) = &root_schema.properties
-            {
-                for section in ["spec", "status"] {
-                    if let (Some(section_val), Some(section_schema)) =
-                        (raw_json.get(section), root_props.get(section))
-                    {
-                        check_unknown_fields_against_schema(section_val, section_schema, section)?;
+                .and_then(|root| root.properties.as_ref());
+
+            let mut validated = Vec::with_capacity(docs.len());
+            for (idx, raw) in docs.into_iter().enumerate() {
+                let cupel = validate_cupel_document(raw, root_props).map_err(|err| {
+                    if validated.is_empty() && idx == 0 {
+                        err
+                    } else {
+                        match err {
+                            CliError::Validation(msg) => {
+                                CliError::Validation(format!("document {}: {msg}", idx + 1))
+                            }
+                            other => other,
+                        }
                     }
-                }
+                })?;
+                validated.push(cupel);
             }
-            let cupel: Cupel =
-                serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
-            cupel
-                .validate()
-                .map_err(|errs| CliError::Validation(errs.join("; ")))?;
-            let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
-            writeln!(
-                out,
-                "valid Cupel {name} targeting {}/{}",
-                cupel.spec.target_ref.kind, cupel.spec.target_ref.name
-            )
-            .map_err(|e| CliError::Io(e.to_string()))?;
+            for cupel in validated {
+                let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
+                writeln!(
+                    out,
+                    "valid Cupel {name} targeting {}/{}",
+                    cupel.spec.target_ref.kind, cupel.spec.target_ref.name
+                )
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            }
             Ok(())
         }
         Command::Version => {
@@ -502,5 +574,100 @@ mod tests {
         )
         .expect_err("additionalProperties: false without properties must reject keys");
         assert!(err.to_string().contains("spec.unexpected"));
+    }
+
+    #[test]
+    fn check_unknown_fields_merges_multiple_all_of_branches() {
+        let mut branch_a_props = std::collections::BTreeMap::new();
+        branch_a_props.insert(
+            "alpha".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut branch_b_props = std::collections::BTreeMap::new();
+        branch_b_props.insert(
+            "beta".to_string(),
+            JSONSchemaProps {
+                type_: Some("integer".to_string()),
+                ..Default::default()
+            },
+        );
+        let combined = JSONSchemaProps {
+            all_of: Some(vec![
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(branch_a_props),
+                    ..Default::default()
+                },
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(branch_b_props),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        assert!(
+            check_unknown_fields_against_schema(
+                &serde_json::json!({"alpha": "ok", "beta": 2}),
+                &combined,
+                "spec"
+            )
+            .is_ok()
+        );
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"alpha": "ok", "beta": 2, "gamma": true}),
+            &combined,
+            "spec",
+        )
+        .expect_err("field absent from all allOf branches must be rejected");
+        assert!(err.to_string().contains("spec.gamma"));
+    }
+
+    #[test]
+    fn validate_handles_multi_document_yaml_streams() {
+        let mut ok_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            ok_tmp,
+            "---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n---\n"
+        )
+        .expect("write");
+        let ok_path = ok_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &ok_path], &mut out, &mut err), 0);
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(stdout.contains("valid Cupel first targeting Deployment/op-a"));
+        assert!(stdout.contains("valid Cupel second targeting Deployment/op-b"));
+
+        let mut bad_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            bad_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n  bogusField: true\n"
+        )
+        .expect("write");
+        let bad_path = bad_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &bad_path], &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(stderr.contains("document 2"));
+        assert!(stderr.contains("spec.bogusField"));
+
+        let mut empty_tmp = NamedTempFile::new().expect("tmp");
+        write!(empty_tmp, "---\n# comment only\n---\n").expect("write");
+        let empty_path = empty_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &empty_path], &mut out, &mut err), 2);
+        assert!(
+            String::from_utf8(err)
+                .expect("utf8")
+                .contains("at least one YAML document")
+        );
     }
 }

@@ -199,6 +199,7 @@ const BUILTIN_CONTROLLER_FINALIZERS: &[&str] = &[
     "kubernetes.io/pvc-protection",
     "kubernetes.io/pv-protection",
     "service.kubernetes.io/load-balancer-cleanup",
+    "batch.kubernetes.io/job-tracking",
 ];
 
 /// Normalizes a provisioned child object for prod vs shadow observable diffing.
@@ -545,6 +546,34 @@ mod tests {
         assert_eq!(
             canonicalize_child_object(&prod_dep, &empty_uid_map, &[]),
             canonicalize_child_object(&shadow_dep, &empty_uid_map, &[])
+        );
+
+        let job_key = ObjectKey::namespaced(GvrSelector::new("batch", "v1", "jobs"), "apps", "run");
+        let prod_job = StoredObject::new(
+            job_key.clone(),
+            json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "run",
+                    "namespace": "apps",
+                    "finalizers": ["batch.kubernetes.io/job-tracking"]
+                },
+                "spec": {"completions": 1}
+            }),
+        );
+        let shadow_job = StoredObject::new(
+            job_key,
+            json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "run", "namespace": "apps"},
+                "spec": {"completions": 1}
+            }),
+        );
+        assert_eq!(
+            canonicalize_child_object(&prod_job, &empty_uid_map, &[]),
+            canonicalize_child_object(&shadow_job, &empty_uid_map, &[])
         );
     }
 

@@ -112,10 +112,13 @@ flowchart TD
    database (failing with `CupelPhase::Inconclusive` /
    `AssayVerdict::SandboxFailed` if real referenced `Namespace` objects are
    missing, synthesizing credential-free `<ns>/default` `ServiceAccount`s with
-   `automountServiceAccountToken: false` for scratch Pod admission without
-   importing production credentials, and seeding deterministic CRD UIDs and
+   `automountServiceAccountToken: false` and `cupeler.org/scratch-synthesized: "true"`
+   for scratch Pod admission without importing production credentials (filtered
+   out of `read_kine_entries` and `diff_observables` whenever untouched by a
+   non-reserved field manager), and seeding deterministic CRD UIDs and
    `status.storedVersions`, projected via chunked Secrets while
-   `ClusterPort::snapshot_cluster` guarantees real `v1/Namespace` objects),
+   `ClusterPort::snapshot_cluster` unconditionally guarantees real
+   `v1/Namespace` objects for referenced namespaces and `target_ns`),
    start `kine` (`?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate`
    and `--metrics-bind-address=0`) + `kube-apiserver` (`"kube-apiserver"` in
    `command`, `--storage-media-type=application/json`,
@@ -137,12 +140,15 @@ flowchart TD
    control-plane writers such as `kubelet` and `kube-apiserver`, ignoring `time`
    drift, preferring newly created objects inside creatable scopes for
    `status.observedFieldManagers` bound to `observedManagersTargetUid` and
-   `observedManagersTargetGeneration` so subsequent scheduled assays reuse them
-   in 1 sandbox pass while new target generations reset cleanly, and preserving
-   object-local `changed_comanaged_paths` from other in-scope non-reserved
-   patch writers without granting them cluster-wide ownership), booting a
-   1-pass `RefiningFieldManagers` re-seed directly from `Arc::new(refined_seed)`
-   (without re-listing the cluster) and preserving non-explicit confirmed
+   `observedManagersTargetGeneration` so subsequent scheduled assays and
+   post-remediation verification after self-initiated bounces/unfences reuse
+   them in 1 sandbox pass while external target rollouts reset cleanly, and
+   preserving object-local `changed_comanaged_paths` from other in-scope
+   non-reserved patch writers without granting them cluster-wide ownership),
+   persisting `RefiningFieldManagers` status and monotonic `assayRunCounter`
+   before tearing down Pass 1 and booting a 1-pass re-seed directly from
+   `Arc::new(refined_seed)` (without re-listing the cluster or colliding on a
+   terminating sandbox `Namespace`) and preserving non-explicit confirmed
    managers even when Pass 2 makes zero non-status writes. Check target `UID`,
    `generation`, and rollout completion *before* interpreting terminal shadow
    outcomes, and re-verify prod quiescence plus `SanitizedSeed::digest()`
@@ -158,18 +164,20 @@ flowchart TD
    `ipFamilyPolicy` and headless `"clusterIP": "None"`, directly provisioned
    `Pod` `kube-api-access-*` SA token volumes, bound PVC provisioner/node
    annotations, intermediate child UID links, built-in controller metadata
-   stamps, and `spec.diff.ignorePaths`) and diff whole canonical objects
-   (`Live Prod Observable` vs. `Fresh Shadow Observable`).
+   stamps and finalizers including `batch.kubernetes.io/job-tracking`, and
+   `spec.diff.ignorePaths`) and diff whole canonical objects (`Live Prod
+   Observable` vs. `Fresh Shadow Observable`).
 6. **Guarded Remediation (`audit` vs. `remediate`):**
    - *Same-namespace, target-SA & conditional target-revision enforcement:*
      `Cupel` targets are validated against the `Cupel` namespace and
      `spec.discovery` / `spec.statusStrip` selectors are bounded by the target
-     `ServiceAccount`'s RBAC (retrying `UnauthorizedDiscoveryPolicy` and
-     `DiscoveryIncomplete` on the periodic schedule so external RBAC grants
-     recover without editing the `Cupel`, requiring named `"delete"`—not
-     `"deletecollection"`—for object deletion preflight and `Remediate`
-     selectors, and keeping `recoveryEvidence` objects report-only rather than
-     auto-deleting ambiguous markers); every delete/strip enforces target-SA
+     `ServiceAccount`'s RBAC (intersecting read and `/status`-write scopes
+     across namespaces for `statusStrip`, retrying
+     `UnauthorizedDiscoveryPolicy` and `DiscoveryIncomplete` on the periodic
+     schedule so external RBAC grants recover without editing the `Cupel`,
+     requiring named `"delete"`—not `"deletecollection"`—for object deletion
+     preflight and `Remediate` selectors, and keeping `recoveryEvidence`
+     objects report-only rather than auto-deleting ambiguous markers); every delete/strip enforces target-SA
      impersonation, `uid`/`resourceVersion` preconditions (treating
      already-terminating finalizing objects matching `uid` as idempotently
      deleted on retry), and `remediation.maxScrubOps` plus a
@@ -342,4 +350,4 @@ ESR explorer**:
 | **ClusterPort** | Atomic per-step operations with `resourceVersion`/`uid`/target-revision CAS checks, target-SA RBAC enforcement, `NotFound` eviction, sticky scrub faults, and multi-write transient transport fault countdowns | Concurrent HTTP/TLS calls over `kube::Client` | Single-key controller queue, CAS + `TargetExpectedRevision` preconditions, write-ahead locks, durable `lastRemediationAssayId` receipts, 2-phase drain (`DrainFencedPods` / `terminatingReplicas`), and target-SA impersonation |
 | **Reconcile Atomicity** | Each `reconcile_cupel` call runs atomically between modeled steps | `kube-runtime` serializes per-object reconciles | Keep controller state strictly in cluster objects |
 | **Sandbox Lifecycle** | `InMemorySandboxBackend::with_simulator` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` validates seed namespaces, emits `managedFields`, and settles, fails, or times out | Real `kine` (WAL) + `kube-apiserver` (webhooks/ResourceQuota disabled) + shadow Pod startup | Digest/target/quiescence invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
-| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow timeouts, `RefiningFieldManagers`, and `ControllerRestart` faults | Unbounded cluster timeline | 11 targeted exhaustive scenarios + retry-bound + mutant tests in CI |
+| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow timeouts, `RefiningFieldManagers`, `BounceTargetPods` + faults, and `ControllerRestart` faults | Unbounded cluster timeline | 12 targeted exhaustive scenarios + retry-bound + mutant tests in CI |

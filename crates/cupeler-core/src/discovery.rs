@@ -110,11 +110,16 @@ impl ControllerTargetInfo {
     }
 
     /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
-    /// updating/patching the `/status` subresource (or main resource when no
-    /// `/status` subresource is enabled) of `key`.
+    /// both reading `key` and updating/patching the `/status` subresource (or
+    /// main resource when no `/status` subresource is enabled) of `key`.
     #[must_use]
     pub fn can_strip_status(&self, key: &cupeler_types::ObjectKey) -> bool {
         self.allows_gvr(
+            &key.gvr,
+            key.namespace.as_deref(),
+            &["get", "list", "watch"],
+            None,
+        ) && (self.allows_gvr(
             &key.gvr,
             key.namespace.as_deref(),
             &["update", "patch"],
@@ -124,7 +129,7 @@ impl ControllerTargetInfo {
             key.namespace.as_deref(),
             &["update", "patch"],
             None,
-        )
+        ))
     }
 }
 
@@ -228,24 +233,28 @@ pub fn validate_discovery_rbac(
             ));
             continue;
         }
-        if target
-            .granted_scope_for_gvr(&rule.gvr, &read_verbs, None)
-            .is_none()
-        {
+        let read_scope = target.granted_scope_for_gvr(&rule.gvr, &read_verbs, None);
+        if read_scope.is_none() {
             errors.push(format!(
                 "target ServiceAccount is not authorized to read statusStrip `{}`",
                 rule.gvr
             ));
         }
-        let has_status_write = target
-            .granted_scope_for_gvr(&rule.gvr, &status_write_verbs, Some("status"))
-            .is_some()
-            || target
-                .granted_scope_for_gvr(&rule.gvr, &status_write_verbs, None)
-                .is_some();
-        if !has_status_write {
+        let write_scope = merge_optional_scopes(
+            target.granted_scope_for_gvr(&rule.gvr, &status_write_verbs, Some("status")),
+            target.granted_scope_for_gvr(&rule.gvr, &status_write_verbs, None),
+        );
+        if write_scope.is_none() {
             errors.push(format!(
                 "target ServiceAccount is not authorized to write statusStrip `{}/status`",
+                rule.gvr
+            ));
+        }
+        if let (Some(rs), Some(ws)) = (read_scope, write_scope)
+            && rs.intersect(&ws).is_none()
+        {
+            errors.push(format!(
+                "target ServiceAccount read and `/status` write scopes for statusStrip `{}` do not overlap in any namespace",
                 rule.gvr
             ));
         }
@@ -300,6 +309,23 @@ impl ResourceScope {
         }
     }
 
+    /// Intersects `self` with `other`, returning `None` when no namespaces overlap.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Cluster, rhs) => Some(rhs.clone()),
+            (lhs, Self::Cluster) => Some(lhs.clone()),
+            (Self::Namespaces(a), Self::Namespaces(b)) => {
+                let common: BTreeSet<String> = a.intersection(b).cloned().collect();
+                if common.is_empty() {
+                    None
+                } else {
+                    Some(Self::Namespaces(common))
+                }
+            }
+        }
+    }
+
     /// Returns `true` if `obj_ns` falls within this scope (`None` requires `Cluster`).
     #[must_use]
     pub fn allows_namespace(&self, obj_ns: Option<&str>) -> bool {
@@ -307,6 +333,20 @@ impl ResourceScope {
             Self::Cluster => true,
             Self::Namespaces(set) => obj_ns.is_some_and(|n| set.contains(n)),
         }
+    }
+}
+
+fn merge_optional_scopes(
+    a: Option<ResourceScope>,
+    b: Option<ResourceScope>,
+) -> Option<ResourceScope> {
+    match (a, b) {
+        (Some(mut lhs), Some(rhs)) => {
+            lhs.union_with(rhs);
+            Some(lhs)
+        }
+        (Some(s), None) | (None, Some(s)) => Some(s),
+        (None, None) => None,
     }
 }
 
@@ -527,6 +567,17 @@ impl DiscoveredFootprint {
     pub fn allows_any(&self, key: &cupeler_types::ObjectKey) -> bool {
         self.allows_input(key) || self.allows_output(key) || self.allows_status_output(key)
     }
+
+    /// Collects the `metadata.uid` values of all objects in `prod` within this
+    /// footprint's input scope.
+    #[must_use]
+    pub fn collect_input_uids(&self, prod: &crate::snapshot::ClusterSnapshot) -> BTreeSet<String> {
+        prod.objects
+            .values()
+            .filter(|obj| self.allows_input(&obj.key))
+            .filter_map(|obj| obj.uid().map(ToString::to_string))
+            .collect()
+    }
 }
 
 /// Canonical built-in Kubernetes API groups paired with `(default_version, omit_group_prefix_in_storage)`.
@@ -717,14 +768,25 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
                         {
                             match resolve_versions(group, base, &target.served_versions, spec) {
                                 Some(versions) => {
+                                    let write_scope =
+                                        ResourceScope::from_namespace(rule.namespace.as_deref());
                                     for ver in versions {
                                         let gvr = GvrSelector::new(group, ver, base);
-                                        fp.status_output_gvrs.insert(gvr.clone());
-                                        insert_scope(
-                                            &mut fp.status_output_scopes,
-                                            gvr,
-                                            rule.namespace.as_deref(),
-                                        );
+                                        if let Some(common) = target
+                                            .granted_scope_for_gvr(
+                                                &gvr,
+                                                &["get", "list", "watch"],
+                                                None,
+                                            )
+                                            .and_then(|rs| rs.intersect(&write_scope))
+                                        {
+                                            fp.status_output_gvrs.insert(gvr.clone());
+                                            insert_resource_scope(
+                                                &mut fp.status_output_scopes,
+                                                gvr,
+                                                common,
+                                            );
+                                        }
                                     }
                                 }
                                 None => fp.has_unversioned_custom_resources = true,
@@ -818,30 +880,44 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
         );
     }
     for rule in &spec.status_strip {
-        fp.status_output_gvrs.insert(rule.gvr.clone());
-        let sub_scope =
-            target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], Some("status"));
-        let main_scope = target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], None);
-        if sub_scope.is_none() && main_scope.is_none() {
-            insert_resource_scope(
-                &mut fp.status_output_scopes,
-                rule.gvr.clone(),
-                ResourceScope::Cluster,
-            );
-        } else {
-            if let Some(scope) = sub_scope {
-                insert_resource_scope(&mut fp.status_output_scopes, rule.gvr.clone(), scope);
+        let read_scope = target.granted_scope_for_gvr(&rule.gvr, &["get", "list", "watch"], None);
+        let write_scope = merge_optional_scopes(
+            target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], Some("status")),
+            target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], None),
+        );
+        match (&read_scope, &write_scope) {
+            (Some(rs), Some(ws)) => {
+                if let Some(common) = rs.intersect(ws) {
+                    fp.status_output_gvrs.insert(rule.gvr.clone());
+                    insert_resource_scope(&mut fp.status_output_scopes, rule.gvr.clone(), common);
+                }
+                fp.input_gvrs.insert(rule.gvr.clone());
+                insert_resource_scope(&mut fp.input_scopes, rule.gvr.clone(), rs.clone());
             }
-            if let Some(scope) = main_scope {
-                insert_resource_scope(&mut fp.status_output_scopes, rule.gvr.clone(), scope);
+            (Some(rs), None) => {
+                fp.input_gvrs.insert(rule.gvr.clone());
+                insert_resource_scope(&mut fp.input_scopes, rule.gvr.clone(), rs.clone());
             }
+            (None, Some(_)) => {
+                // Without read permission on the resource, status stripping is
+                // out of scope (and rejected by `validate_discovery_rbac`).
+            }
+            (None, None) if target.rbac_rules.is_empty() => {
+                fp.status_output_gvrs.insert(rule.gvr.clone());
+                insert_resource_scope(
+                    &mut fp.status_output_scopes,
+                    rule.gvr.clone(),
+                    ResourceScope::Cluster,
+                );
+                fp.input_gvrs.insert(rule.gvr.clone());
+                insert_resource_scope(
+                    &mut fp.input_scopes,
+                    rule.gvr.clone(),
+                    ResourceScope::Cluster,
+                );
+            }
+            (None, None) => {}
         }
-
-        fp.input_gvrs.insert(rule.gvr.clone());
-        let read_scope = target
-            .granted_scope_for_gvr(&rule.gvr, &["get", "list", "watch"], None)
-            .unwrap_or(ResourceScope::Cluster);
-        insert_resource_scope(&mut fp.input_scopes, rule.gvr.clone(), read_scope);
     }
 
     fp
@@ -1461,5 +1537,86 @@ mod tests {
         let errs = validate_discovery_rbac(&target, &spec, "apps")
             .expect_err("deletecollection alone must fail Remediate selector validation");
         assert!(errs.iter().any(|e| e.contains("extraChildSelector")));
+    }
+
+    #[test]
+    fn status_strip_intersects_read_and_status_write_scopes_across_namespaces() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let target_disjoint = ControllerTargetInfo {
+            deployment_name: "gw-op".into(),
+            namespace: "ns-a".into(),
+            service_account: "gw-sa".into(),
+            container_name: "op".into(),
+            served_versions: BTreeMap::from([(
+                ("gateway.networking.k8s.io".into(), "tcproutes".into()),
+                "v1".into(),
+            )]),
+            rbac_rules: vec![
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    namespace: Some("ns-a".into()),
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes/status".into()],
+                    verbs: vec!["patch".into(), "update".into()],
+                    namespace: Some("ns-b".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut spec = test_spec(DiscoveryPolicy::default());
+        spec.status_strip = vec![cupeler_types::StatusStripRule::whole_status(
+            route_gvr.clone(),
+        )];
+
+        let errs = validate_discovery_rbac(&target_disjoint, &spec, "ns-a")
+            .expect_err("disjoint read (ns-a) and status-write (ns-b) must fail validation");
+        assert!(
+            errs.iter().any(|e| e.contains("do not overlap")),
+            "expected overlap error, got {errs:?}"
+        );
+
+        let key_a = ObjectKey::namespaced(route_gvr.clone(), "ns-a", "r1");
+        let key_b = ObjectKey::namespaced(route_gvr.clone(), "ns-b", "r2");
+        let fp = discover_footprint(&target_disjoint, &spec);
+        assert!(fp.allows_input(&key_a));
+        assert!(!fp.allows_input(&key_b));
+        assert!(!fp.allows_status_output(&key_a));
+        assert!(!fp.allows_status_output(&key_b));
+        assert!(!fp.allows_any(&key_b));
+        assert!(!target_disjoint.can_strip_status(&key_a));
+        assert!(!target_disjoint.can_strip_status(&key_b));
+
+        // Partial overlap ({ns-a, ns-b} read ∩ {ns-b, ns-c} status-write = {ns-b})
+        let mut target_partial = target_disjoint;
+        target_partial.rbac_rules[0].namespace = Some("ns-b".into());
+        target_partial.rbac_rules.push(RbacRule {
+            api_groups: vec!["gateway.networking.k8s.io".into()],
+            resources: vec!["tcproutes".into()],
+            verbs: vec!["get".into(), "list".into(), "watch".into()],
+            namespace: Some("ns-a".into()),
+            ..Default::default()
+        });
+        target_partial.rbac_rules.push(RbacRule {
+            api_groups: vec!["gateway.networking.k8s.io".into()],
+            resources: vec!["tcproutes/status".into()],
+            verbs: vec!["patch".into()],
+            namespace: Some("ns-c".into()),
+            ..Default::default()
+        });
+
+        assert!(validate_discovery_rbac(&target_partial, &spec, "ns-a").is_ok());
+        let fp_partial = discover_footprint(&target_partial, &spec);
+        let key_c = ObjectKey::namespaced(route_gvr, "ns-c", "r3");
+        assert!(!fp_partial.allows_status_output(&key_a));
+        assert!(fp_partial.allows_status_output(&key_b));
+        assert!(!fp_partial.allows_status_output(&key_c));
+        assert!(!fp_partial.allows_any(&key_c));
     }
 }

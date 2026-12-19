@@ -214,6 +214,28 @@ pub fn build_assay_id(
     format!("{}{suffix}", &full_hex[..max_hex])
 }
 
+/// Preserves `managers` across a `cupeler`-initiated target workload mutation
+/// (fence, unfence/restart, or pod bounce) when `post_st` still has the exact
+/// same workload `uid` and advanced by at most one generation.
+pub(super) fn preserved_managers_across_restart(
+    managers: &[String],
+    prev_uid: Option<&str>,
+    prev_gen: Option<i64>,
+    post_st: &TargetWorkloadStatus,
+) -> Option<(Vec<String>, String, i64)> {
+    if managers.is_empty() {
+        return None;
+    }
+    let same_uid = prev_uid == Some(post_st.uid.as_str());
+    let valid_gen = prev_gen
+        .is_some_and(|pg| post_st.generation >= pg && post_st.generation <= pg.saturating_add(1));
+    if same_uid && valid_gen {
+        Some((managers.to_vec(), post_st.uid.clone(), post_st.generation))
+    } else {
+        None
+    }
+}
+
 pub(super) fn next_schedule_deadline(now: u64, interval_secs: u64) -> Option<u64> {
     (interval_secs > 0).then(|| now.saturating_add(interval_secs))
 }
@@ -337,6 +359,34 @@ impl<'a> StatusBuilder<'a> {
             }
         }
         self
+    }
+
+    pub(super) fn observed_field_managers_for(
+        mut self,
+        managers: Vec<String>,
+        target_uid: String,
+        target_generation: i64,
+    ) -> Self {
+        if managers.is_empty() {
+            self.observed_field_managers = Vec::new();
+            self.observed_managers_target_uid = None;
+            self.observed_managers_target_generation = None;
+        } else {
+            self.observed_field_managers = managers;
+            self.observed_managers_target_uid = Some(target_uid);
+            self.observed_managers_target_generation = Some(target_generation);
+        }
+        self
+    }
+
+    pub(super) fn observed_field_managers_preserved(
+        self,
+        preserved: Option<(Vec<String>, String, i64)>,
+    ) -> Self {
+        match preserved {
+            Some((managers, uid, gen_n)) => self.observed_field_managers_for(managers, uid, gen_n),
+            None => self.observed_field_managers(Vec::new()),
+        }
     }
 
     pub(super) fn last_assay(mut self, last_assay: Option<AssaySummary>) -> Self {

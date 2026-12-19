@@ -242,6 +242,7 @@ struct ModelClusterPort {
     fail_on_write_nth: Option<u8>,
     sticky_scrub_fault: Option<StickyScrubFault>,
     drain_on_fence: bool,
+    heal_on_bounce: Option<(ObjectKey, StoredObject)>,
     mutant: MutantMode,
 }
 
@@ -427,7 +428,11 @@ impl ClusterPort for ModelClusterPort {
     ) -> Result<(), PortError> {
         self.consume_fault()?;
         self.inner
-            .bounce_target_pods(ns, target_ref, expected, restart_token)
+            .bounce_target_pods(ns, target_ref, expected, restart_token)?;
+        if let Some((key, obj)) = self.heal_on_bounce.take() {
+            self.inner.objects.objects.insert(key, obj);
+        }
+        Ok(())
     }
 
     fn circuit_break_target(
@@ -502,6 +507,8 @@ impl ClusterPort for ModelClusterPort {
 struct ControllerState {
     queued: bool,
     timer_pending: Option<u64>,
+    error_retry_pending: bool,
+    last_wait_advance_sig: Option<(CupelPhase, String)>,
 }
 
 #[derive(Clone)]
@@ -567,6 +574,9 @@ fn canonical_cupel_json(c: &Cupel) -> Value {
             if active.contains_key("runSeq") {
                 active.insert("runSeq".into(), Value::from(0));
             }
+            if active.get("targetGeneration").is_some_and(Value::is_i64) {
+                active.insert("targetGeneration".into(), Value::from(0));
+            }
             if let Some(ns) = active.get("sandboxNamespace").and_then(Value::as_str) {
                 active.insert(
                     "sandboxNamespace".into(),
@@ -597,6 +607,7 @@ impl Sim {
             Some(StickyScrubFault::Conflict) => 2,
         });
         h.write_bool(self.cluster.drain_on_fence);
+        h.write_bool(self.cluster.heal_on_bounce.is_some());
         h.write_i32(self.initial_replicas);
 
         for ((ns, name), cupel) in &self.cluster.inner.cupels {
@@ -692,6 +703,15 @@ impl Sim {
         h.write_u8(0xa5);
 
         h.write_bool(self.controller.queued);
+        h.write_bool(self.controller.error_retry_pending);
+        match &self.controller.last_wait_advance_sig {
+            Some((phase, reason)) => {
+                h.write_u8(1);
+                h.write_u8(*phase as u8);
+                h.write_str(reason);
+            }
+            None => h.write_u8(0),
+        }
         match self.controller.timer_pending {
             Some(ts) => {
                 h.write_u8(1);
@@ -1001,20 +1021,45 @@ impl Sim {
                 }
             }
             Step::ReconcileCupel => {
+                let wait_sig = |inner: &InMemoryCluster| {
+                    inner
+                        .cupels
+                        .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                        .and_then(|c| c.status.as_ref())
+                        .map(|st| {
+                            let reason = st
+                                .conditions
+                                .iter()
+                                .find(|cond| cond.type_ == "Ready")
+                                .map(|cond| cond.reason.clone())
+                                .unwrap_or_default();
+                            (st.phase, reason)
+                        })
+                };
                 self.controller.queued = false;
                 self.controller.timer_pending = None;
+                self.controller.error_retry_pending = false;
                 match reconcile_cupel(TEST_NS, TEST_CUPEL, &mut self.cluster, &mut self.sandboxes) {
-                    Ok(ReconcileOutcome::AwaitChange) => {}
+                    Ok(ReconcileOutcome::AwaitChange) => {
+                        self.controller.last_wait_advance_sig = None;
+                    }
                     Ok(ReconcileOutcome::RequeueImmediate) => {
                         self.controller.queued = true;
+                        self.controller.last_wait_advance_sig = None;
                     }
                     Ok(ReconcileOutcome::RequeueAfterSecs(secs)) => {
                         self.controller.timer_pending =
                             Some(self.cluster.inner.now_secs.saturating_add(secs));
+                        let after_sig = wait_sig(&self.cluster.inner);
+                        if self.controller.last_wait_advance_sig != after_sig {
+                            self.controller.last_wait_advance_sig = None;
+                        }
                     }
                     Err(_) => {
                         self.controller.timer_pending =
                             Some(self.cluster.inner.now_secs.saturating_add(1));
+                        self.controller.error_retry_pending = true;
+                        self.controller.last_wait_advance_sig = None;
                     }
                 }
             }
@@ -1033,13 +1078,35 @@ impl Sim {
             }
             Step::TimerRequeue => {
                 let due_hint = self.controller.timer_pending.take();
+                let is_error_retry = std::mem::take(&mut self.controller.error_retry_pending);
                 let has_settling = self.sandboxes.inner.entries.values().any(|e| e.settling);
                 let has_draining = self.cluster.inner.workloads.values().any(|w| {
                     w.replicas == 0
                         && (w.fence_drain_pending || w.terminating_replicas.is_some_and(|t| t > 0))
                 });
+                let current_wait_sig = self
+                    .cluster
+                    .inner
+                    .cupels
+                    .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                    .and_then(|c| c.status.as_ref())
+                    .map(|st| {
+                        let reason = st
+                            .conditions
+                            .iter()
+                            .find(|cond| cond.type_ == "Ready")
+                            .map(|cond| cond.reason.clone())
+                            .unwrap_or_default();
+                        (st.phase, reason)
+                    });
 
-                if has_settling {
+                if is_error_retry {
+                    if let Some(due) = due_hint
+                        && due > self.cluster.inner.now_secs
+                    {
+                        self.cluster.inner.now_secs = due;
+                    }
+                } else if has_settling {
                     if self.sticky_shadow_timeout {
                         for entry in self.sandboxes.inner.entries.values_mut() {
                             if entry.settling {
@@ -1085,14 +1152,38 @@ impl Sim {
                         }
                     } else if let Some(next_deadline) =
                         c.status.as_ref().and_then(|s| s.next_assay_at_secs)
-                        && due_hint == Some(next_deadline)
-                        && self.schedule_ticks_remaining > 0
                     {
-                        self.schedule_ticks_remaining -= 1;
-                        if next_deadline > self.cluster.inner.now_secs {
-                            self.cluster.inner.now_secs = next_deadline;
+                        if due_hint == Some(next_deadline) {
+                            if self.schedule_ticks_remaining > 0 {
+                                self.schedule_ticks_remaining -= 1;
+                                if next_deadline > self.cluster.inner.now_secs {
+                                    self.cluster.inner.now_secs = next_deadline;
+                                }
+                            }
+                        } else if current_wait_sig.is_none()
+                            || self.controller.last_wait_advance_sig != current_wait_sig
+                        {
+                            self.controller.last_wait_advance_sig = current_wait_sig;
+                            if let Some(due) = due_hint
+                                && due > self.cluster.inner.now_secs
+                            {
+                                self.cluster.inner.now_secs = due;
+                            }
+                        }
+                    } else if current_wait_sig.is_none()
+                        || self.controller.last_wait_advance_sig != current_wait_sig
+                    {
+                        self.controller.last_wait_advance_sig = current_wait_sig;
+                        if let Some(due) = due_hint
+                            && due > self.cluster.inner.now_secs
+                        {
+                            self.cluster.inner.now_secs = due;
                         }
                     }
+                } else if let Some(due) = due_hint
+                    && due > self.cluster.inner.now_secs
+                {
+                    self.cluster.inner.now_secs = due;
                 }
                 self.controller.queued = true;
             }
@@ -1108,6 +1199,7 @@ impl Sim {
         fresh.shadow_poll_budget = 0;
         fresh.drain_poll_budget = 0;
         fresh.cluster.fail_on_write_nth = None;
+        fresh.cluster.heal_on_bounce = None;
         fresh.cluster.mutant = MutantMode::None;
         fresh.sandboxes.mutant = MutantMode::None;
         fresh.sandboxes.inner.entries.clear();
@@ -1138,6 +1230,8 @@ impl Sim {
             }
             w.fence_drain_pending = false;
             w.terminating_replicas = None;
+            w.rollout_pending = false;
+            w.surge_replicas = 0;
             w.replicas = fresh.initial_replicas;
         }
         fresh.cluster.inner.enqueue_initial_list();
@@ -1297,6 +1391,7 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
         fail_on_write_nth: None,
         sticky_scrub_fault: None,
         drain_on_fence: false,
+        heal_on_bounce: None,
         mutant: MutantMode::None,
     }
 }
@@ -2353,5 +2448,108 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
                 })
         }),
         "expected ESR exploration to traverse RefiningFieldManagers"
+    );
+}
+
+#[test]
+fn esr_missed_event_bounce_with_faults_converges() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    // Missed-event drift: prod has Gateway `infra/gw` but is missing child Service
+    // `infra/gw-svc` that the clean-start shadow creates (`UnexpectedInShadow` ->
+    // `InMemoryOrMissedEventDrift` -> `BounceTargetPods`). Once the target pods
+    // are bounced, the restarted operator creates `gw-svc` and verification converges.
+    let mut cluster = base_cluster(false);
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    let svc_key = ObjectKey::namespaced(svc_gvr, "infra", "gw-svc");
+    cluster.heal_on_bounce = Some((
+        svc_key.clone(),
+        StoredObject::new(
+            svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "gw-svc",
+                    "namespace": "infra",
+                    "uid": "svc-uid-healed",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "name": "gw",
+                        "uid": "gw-uid-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{
+                        "manager": TEST_TARGET,
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:spec": {"f:type": {}, "f:ports": {}}}
+                    }]
+                },
+                "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+            }),
+        ),
+    ));
+
+    let (report, states) = explore_with_states(
+        Sim {
+            cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateRemediate,
+                UserAction::SwitchToAudit,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 1,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+        },
+        30_000,
+    );
+    assert!(
+        report.violations.is_empty(),
+        "ESR violations for BounceTargetPods with faults: {:#?}",
+        report.violations
+    );
+    assert!(
+        states.iter().any(|s| {
+            s.cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .is_some_and(|st| st.pending_bounce.is_some())
+        }),
+        "expected ESR exploration to traverse write-ahead pendingBounce"
+    );
+    assert!(
+        states.iter().any(|s| {
+            s.cluster.inner.objects.get(&svc_key).is_some()
+                && s.cluster
+                    .inner
+                    .cupels
+                    .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                    .and_then(|c| c.status.as_ref())
+                    .is_some_and(|st| st.phase == CupelPhase::Converged)
+        }),
+        "expected BounceTargetPods remediation to heal missing child and converge"
     );
 }

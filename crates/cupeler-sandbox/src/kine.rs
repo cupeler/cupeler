@@ -190,6 +190,11 @@ fn prepare_crd_for_kine(name: &str, crd: &Value) -> Result<Vec<u8>, SandboxError
 }
 
 fn synthesize_default_service_account(namespace: &str) -> Value {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert(
+        cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION.to_string(),
+        Value::String("true".to_string()),
+    );
     json!({
         "apiVersion": "v1",
         "kind": "ServiceAccount",
@@ -197,9 +202,7 @@ fn synthesize_default_service_account(namespace: &str) -> Value {
             "name": "default",
             "namespace": namespace,
             "uid": deterministic_uuid("cupeler-scratch-default-sa", namespace),
-            "annotations": {
-                "cupeler.org/scratch-synthesized": "true"
-            }
+            "annotations": Value::Object(annotations)
         },
         "automountServiceAccountToken": false
     })
@@ -437,8 +440,43 @@ pub fn seed_kine_sqlite(
     })
 }
 
+fn is_untouched_scratch_synthesized_sa(val: &Value) -> bool {
+    let is_sa = val.get("kind").and_then(Value::as_str) == Some("ServiceAccount")
+        && val
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .is_none_or(|v| v == "v1");
+    if !is_sa {
+        return false;
+    }
+    let is_synthesized = val
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION))
+        .and_then(Value::as_str)
+        == Some("true");
+    if !is_synthesized {
+        return false;
+    }
+    let has_non_reserved_writer = val
+        .get("metadata")
+        .and_then(|m| m.get("managedFields"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .get("manager")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mgr| !cupeler_core::discovery::is_reserved_system_manager(mgr))
+            })
+        });
+    !has_non_reserved_writer
+}
+
 /// Reads all live non-deleted JSON entries stored in a `kine` SQLite database,
-/// safely skipping Kubernetes protobuf binary rows (`k8s\0...`) and empty tombstones.
+/// safely skipping Kubernetes protobuf binary rows (`k8s\0...`), empty
+/// tombstones, and untouched scratch-only synthesized `default`
+/// `ServiceAccount` rows.
 pub fn read_kine_entries(db_path: &Path) -> Result<BTreeMap<String, Value>, SandboxError> {
     let conn = Connection::open(db_path)?;
     let mut stmt = conn.prepare(
@@ -462,6 +500,9 @@ pub fn read_kine_entries(db_path: &Path) -> Result<BTreeMap<String, Value>, Sand
         }
         let val: Value = serde_json::from_slice(&blob)
             .map_err(|e| SandboxError::Serialization(e.to_string()))?;
+        if is_untouched_scratch_synthesized_sa(&val) {
+            continue;
+        }
         out.insert(key, val);
     }
     Ok(out)
@@ -713,19 +754,56 @@ mod tests {
         assert_eq!(gw.pointer("/metadata/uid"), Some(&json!("prod-uid-4242")));
         assert_eq!(gw.pointer("/metadata/generation"), Some(&json!(9)));
         assert!(gw.pointer("/metadata/resourceVersion").is_none());
-        // Scratch-only credential-free default ServiceAccount is synthesized for seeded namespace.
+        // Scratch-only credential-free default ServiceAccount is synthesized in SQLite
+        // for the seeded namespace, filtered out of `read_kine_entries` while untouched,
+        // and surfaced again if mutated by a non-reserved field manager.
         assert_eq!(report1.synthesized_service_accounts, 1);
-        let default_sa = &entries["/registry/serviceaccounts/infra/default"];
+        assert!(
+            !entries.contains_key("/registry/serviceaccounts/infra/default"),
+            "untouched scratch-synthesized default SA must be filtered from read_kine_entries"
+        );
+        let raw_sa_blob: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM kine WHERE name = '/registry/serviceaccounts/infra/default' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("synthesized SA row in sqlite");
+        let default_sa: Value = serde_json::from_slice(&raw_sa_blob).expect("parse synthesized SA");
         assert_eq!(
             default_sa.pointer("/automountServiceAccountToken"),
             Some(&json!(false))
         );
         assert!(default_sa.get("secrets").is_none());
+        assert_eq!(
+            default_sa
+                .get("metadata")
+                .and_then(|m| m.get("annotations"))
+                .and_then(|a| a.get(cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION)),
+            Some(&json!("true"))
+        );
         assert!(
             default_sa
                 .pointer("/metadata/uid")
                 .and_then(Value::as_str)
                 .is_some_and(|u| !u.is_empty())
+        );
+
+        let mut mutated_sa = default_sa;
+        mutated_sa["metadata"]["managedFields"] = json!([
+            {"manager": "tenant-op", "operation": "Apply"}
+        ]);
+        let mutated_bytes = serde_json::to_vec(&mutated_sa).expect("serialize mutated SA");
+        conn.execute(
+            "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+             VALUES ('/registry/serviceaccounts/infra/default', 0, 0, 1, 1, 0, ?1, NULL)",
+            params![mutated_bytes],
+        )
+        .expect("insert mutated SA");
+        let entries_after_mutation = read_kine_entries(&db_path).expect("read after mutation");
+        assert!(
+            entries_after_mutation.contains_key("/registry/serviceaccounts/infra/default"),
+            "synthesized SA mutated by a non-reserved manager must be kept by read_kine_entries"
         );
     }
 
@@ -791,7 +869,17 @@ mod tests {
         assert_eq!(r1.synthesized_service_accounts, 1);
         assert_eq!(r1.seeded_crds, 2);
         let entries1 = read_kine_entries(&db_path).expect("read1");
-        assert!(entries1.contains_key("/registry/serviceaccounts/work/default"));
+        assert!(!entries1.contains_key("/registry/serviceaccounts/work/default"));
+        let check_conn = Connection::open(&db_path).expect("open db for sa check");
+        let sa_count: i64 = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM kine WHERE name = '/registry/serviceaccounts/work/default' AND deleted = 0",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count synthesized sa");
+        assert_eq!(sa_count, 1);
+        drop(check_conn);
         let uid_w =
             entries1["/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.io"]
                 .pointer("/metadata/uid")
