@@ -43,17 +43,17 @@ jobs:
           sparse-checkout: .github/astra
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/astra-state.json
-          key: astra-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: astra-v1-
+          path: ${{ runner.temp }}/astra
+          key: astra-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: astra-v2-
       - name: Check for unreviewed heads when due
         id: scan
         env:
-          ASTRA_STATE: ${{ runner.temp }}/astra-state.json
+          ASTRA_STATE: ${{ runner.temp }}/astra/state.json
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/astra/review.py
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.scan.outputs.checked == 'true'
+        if: "!cancelled() && steps.scan.outputs.checked == 'true'"
         with:
-          path: ${{ runner.temp }}/astra-state.json
-          key: astra-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/astra
+          key: astra-v2-${{ github.run_id }}-${{ github.run_attempt }}

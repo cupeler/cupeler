@@ -1,4 +1,5 @@
 """Review only data from GitHub's diff API. Never check out or execute PR code."""
+import hashlib
 import json
 import os
 import re
@@ -112,11 +113,20 @@ def plain(text):
     return text.replace("](", "] (").replace("#", "＃")
 
 
-def review(number, sha, previous):
+def checked_finding(finding):
+    line, body = finding["line"], plain(finding["body"])
+    if not body or len(body) > 1800 or type(line) is not int:
+        raise ValueError("Invalid model finding")
+    return line, body, plain(finding.get("title", ""))[:160]
+
+
+def review(number, sha, previous, *, draft=None, deadline=None):
+    if draft is None:
+        draft = {}
     files, scope, anchors = changed_files(number, sha, previous)
     comments, notes, seen, titles = [], [], set(), []
     omitted = 0
-    calls = 0
+    requested = False
     for file in files:
         path = file["filename"]
         if not file.get("patch"):
@@ -125,29 +135,35 @@ def review(number, sha, previous):
         for text, added in excerpts(file["patch"]):
             if anchors is not None:
                 added.intersection_update(anchors.get(path, ()))
-            if calls:
-                time.sleep(7)  # Space requests on GitHub Models' free tier.
-            calls += 1
-            for finding in infer(path, text):
-                line, body = finding["line"], plain(finding["body"])
-                if not body or len(body) > 1800 or type(line) is not int:
-                    raise ValueError("Invalid model finding")
+            # Cache only validated results, never the diff. Recompute anchors on
+            # every retry, even if the PR head stayed put while its base moved.
+            key = hashlib.sha256(json.dumps([PROMPT, path, text]).encode()).hexdigest()
+            if key not in draft:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Continue review on the next run")
+                if requested:
+                    time.sleep(7)
+                requested = True
+                draft[key] = [checked_finding(f) for f in infer(path, text)]
+            for line, body, title in draft[key]:
                 if (path, body) in seen:
                     continue
                 seen.add((path, body))
                 if line in added and len(comments) < 8:
                     comments.append({"path": path, "line": line, "body": body})
-                    if title := plain(finding.get("title", ""))[:160]:
+                    if title:
                         titles.append(title)
                 elif len(notes) < 8:
                     notes.append(f"- {plain(path)[:240]} — {body}")
     summary = f"Source review of the {scope} using GitHub Models. I did not run tests."
-    if not calls:
+    if len(files) == omitted:
         summary = "GitHub supplied no text changes to review. I did not run tests."
-    elif omitted:
-        summary += f" GitHub supplied no patch for {omitted} file(s), so I skipped those."
-    if calls and not seen:
-        summary += "\n\nNo actionable findings in the supplied changes."
+    else:
+        if omitted:
+            noun = "file" if omitted == 1 else "files"
+            summary += f" I skipped {omitted} {noun} with no patch available."
+        if not seen:
+            summary += "\n\nNo actionable findings in the supplied changes."
     if titles:
         summary += "\n\n" + "\n".join(f"- {title}" for title in titles)
     if notes:
@@ -158,24 +174,36 @@ def review(number, sha, previous):
 
 
 def main():
+    # Leave time for GitHub API calls and saving progress before the job timeout.
+    deadline = time.monotonic() + 24 * 60
     now = int(time.time())
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
     # Anchor to the scheduled minute so seconds of runner jitter do not double the delay.
     tick = now - (now - 7 * 60) % 600
-    result = watch.check(Path(os.environ["ASTRA_STATE"]), now=tick, force=manual)
+    path = Path(os.environ["ASTRA_STATE"])
+    path.parent.mkdir(exist_ok=True)
+    result = watch.check(path, now=tick, force=manual)
     if result["skipped"]:
         return
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print("checked=true", file=output)
-    failures = []
+    progress = path.with_suffix(".drafts.json")
+    drafts = json.loads(progress.read_text()) if progress.exists() else {}
+    remaining = {}
     for item in result["pending"]:
+        key = f"{item['number']}@{item['sha']}"
+        draft = drafts.get(key, {})
         try:
-            print(item["number"], review(**item))
+            if time.monotonic() >= deadline:
+                remaining[key] = draft
+                continue
+            print(item["number"], review(**item, draft=draft, deadline=deadline))
         except Exception as exc:
             print(f"Review of PR {item['number']} failed ({type(exc).__name__})")
-            failures.append(item["number"])
-    if failures:
-        raise RuntimeError(f"Pending PRs {failures}. Retry on next check.")
+            remaining[key] = draft
+    progress.write_text(json.dumps(remaining))
+    if remaining:
+        raise RuntimeError(f"Pending reviews {list(remaining)}. Retry on next check.")
 
 
 if __name__ == "__main__":

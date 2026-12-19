@@ -1,5 +1,9 @@
+import json
+import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import review
@@ -57,3 +61,32 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             review.review(1, A, None)
         post.assert_not_called()
+
+    @patch("builtins.print")
+    @patch("review.time.sleep")
+    @patch("watch.post")
+    @patch("review.infer")
+    @patch("watch.api")
+    def test_resume_after_interrupted_run(self, api, infer, post, sleep, output):
+        files = [{"filename": name, "patch": "@@ -0,0 +1 @@\n+sample"}
+                 for name in ("a.rs", "b.rs")]
+        pulls = [{"number": 1, "head": {"sha": A}}]
+        api.side_effect = [pulls, [], files, pulls, [], files]
+        infer.side_effect = [[{"line": 1, "body": "first"}], TimeoutError(), []]
+        post.return_value = "posted"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "astra" / "state.json"
+            with patch.dict(os.environ, ASTRA_STATE=str(path),
+                            GITHUB_EVENT_NAME="schedule", GITHUB_OUTPUT=folder + "/output"):
+                with patch("review.time.time", return_value=420):
+                    with self.assertRaisesRegex(RuntimeError, "Pending reviews"):
+                        review.main()
+                post.assert_not_called()
+                progress = path.with_suffix(".drafts.json")
+                self.assertNotIn("sample", progress.read_text())
+                with patch("review.time.time", return_value=1020):
+                    review.main()
+                self.assertEqual(json.loads(progress.read_text()), {})
+        self.assertEqual([c.args[0] for c in infer.call_args_list], ["a.rs", "b.rs", "b.rs"])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[3], [{"path": "a.rs", "line": 1, "body": "first"}])

@@ -8,11 +8,11 @@ The schedule starts when this workflow reaches `main` in `cupeler/cupeler`. Enab
 
 GitHub wakes the job at minutes 7, 17, 27, 37, 47 and 57 UTC. Each wake checks the timer before querying PRs. The first scan schedules another check in 10 minutes. Each successful idle scan doubles the interval up to 1,440 minutes. A new, changed or closed PR resets it to 10 minutes. New activity during backoff is detected at the next due check. GitHub can delay scheduled runs or disable schedules in public repositories after 60 days without repository activity.
 
-The Actions cache stores the timer, PR numbers and commit IDs. A cache miss starts a fresh scan. Submitted comment reviews by `vicaya` or `github-actions[bot]` with the matching Astra header and commit ID count as complete. This includes the earlier manual Astra reviews. Runs are serialized and the job checks for duplicates, closed PRs and changed heads again before posting.
+The Actions cache stores the timer, PR numbers and commit IDs. When a review is interrupted, the job also caches completed model findings and excerpt checksums for that head. The next attempt reuses matching results and rechecks line locations. It only posts once the review is complete. A cache miss starts a fresh scan. Submitted comment reviews by `vicaya` or `github-actions[bot]` with the matching Astra header and commit ID count as complete. This includes the earlier manual Astra reviews. Runs are serialized and the job checks for duplicates, closed PRs and changed heads again before posting.
 
 ## Review scope
 
-The privileged job runs the default branch code only. It sends changed filenames and text patches to GitHub Models for source review in chunks. It never executes PR code. An update uses the diff since the previous Astra review when available. If GitHub omits patches, the review reports the coverage gap. Large diffs, exhausted model quotas and API errors may require manual attention. Check failed runs in Actions. A failed run leaves the previous timer in place. Completed reviews remain visible on the next scan.
+The privileged job runs the default branch code only. It sends changed filenames and text patches to GitHub Models for source review in chunks. It never executes PR code. An update uses the diff since the previous Astra review when available. If GitHub omits patches, the review reports the coverage gap. Large diffs, exhausted model quotas and API errors may require manual attention. Check failed runs in Actions. A failed scan leaves the previous timer in place. Unfinished reviews retry at the next ten-minute check. Completed reviews remain visible on the next scan.
 
 Changes to Astra run unit tests in a separate read-only PR job. To verify locally, run these commands from the repository root.
 
