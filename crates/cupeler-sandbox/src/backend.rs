@@ -38,6 +38,14 @@ pub enum SandboxError {
     /// Ephemeral PKI generation or parsing error.
     #[error("ephemeral PKI error: {0}")]
     Crypto(String),
+    /// Live managed sandbox namespace owned by a `Cupel` is incomplete or has malformed metadata.
+    #[error("malformed or incomplete sandbox namespace `{namespace}`: {reason}")]
+    MalformedNamespace {
+        /// Actual Kubernetes namespace name requiring cleanup.
+        namespace: String,
+        /// Human-readable description of the missing or unparseable metadata.
+        reason: String,
+    },
 }
 
 /// Request to provision a disposable scratch control plane for an assay.
@@ -125,6 +133,15 @@ pub enum ShadowPollStatus {
     },
 }
 
+/// Summary of incomplete or malformed sandbox namespaces deleted for a `Cupel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnusableCleanupReport {
+    /// Number of unusable managed namespaces deleted.
+    pub deleted: usize,
+    /// Highest readable `cupeler.org/run-seq` annotation seen among deleted namespaces.
+    pub max_run_seq: Option<u64>,
+}
+
 /// Pluggable scratch control plane backend (live Kubernetes namespace runner
 /// in production, deterministic in-memory simulator in tests and ESR checks).
 pub trait SandboxBackend {
@@ -143,6 +160,16 @@ pub trait SandboxBackend {
         cupel_ns: &str,
         cupel_name: &str,
     ) -> Result<Vec<ActiveSandboxInfo>, SandboxError>;
+
+    /// Deletes live managed sandbox namespaces owned by `cupel_ns/cupel_name`
+    /// that are incomplete or have malformed metadata annotations.
+    fn cleanup_unusable_sandboxes(
+        &mut self,
+        _cupel_ns: &str,
+        _cupel_name: &str,
+    ) -> Result<UnusableCleanupReport, SandboxError> {
+        Ok(UnusableCleanupReport::default())
+    }
 
     /// Returns the boot-time [`SanitizedSeed`] used when `assay_id` was
     /// provisioned, if retained by the backend.

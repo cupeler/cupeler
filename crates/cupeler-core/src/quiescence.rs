@@ -224,6 +224,74 @@ pub fn evaluate_quiescence(
     )
 }
 
+fn sample_changed(prev: Option<&ObjectVersionSample>, curr: &ObjectVersionSample) -> bool {
+    prev.is_none_or(|p| p.resource_version != curr.resource_version)
+}
+
+/// Returns `true` when `prev` and `curr` differ in object membership or any
+/// object's `resourceVersion`, matching [`evaluate_quiescence_with_attribution`].
+#[must_use]
+pub fn frames_differ(prev: &ObservationFrame, curr: &ObservationFrame) -> bool {
+    prev.versions.len() != curr.versions.len()
+        || curr
+            .versions
+            .iter()
+            .any(|(key, curr_sample)| sample_changed(prev.versions.get(key), curr_sample))
+}
+
+/// Bounded O(N)-memory quiescence tracker for callers that disable churn
+/// classification (equivalent to [`evaluate_quiescence`] with
+/// `churn_threshold = usize::MAX`, `target_managers = None`, `since_ts = None`).
+#[derive(Clone, Debug, Default)]
+pub struct BoundedQuiescenceTracker {
+    last_frame: Option<ObservationFrame>,
+    last_change_ts: Option<u64>,
+}
+
+impl BoundedQuiescenceTracker {
+    /// Creates an empty tracker with no baseline frame.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears the baseline frame and last-change timestamp.
+    pub fn reset(&mut self) {
+        self.last_frame = None;
+        self.last_change_ts = None;
+    }
+
+    /// Incorporates `frame` and returns the current [`QuiescenceVerdict`].
+    pub fn observe(
+        &mut self,
+        frame: ObservationFrame,
+        quiet_period_secs: u64,
+    ) -> QuiescenceVerdict {
+        let Some(prev) = &self.last_frame else {
+            self.last_change_ts = Some(frame.timestamp_secs);
+            self.last_frame = Some(frame);
+            return QuiescenceVerdict::InsufficientSamples;
+        };
+
+        let mut last_change_ts = self.last_change_ts.unwrap_or(prev.timestamp_secs);
+        if frames_differ(prev, &frame) {
+            last_change_ts = frame.timestamp_secs;
+        }
+        let latest_ts = frame.timestamp_secs;
+        self.last_change_ts = Some(last_change_ts);
+        self.last_frame = Some(frame);
+
+        let quiet_secs = latest_ts.saturating_sub(last_change_ts);
+        if quiet_secs >= quiet_period_secs && last_change_ts < latest_ts {
+            QuiescenceVerdict::Quiescent { quiet_secs }
+        } else {
+            QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: quiet_secs,
+            }
+        }
+    }
+}
+
 /// Variant of [`evaluate_quiescence`] accepting [`QuiescenceAttribution`] so
 /// learned generic manager names (such as `"manager"`) participate in hot-loop
 /// and write-war detection on demonstrably target-owned resources without
@@ -272,7 +340,7 @@ pub fn evaluate_quiescence_with_attribution(
                     }
                 }
                 Some(prev_sample) => {
-                    if prev_sample.resource_version != curr_sample.resource_version {
+                    if sample_changed(Some(prev_sample), curr_sample) {
                         frame_changed = true;
                         if in_window {
                             let tracker = wars.entry(key.clone()).or_insert_with(|| {
@@ -911,5 +979,70 @@ mod tests {
             evaluate_quiescence_with_attribution(&unrelated_war, 30, 3, &attr, None),
             QuiescenceVerdict::Settling { .. }
         ));
+    }
+
+    #[test]
+    fn bounded_quiescence_tracker_matches_evaluate_quiescence_and_resets() {
+        let a = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "a");
+        let b = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "b");
+        let mk_frame = |ts: u64, entries: &[(&ObjectKey, &str)]| ObservationFrame {
+            timestamp_secs: ts,
+            versions: entries
+                .iter()
+                .map(|(k, rv)| {
+                    (
+                        (*k).clone(),
+                        ObjectVersionSample {
+                            generation: Some(1),
+                            resource_version: (*rv).to_string(),
+                            last_manager: None,
+                            field_owners: BTreeMap::new(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+
+        let seq = vec![
+            mk_frame(100, &[(&a, "1")]),
+            mk_frame(105, &[(&a, "1")]),
+            mk_frame(110, &[(&a, "1"), (&b, "1")]), // add b
+            mk_frame(120, &[(&a, "1"), (&b, "1")]),
+            mk_frame(125, &[(&a, "1"), (&b, "2")]), // rv change on b
+            mk_frame(135, &[(&a, "1"), (&b, "2")]),
+            mk_frame(140, &[(&a, "1")]), // delete b
+            mk_frame(140, &[(&a, "1")]), // same timestamp (quiet=0 < quiet_period=0? false)
+            mk_frame(154, &[(&a, "1")]), // 14s quiet (< 15)
+            mk_frame(155, &[(&a, "1")]), // 15s quiet (>= 15)
+        ];
+
+        assert!(!frames_differ(&seq[0], &seq[1]));
+        assert!(frames_differ(&seq[1], &seq[2]));
+        assert!(frames_differ(&seq[3], &seq[4]));
+        assert!(frames_differ(&seq[5], &seq[6]));
+
+        let mut tracker = BoundedQuiescenceTracker::new();
+        for i in 0..seq.len() {
+            let expected = evaluate_quiescence(&seq[..=i], 15, usize::MAX, None, None);
+            let actual = tracker.observe(seq[i].clone(), 15);
+            assert_eq!(actual, expected, "mismatch at step {i}");
+        }
+
+        // Also check quiet_period_secs == 0 on same timestamp returns Settling.
+        tracker.reset();
+        assert_eq!(
+            tracker.observe(mk_frame(200, &[(&a, "1")]), 0),
+            QuiescenceVerdict::InsufficientSamples
+        );
+        assert_eq!(
+            tracker.observe(mk_frame(200, &[(&a, "1")]), 0),
+            QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 0
+            }
+        );
+        assert_eq!(
+            tracker.observe(mk_frame(201, &[(&a, "1")]), 0),
+            QuiescenceVerdict::Quiescent { quiet_secs: 1 }
+        );
     }
 }

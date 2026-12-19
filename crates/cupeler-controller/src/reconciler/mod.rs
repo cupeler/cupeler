@@ -37,8 +37,8 @@ pub use crate::port::{CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION};
 use crate::port::{ClusterPort, FENCE_PLAN_ANNOTATION, PortError};
 use shadow_assay::{
     ProvisionSandboxParams, QuiescentShadowCtx, collect_observable_gvrs, handle_quiescent_shadow,
-    handle_terminal_poll, poll_active_assay, provision_sandbox, teardown_all_sandboxes,
-    teardown_stale_sandboxes,
+    handle_terminal_poll, list_active_sandboxes_with_cleanup, poll_active_assay, provision_sandbox,
+    teardown_all_sandboxes, teardown_stale_sandboxes,
 };
 pub use status::build_assay_id;
 use status::{
@@ -325,12 +325,14 @@ pub fn reconcile_cupel(
     };
 
     let now = cluster.now_secs();
-    let max_active_run_seq = sandboxes
-        .active_sandboxes(ns, name)?
+    let (active_list, cleanup_max_run_seq) =
+        list_active_sandboxes_with_cleanup(sandboxes, ns, name)?;
+    let max_active_run_seq = active_list
         .into_iter()
         .map(|sb| sb.run_seq)
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(cleanup_max_run_seq.unwrap_or(0));
     let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now, max_active_run_seq);
 
     // 1. Finalizer deletion path: guarantee zero leaked sandboxes, fences, or circuit-breakers.

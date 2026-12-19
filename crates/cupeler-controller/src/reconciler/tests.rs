@@ -11183,3 +11183,115 @@ fn settling_poll_with_learned_generic_manager_skips_snapshot_until_churn_hits_th
         "threshold-crossing generic manager churn must take exactly one ownership snapshot"
     );
 }
+
+#[test]
+fn finalize_retains_finalizer_until_malformed_namespace_cleanup_succeeds() {
+    use cupeler_sandbox::backend::{
+        ActiveSandboxInfo, SandboxError, SandboxRequest, ShadowPollStatus, UnusableCleanupReport,
+    };
+
+    struct MalformedSandboxBackend {
+        malformed_present: bool,
+        fail_cleanup: bool,
+        cleanup_calls: usize,
+        deleted_ns: Option<String>,
+    }
+
+    impl SandboxBackend for MalformedSandboxBackend {
+        fn ensure_sandbox(
+            &mut self,
+            _req: SandboxRequest,
+        ) -> Result<ActiveSandboxInfo, SandboxError> {
+            unreachable!("not used during delete")
+        }
+
+        fn poll_sandbox(&self, _assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
+            unreachable!("not used during delete")
+        }
+
+        fn teardown_sandbox(&mut self, _assay_id: &str) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        fn active_sandboxes(
+            &self,
+            _cupel_ns: &str,
+            _cupel_name: &str,
+        ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+            if self.malformed_present {
+                Err(SandboxError::MalformedNamespace {
+                    namespace: "cupeler-assay-legacy-custom".into(),
+                    reason: "missing or invalid integer annotation `cupeler.org/run-seq`".into(),
+                })
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn cleanup_unusable_sandboxes(
+            &mut self,
+            _cupel_ns: &str,
+            _cupel_name: &str,
+        ) -> Result<UnusableCleanupReport, SandboxError> {
+            self.cleanup_calls += 1;
+            if self.fail_cleanup {
+                return Err(SandboxError::Api("injected namespace delete error".into()));
+            }
+            self.malformed_present = false;
+            self.deleted_ns = Some("cupeler-assay-legacy-custom".into());
+            Ok(UnusableCleanupReport {
+                deleted: 1,
+                max_run_seq: Some(4),
+            })
+        }
+    }
+
+    let mut port = setup_cluster(AssayMode::Audit);
+    let mut cupel = port.get_cupel("minkgw-system", "cpl").unwrap().unwrap();
+    cupel.metadata.finalizers = Some(vec![FINALIZER_NAME.to_string()]);
+    cupel.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+        k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+    ));
+    port.upsert_cupel(cupel);
+
+    let mut sb = MalformedSandboxBackend {
+        malformed_present: true,
+        fail_cleanup: true,
+        cleanup_calls: 0,
+        deleted_ns: None,
+    };
+
+    // First attempt: cleanup fails -> reconcile errors and finalizer MUST remain.
+    assert!(reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).is_err());
+    assert_eq!(sb.cleanup_calls, 1);
+    assert!(
+        port.get_cupel("minkgw-system", "cpl")
+            .unwrap()
+            .unwrap()
+            .metadata
+            .finalizers
+            .unwrap_or_default()
+            .contains(&FINALIZER_NAME.to_string()),
+        "finalizer must remain while malformed sandbox namespace cleanup fails"
+    );
+
+    // Second attempt: cleanup succeeds -> actual namespace deleted and finalizer removed.
+    sb.fail_cleanup = false;
+    let outcome = reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("finalized");
+    assert_eq!(outcome, ReconcileOutcome::AwaitChange);
+    assert_eq!(sb.cleanup_calls, 2);
+    assert_eq!(
+        sb.deleted_ns.as_deref(),
+        Some("cupeler-assay-legacy-custom")
+    );
+    assert!(
+        port.get_cupel("minkgw-system", "cpl")
+            .unwrap()
+            .is_none_or(|c| !c
+                .metadata
+                .finalizers
+                .unwrap_or_default()
+                .contains(&FINALIZER_NAME.to_string())),
+        "finalizer must be removed (and terminating Cupel deleted) once malformed sandbox namespace is deleted"
+    );
+}

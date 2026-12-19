@@ -58,8 +58,10 @@ pub struct ScratchPki {
 impl ScratchPki {
     /// Generates a fresh ephemeral PKI bundle for `sandbox_ns`, embedding
     /// DNS SANs (`scratch-apiserver`, `scratch-apiserver.<ns>.svc`,
-    /// `scratch-apiserver.<ns>.svc.cluster.local`, `localhost`) and IP SANs
-    /// (`127.0.0.1` plus `scratch_service_ip` when supplied).
+    /// `scratch-apiserver.<ns>.svc.cluster.local`, `kubernetes`,
+    /// `kubernetes.default`, `kubernetes.default.svc`,
+    /// `kubernetes.default.svc.cluster.local`, `localhost`) and IP SANs
+    /// (`127.0.0.1`, `::1`, `10.96.0.1`, plus `scratch_service_ip` when supplied).
     pub fn generate(
         sandbox_ns: &str,
         scratch_service_ip: Option<&str>,
@@ -69,7 +71,11 @@ impl ScratchPki {
         let not_before = now_epoch_secs.saturating_sub(VALIDITY_BACKDATE_SECS);
         let not_after = now_epoch_secs.saturating_add(VALIDITY_LIFETIME_SECS);
 
-        let mut ip_sans = vec![IpAddr::from([127, 0, 0, 1])];
+        let mut ip_sans = vec![
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            IpAddr::from([10, 96, 0, 1]),
+        ];
         if let Some(raw_ip) = scratch_service_ip {
             let trimmed = raw_ip.trim();
             if !trimmed.is_empty() {
@@ -106,13 +112,17 @@ impl ScratchPki {
             "scratch-apiserver".to_string(),
             format!("scratch-apiserver.{sandbox_ns}.svc"),
             format!("scratch-apiserver.{sandbox_ns}.svc.cluster.local"),
+            "kubernetes".to_string(),
+            "kubernetes.default".to_string(),
+            "kubernetes.default.svc".to_string(),
+            "kubernetes.default.svc.cluster.local".to_string(),
             "localhost".to_string(),
         ];
         let san_value = der_subject_alt_name(&dns_sans, &ip_sans);
         let server_exts = vec![
             der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[])),
-            // digitalSignature (0) | keyEncipherment (2)
-            der_extension(OID_KEY_USAGE, true, &der_bit_string(5, &[0xA0])),
+            // digitalSignature (0) only per RFC 5480 §3 for ECDSA keys.
+            der_extension(OID_KEY_USAGE, true, &der_bit_string(7, &[0x80])),
             der_extension(
                 OID_EXT_KEY_USAGE,
                 false,
@@ -138,7 +148,8 @@ impl ScratchPki {
         ]);
         let client_exts = vec![
             der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[])),
-            der_extension(OID_KEY_USAGE, true, &der_bit_string(5, &[0xA0])),
+            // digitalSignature (0) only per RFC 5480 §3 for ECDSA keys.
+            der_extension(OID_KEY_USAGE, true, &der_bit_string(7, &[0x80])),
             der_extension(
                 OID_EXT_KEY_USAGE,
                 false,
@@ -272,18 +283,29 @@ current-context: cupeler-scratch
     /// Builds a [`kube::Config`] configured with this bundle's CA and mTLS
     /// admin client identity pointing at `server_url`.
     pub fn scratch_kube_config(&self, server_url: &str) -> Result<kube::Config, SandboxError> {
-        let uri: http::Uri = server_url.parse().map_err(|err| {
-            SandboxError::Crypto(format!("invalid server_url `{server_url}`: {err}"))
-        })?;
-        let mut config = kube::Config::new(uri);
-        config.root_cert = Some(vec![self.ca_cert_der.clone()]);
-        config.auth_info.client_certificate_data =
-            Some(BASE64_STANDARD.encode(self.client_cert_pem.as_bytes()));
-        config.auth_info.client_key_data = Some(SecretString::from(
-            BASE64_STANDARD.encode(self.client_key_pem.as_bytes()),
-        ));
-        Ok(config)
+        build_mtls_kube_config(
+            server_url,
+            vec![self.ca_cert_der.clone()],
+            BASE64_STANDARD.encode(self.client_cert_pem.as_bytes()),
+            SecretString::from(BASE64_STANDARD.encode(self.client_key_pem.as_bytes())),
+        )
     }
+}
+
+fn build_mtls_kube_config(
+    server_url: &str,
+    ca_ders: Vec<Vec<u8>>,
+    client_cert_b64: String,
+    client_key_b64: SecretString,
+) -> Result<kube::Config, SandboxError> {
+    let uri: http::Uri = server_url
+        .parse()
+        .map_err(|err| SandboxError::Crypto(format!("invalid server_url `{server_url}`: {err}")))?;
+    let mut config = kube::Config::new(uri);
+    config.root_cert = Some(ca_ders);
+    config.auth_info.client_certificate_data = Some(client_cert_b64);
+    config.auth_info.client_key_data = Some(client_key_b64);
+    Ok(config)
 }
 
 /// Reconstructs a [`kube::Config`] from a scratch kubeconfig YAML string
@@ -304,9 +326,6 @@ pub fn kube_config_from_kubeconfig_yaml(yaml: &str) -> Result<kube::Config, Sand
         .server
         .as_deref()
         .ok_or_else(|| SandboxError::Crypto("scratch kubeconfig missing cluster.server".into()))?;
-    let uri: http::Uri = server
-        .parse()
-        .map_err(|err| SandboxError::Crypto(format!("invalid cluster.server `{server}`: {err}")))?;
     let ca_b64 = cluster
         .certificate_authority_data
         .as_deref()
@@ -336,17 +355,16 @@ pub fn kube_config_from_kubeconfig_yaml(yaml: &str) -> Result<kube::Config, Sand
         .auth_info
         .as_ref()
         .ok_or_else(|| SandboxError::Crypto("scratch kubeconfig missing user entry".into()))?;
-    if auth_info.client_certificate_data.is_none() || auth_info.client_key_data.is_none() {
+    let (Some(client_cert_b64), Some(client_key_b64)) = (
+        auth_info.client_certificate_data.clone(),
+        auth_info.client_key_data.clone(),
+    ) else {
         return Err(SandboxError::Crypto(
             "scratch kubeconfig missing client-certificate-data or client-key-data".into(),
         ));
-    }
+    };
 
-    let mut config = kube::Config::new(uri);
-    config.root_cert = Some(ca_ders);
-    config.auth_info.client_certificate_data = auth_info.client_certificate_data.clone();
-    config.auth_info.client_key_data = auth_info.client_key_data.clone();
-    Ok(config)
+    build_mtls_kube_config(server, ca_ders, client_cert_b64, client_key_b64)
 }
 
 struct GeneratedKey {
@@ -754,21 +772,40 @@ mod tests {
         let other_pki =
             ScratchPki::generate("cupeler-assay-other", Some("10.96.42.17"), now).expect("other");
 
-        rt.block_on(async {
-            // Valid DNS SAN
-            let dns_name =
-                ServerName::try_from("scratch-apiserver.cupeler-assay-1.svc".to_string())
-                    .expect("dns");
-            run_mtls_handshake(&pki, &pki.ca_cert_der, dns_name)
-                .await
-                .expect("DNS SAN mTLS handshake must succeed");
+        // Assert RFC 5480 §3 ECDSA KeyUsage = digitalSignature only (no keyEncipherment).
+        let server_der = parse_first_pem(&pki.server_cert_pem, "CERTIFICATE");
+        let client_der = parse_first_pem(&pki.client_cert_pem, "CERTIFICATE");
+        for cert_der in [&server_der, &client_der] {
+            assert!(
+                cert_der.windows(4).any(|w| w == [0x03, 0x02, 0x07, 0x80]),
+                "ECDSA leaf cert must assert digitalSignature-only KeyUsage"
+            );
+            assert!(
+                !cert_der.windows(4).any(|w| w == [0x03, 0x02, 0x05, 0xA0]),
+                "ECDSA leaf cert must not assert keyEncipherment"
+            );
+        }
 
-            // Valid IP SAN
-            let ip_name =
-                ServerName::IpAddress("10.96.42.17".parse::<IpAddr>().expect("ip").into());
-            run_mtls_handshake(&pki, &pki.ca_cert_der, ip_name)
-                .await
-                .expect("IP SAN mTLS handshake must succeed");
+        rt.block_on(async {
+            // Valid DNS SANs (scratch-apiserver + kubernetes.default.svc)
+            for host in [
+                "scratch-apiserver.cupeler-assay-1.svc",
+                "kubernetes.default.svc",
+                "kubernetes.default.svc.cluster.local",
+            ] {
+                let dns_name = ServerName::try_from(host.to_string()).expect("dns");
+                run_mtls_handshake(&pki, &pki.ca_cert_der, dns_name)
+                    .await
+                    .unwrap_or_else(|e| panic!("DNS SAN {host} mTLS handshake failed: {e}"));
+            }
+
+            // Valid IP SANs (ClusterIP + default service IP 10.96.0.1 + IPv6 loopback ::1)
+            for ip_str in ["10.96.42.17", "10.96.0.1", "::1"] {
+                let ip_name = ServerName::IpAddress(ip_str.parse::<IpAddr>().expect("ip").into());
+                run_mtls_handshake(&pki, &pki.ca_cert_der, ip_name)
+                    .await
+                    .unwrap_or_else(|e| panic!("IP SAN {ip_str} mTLS handshake failed: {e}"));
+            }
 
             // Mismatched hostname MUST fail
             let wrong_dns =

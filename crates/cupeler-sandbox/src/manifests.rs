@@ -159,24 +159,18 @@ fn default_resources(
 pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str) -> Namespace {
     let mut labels = BTreeMap::new();
     labels.insert("cupeler.org/managed-by".into(), "cupeler".into());
-    labels.insert("cupeler.org/assay-id".into(), clamp_label_value(assay_id));
-    labels.insert(
-        "cupeler.org/cupel-namespace".into(),
-        clamp_label_value(cupel_ns),
-    );
-    labels.insert(
-        "cupeler.org/cupel-name".into(),
-        clamp_label_value(cupel_name),
-    );
+    labels.insert(ANN_ASSAY_ID.into(), clamp_label_value(assay_id));
+    labels.insert(ANN_CUPEL_NAMESPACE.into(), clamp_label_value(cupel_ns));
+    labels.insert(ANN_CUPEL_NAME.into(), clamp_label_value(cupel_name));
     labels.insert(
         "pod-security.kubernetes.io/enforce".into(),
         "restricted".into(),
     );
 
     let annotations = BTreeMap::from([
-        ("cupeler.org/assay-id".into(), assay_id.into()),
-        ("cupeler.org/cupel-namespace".into(), cupel_ns.into()),
-        ("cupeler.org/cupel-name".into(), cupel_name.into()),
+        (ANN_ASSAY_ID.into(), assay_id.into()),
+        (ANN_CUPEL_NAMESPACE.into(), cupel_ns.into()),
+        (ANN_CUPEL_NAME.into(), cupel_name.into()),
     ]);
 
     Namespace {
@@ -198,9 +192,22 @@ pub const SCRATCH_APISERVER_POD_NAME: &str = "scratch-apiserver";
 pub const SCRATCH_TLS_SECRET_NAME: &str = "cupeler-scratch-tls";
 /// Name of the `Secret` holding the scratch admin kubeconfig YAML.
 pub const SCRATCH_KUBECONFIG_SECRET_NAME: &str = "cupeler-scratch-kubeconfig";
-/// Name of the `Secret` holding serialized durable sandbox recovery metadata.
+/// Name of the `Secret` holding serialized durable sandbox recovery metadata
+/// (or the chunk-count index when split across `cupeler-sandbox-meta-*` Secrets).
 pub const SANDBOX_META_SECRET_NAME: &str = "cupeler-sandbox-meta";
+/// Name prefix for chunked sandbox recovery metadata `Secret`s.
+pub const SANDBOX_META_CHUNK_PREFIX: &str = "cupeler-sandbox-meta-";
+/// Key holding inline metadata JSON when `cupeler-sandbox-meta` fits in a single `Secret`.
+pub const SANDBOX_META_DATA_KEY: &str = "meta.json";
+/// Key holding chunk count when metadata is split across `cupeler-sandbox-meta-*` `Secret`s.
+pub const SANDBOX_META_CHUNKS_KEY: &str = "chunks";
 
+/// Label/annotation storing the assay identifier.
+pub const ANN_ASSAY_ID: &str = "cupeler.org/assay-id";
+/// Label/annotation storing the owning `Cupel` namespace.
+pub const ANN_CUPEL_NAMESPACE: &str = "cupeler.org/cupel-namespace";
+/// Label/annotation storing the owning `Cupel` name.
+pub const ANN_CUPEL_NAME: &str = "cupeler.org/cupel-name";
 /// Namespace annotation storing the monotonic `assayRunCounter`.
 pub const ANN_RUN_SEQ: &str = "cupeler.org/run-seq";
 /// Namespace annotation storing `Cupel.metadata.generation` at assay start.
@@ -217,10 +224,46 @@ pub const ANN_ORACLE_QUIET_SECS: &str = "cupeler.org/oracle-quiet-period-secs";
 pub const ANN_MAX_SETTLE_TIMEOUT_SECS: &str = "cupeler.org/max-settle-timeout-secs";
 /// Namespace annotation storing the sandbox creation timestamp (epoch seconds).
 pub const ANN_STARTED_AT_SECS: &str = "cupeler.org/started-at-secs";
+/// Namespace commit-marker annotation written strictly after `Pod/scratch-apiserver` creation.
+pub const ANN_PROVISIONED: &str = "cupeler.org/provisioned";
+
+/// Classification of a Kubernetes `Namespace` inspected for sandbox ownership and readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedSandboxNamespace {
+    /// Terminating, unmanaged, or lacking verified Cupel ownership annotations.
+    Ignored,
+    /// Fully provisioned (`cupeler.org/provisioned=true`) with valid metadata annotations.
+    Active(ActiveSandboxInfo),
+    /// Live managed namespace owned by a `Cupel` missing the final `cupeler.org/provisioned=true` marker.
+    Incomplete {
+        /// Actual Kubernetes namespace name.
+        sandbox_namespace: String,
+        /// Owning `Cupel` namespace.
+        cupel_ns: String,
+        /// Owning `Cupel` name.
+        cupel_name: String,
+        /// Parsed `run_seq` annotation if readable (used to preserve monotonic assay IDs).
+        run_seq: Option<u64>,
+    },
+    /// Live managed provisioned namespace owned by a `Cupel` with missing or unparseable metadata.
+    Malformed {
+        /// Actual Kubernetes namespace name.
+        sandbox_namespace: String,
+        /// Owning `Cupel` namespace.
+        cupel_ns: String,
+        /// Owning `Cupel` name.
+        cupel_name: String,
+        /// Parsed `run_seq` annotation if readable (used to preserve monotonic assay IDs).
+        run_seq: Option<u64>,
+        /// Description of the invalid or missing annotation.
+        reason: String,
+    },
+}
 
 /// Builds the isolated assay [`Namespace`] enriched with durable annotations so
 /// [`parse_active_sandbox_info`] recovers exact [`ActiveSandboxInfo`] across
-/// controller restarts.
+/// controller restarts. The [`ANN_PROVISIONED`] commit marker is intentionally
+/// omitted until `Pod/scratch-apiserver` creation succeeds.
 #[must_use]
 pub fn build_sandbox_namespace_for_request(
     req: &SandboxRequest,
@@ -252,26 +295,176 @@ pub fn build_sandbox_namespace_for_request(
     ns
 }
 
-/// Reconstructs [`ActiveSandboxInfo`] from a live, non-terminating sandbox
-/// [`Namespace`], returning `None` when terminating or missing required metadata.
+/// Classifies a sandbox [`Namespace`], distinguishing terminating/unmanaged
+/// namespaces from live owned namespaces that are incomplete or malformed.
+#[must_use]
+pub fn parse_sandbox_namespace(ns: &Namespace) -> ParsedSandboxNamespace {
+    if ns.metadata.deletion_timestamp.is_some() {
+        return ParsedSandboxNamespace::Ignored;
+    }
+    let managed = ns
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get("cupeler.org/managed-by"))
+        .map(String::as_str)
+        == Some("cupeler");
+    if !managed {
+        return ParsedSandboxNamespace::Ignored;
+    }
+    let Some(sandbox_namespace) = ns.metadata.name.clone().filter(|n| !n.is_empty()) else {
+        return ParsedSandboxNamespace::Ignored;
+    };
+    let Some(anns) = ns.metadata.annotations.as_ref() else {
+        return ParsedSandboxNamespace::Ignored;
+    };
+    let (Some(cupel_ns), Some(cupel_name)) = (
+        anns.get(ANN_CUPEL_NAMESPACE)
+            .filter(|v| !v.is_empty())
+            .cloned(),
+        anns.get(ANN_CUPEL_NAME).filter(|v| !v.is_empty()).cloned(),
+    ) else {
+        return ParsedSandboxNamespace::Ignored;
+    };
+    let run_seq_opt = anns.get(ANN_RUN_SEQ).and_then(|v| v.parse::<u64>().ok());
+
+    if anns.get(ANN_PROVISIONED).map(String::as_str) != Some("true") {
+        return ParsedSandboxNamespace::Incomplete {
+            sandbox_namespace,
+            cupel_ns,
+            cupel_name,
+            run_seq: run_seq_opt,
+        };
+    }
+
+    let malformed = |reason: String| ParsedSandboxNamespace::Malformed {
+        sandbox_namespace: sandbox_namespace.clone(),
+        cupel_ns: cupel_ns.clone(),
+        cupel_name: cupel_name.clone(),
+        run_seq: run_seq_opt,
+        reason,
+    };
+
+    let Some(assay_id) = anns.get(ANN_ASSAY_ID).filter(|v| !v.is_empty()).cloned() else {
+        return malformed(format!("missing or empty annotation `{ANN_ASSAY_ID}`"));
+    };
+    let Some(run_seq) = run_seq_opt else {
+        return malformed(format!(
+            "missing or invalid integer annotation `{ANN_RUN_SEQ}`"
+        ));
+    };
+    let Some(started_generation) = anns
+        .get(ANN_STARTED_GENERATION)
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return malformed(format!(
+            "missing or invalid integer annotation `{ANN_STARTED_GENERATION}`"
+        ));
+    };
+    let Some(target_uid) = anns.get(ANN_TARGET_UID).filter(|v| !v.is_empty()).cloned() else {
+        return malformed(format!("missing or empty annotation `{ANN_TARGET_UID}`"));
+    };
+    let Some(target_generation) = anns
+        .get(ANN_TARGET_GENERATION)
+        .and_then(|v| v.parse::<i64>().ok())
+    else {
+        return malformed(format!(
+            "missing or invalid integer annotation `{ANN_TARGET_GENERATION}`"
+        ));
+    };
+    let Some(snapshot_digest) = anns
+        .get(ANN_SNAPSHOT_DIGEST)
+        .filter(|v| !v.is_empty())
+        .cloned()
+    else {
+        return malformed(format!(
+            "missing or empty annotation `{ANN_SNAPSHOT_DIGEST}`"
+        ));
+    };
+
+    ParsedSandboxNamespace::Active(ActiveSandboxInfo {
+        assay_id,
+        run_seq,
+        sandbox_namespace,
+        cupel_ns,
+        cupel_name,
+        started_generation,
+        target_uid,
+        target_generation,
+        snapshot_digest,
+    })
+}
+
+/// Reconstructs [`ActiveSandboxInfo`] from a live, non-terminating, fully
+/// provisioned sandbox [`Namespace`], returning `None` otherwise.
 #[must_use]
 pub fn parse_active_sandbox_info(ns: &Namespace) -> Option<ActiveSandboxInfo> {
-    if ns.metadata.deletion_timestamp.is_some() {
-        return None;
+    match parse_sandbox_namespace(ns) {
+        ParsedSandboxNamespace::Active(info) => Some(info),
+        ParsedSandboxNamespace::Ignored
+        | ParsedSandboxNamespace::Incomplete { .. }
+        | ParsedSandboxNamespace::Malformed { .. } => None,
     }
-    let sandbox_namespace = ns.metadata.name.clone()?;
-    let anns = ns.metadata.annotations.as_ref()?;
-    Some(ActiveSandboxInfo {
-        assay_id: anns.get("cupeler.org/assay-id")?.clone(),
-        run_seq: anns.get(ANN_RUN_SEQ)?.parse().ok()?,
-        sandbox_namespace,
-        cupel_ns: anns.get("cupeler.org/cupel-namespace")?.clone(),
-        cupel_name: anns.get("cupeler.org/cupel-name")?.clone(),
-        started_generation: anns.get(ANN_STARTED_GENERATION)?.parse().ok()?,
-        target_uid: anns.get(ANN_TARGET_UID)?.clone(),
-        target_generation: anns.get(ANN_TARGET_GENERATION)?.parse().ok()?,
-        snapshot_digest: anns.get(ANN_SNAPSHOT_DIGEST)?.clone(),
-    })
+}
+
+/// Builds the durable sandbox metadata `Secret`(s), storing JSON inline in
+/// [`SANDBOX_META_SECRET_NAME`] when it fits within
+/// [`MAX_SEED_SECRET_CHUNK_BYTES`] or splitting it across chunk `Secret`s
+/// (`cupeler-sandbox-meta-0000`, ...) followed by the index `Secret`
+/// [`SANDBOX_META_SECRET_NAME`] carrying [`SANDBOX_META_CHUNKS_KEY`].
+#[must_use]
+pub fn build_sandbox_meta_secrets(sandbox_ns: &str, meta_bytes: &[u8]) -> Vec<Secret> {
+    let chunks = chunk_seed_bytes(meta_bytes, MAX_SEED_SECRET_CHUNK_BYTES);
+    let managed_labels = Some(BTreeMap::from([(
+        "app.kubernetes.io/managed-by".into(),
+        "cupeler".into(),
+    )]));
+    if chunks.len() == 1 {
+        let single = chunks.into_iter().next().unwrap_or_default();
+        return vec![Secret {
+            metadata: ObjectMeta {
+                name: Some(SANDBOX_META_SECRET_NAME.into()),
+                namespace: Some(sandbox_ns.into()),
+                labels: managed_labels,
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                SANDBOX_META_DATA_KEY.into(),
+                ByteString(single),
+            )])),
+            ..Default::default()
+        }];
+    }
+
+    let chunk_count = chunks.len();
+    let mut secrets: Vec<Secret> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| Secret {
+            metadata: ObjectMeta {
+                name: Some(format!("{SANDBOX_META_CHUNK_PREFIX}{idx:04}")),
+                namespace: Some(sandbox_ns.into()),
+                labels: managed_labels.clone(),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([("part".into(), ByteString(chunk))])),
+            ..Default::default()
+        })
+        .collect();
+    secrets.push(Secret {
+        metadata: ObjectMeta {
+            name: Some(SANDBOX_META_SECRET_NAME.into()),
+            namespace: Some(sandbox_ns.into()),
+            labels: managed_labels,
+            ..Default::default()
+        },
+        data: Some(BTreeMap::from([(
+            SANDBOX_META_CHUNKS_KEY.into(),
+            ByteString(chunk_count.to_string().into_bytes()),
+        )])),
+        ..Default::default()
+    });
+    secrets
 }
 
 /// Builds the ClusterIP [`Service`] routing TCP `6443` to the scratch
@@ -2294,7 +2487,7 @@ mod tests {
             oracle_quiet_period_secs: 15,
             max_settle_timeout_secs: 180,
         };
-        let ns = build_sandbox_namespace_for_request(&req, 1_797_700_000);
+        let mut ns = build_sandbox_namespace_for_request(&req, 1_797_700_000);
         assert_eq!(
             ns.metadata
                 .labels
@@ -2303,6 +2496,23 @@ mod tests {
                 .map(String::as_str),
             Some("restricted")
         );
+        // Without ANN_PROVISIONED commit marker, namespace is classified as Incomplete.
+        assert!(matches!(
+            parse_sandbox_namespace(&ns),
+            ParsedSandboxNamespace::Incomplete {
+                ref sandbox_namespace,
+                ref cupel_ns,
+                ref cupel_name,
+                run_seq: Some(7),
+            } if sandbox_namespace == &req.sandbox_namespace && cupel_ns == "apps" && cupel_name == "demo"
+        ));
+        assert!(parse_active_sandbox_info(&ns).is_none());
+
+        ns.metadata
+            .annotations
+            .as_mut()
+            .expect("anns")
+            .insert(ANN_PROVISIONED.into(), "true".into());
         let parsed = parse_active_sandbox_info(&ns).expect("parse active info");
         assert_eq!(parsed.assay_id, "assay-live-42");
         assert_eq!(parsed.run_seq, 7);
@@ -2313,12 +2523,79 @@ mod tests {
         assert_eq!(parsed.target_generation, 5);
         assert_eq!(parsed.snapshot_digest, "0123456789abcdef");
 
+        let mut bad_seq = ns.clone();
+        bad_seq
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("anns")
+            .insert(ANN_RUN_SEQ.into(), "not-a-number".into());
+        assert!(matches!(
+            parse_sandbox_namespace(&bad_seq),
+            ParsedSandboxNamespace::Malformed {
+                run_seq: None,
+                ref reason,
+                ..
+            } if reason.contains(ANN_RUN_SEQ)
+        ));
+        assert!(parse_active_sandbox_info(&bad_seq).is_none());
+
+        let mut unmanaged = ns.clone();
+        unmanaged
+            .metadata
+            .labels
+            .as_mut()
+            .expect("labels")
+            .remove("cupeler.org/managed-by");
+        assert_eq!(
+            parse_sandbox_namespace(&unmanaged),
+            ParsedSandboxNamespace::Ignored
+        );
+
         let mut terminating = ns.clone();
         terminating.metadata.deletion_timestamp =
             Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                 k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
             ));
+        assert_eq!(
+            parse_sandbox_namespace(&terminating),
+            ParsedSandboxNamespace::Ignored
+        );
         assert!(parse_active_sandbox_info(&terminating).is_none());
+
+        let small_meta = build_sandbox_meta_secrets(&req.sandbox_namespace, b"{\"ok\":true}");
+        assert_eq!(small_meta.len(), 1);
+        assert_eq!(
+            small_meta[0].metadata.name.as_deref(),
+            Some(SANDBOX_META_SECRET_NAME)
+        );
+        assert_eq!(
+            small_meta[0].data.as_ref().expect("d")[SANDBOX_META_DATA_KEY].0,
+            b"{\"ok\":true}"
+        );
+
+        let large_meta_payload = vec![0xCDu8; MAX_SEED_SECRET_CHUNK_BYTES + 256];
+        let large_meta = build_sandbox_meta_secrets(&req.sandbox_namespace, &large_meta_payload);
+        assert_eq!(large_meta.len(), 3);
+        assert_eq!(
+            large_meta[0].metadata.name.as_deref(),
+            Some("cupeler-sandbox-meta-0000")
+        );
+        assert_eq!(
+            large_meta[1].metadata.name.as_deref(),
+            Some("cupeler-sandbox-meta-0001")
+        );
+        assert_eq!(
+            large_meta[2].metadata.name.as_deref(),
+            Some(SANDBOX_META_SECRET_NAME)
+        );
+        assert_eq!(
+            large_meta[2].data.as_ref().expect("idx")[SANDBOX_META_CHUNKS_KEY].0,
+            b"2"
+        );
+        let mut meta_reassembled = large_meta[0].data.as_ref().expect("m0")["part"].0.clone();
+        meta_reassembled.extend_from_slice(&large_meta[1].data.as_ref().expect("m1")["part"].0);
+        assert_eq!(meta_reassembled, large_meta_payload);
 
         let svc = build_scratch_apiserver_service(&req.sandbox_namespace);
         assert_eq!(
