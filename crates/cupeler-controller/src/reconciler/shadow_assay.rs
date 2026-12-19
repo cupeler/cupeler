@@ -12,7 +12,9 @@ use cupeler_core::quiescence::QuiescenceVerdict;
 use cupeler_core::remediate::{RemediationStep, plan_divergence_remediation};
 use cupeler_core::sanitize::{SanitizedSeed, sanitize_snapshot};
 use cupeler_core::snapshot::{ClusterSnapshot, FieldPathSegment};
-use cupeler_sandbox::backend::{SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus};
+use cupeler_sandbox::backend::{
+    ActiveSandboxInfo, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
+};
 use cupeler_sandbox::manifests::sandbox_namespace_name;
 use cupeler_types::{
     ActiveAssayStatus, AssaySummary, AssayVerdict, CupelPhase, DriftClass, ObjectKey,
@@ -36,30 +38,57 @@ use crate::port::{
     TargetWorkloadStatus,
 };
 
+/// Lists active sandboxes for `(ns, name)`. When a live owned namespace is
+/// incomplete or malformed, attempts cleanup via
+/// [`SandboxBackend::cleanup_unusable_sandboxes`] and re-lists; fails closed
+/// when cleanup deletes nothing or fails so finalizers are never dropped early.
+pub(super) fn list_active_sandboxes_with_cleanup(
+    sandboxes: &mut impl SandboxBackend,
+    ns: &str,
+    name: &str,
+) -> Result<(Vec<ActiveSandboxInfo>, Option<u64>), PortError> {
+    match sandboxes.active_sandboxes(ns, name) {
+        Ok(list) => Ok((list, None)),
+        Err(err @ SandboxError::MalformedNamespace { .. }) => {
+            let report = sandboxes.cleanup_unusable_sandboxes(ns, name)?;
+            if report.deleted == 0 {
+                return Err(PortError::Sandbox(err));
+            }
+            let list = sandboxes.active_sandboxes(ns, name)?;
+            Ok((list, report.max_run_seq))
+        }
+        Err(err) => Err(PortError::Sandbox(err)),
+    }
+}
+
 pub(super) fn teardown_all_sandboxes(
     sandboxes: &mut impl SandboxBackend,
     ns: &str,
     name: &str,
 ) -> Result<(), PortError> {
-    let active = sandboxes.active_sandboxes(ns, name);
+    let (active, _) = list_active_sandboxes_with_cleanup(sandboxes, ns, name)?;
     for sb in active {
         sandboxes.teardown_sandbox(&sb.assay_id)?;
     }
     Ok(())
 }
 
-pub(super) fn teardown_stale_sandboxes(
+/// Tears down any sandboxes in `active` belonging to a `Cupel` generation
+/// other than `current_gen` and retains the rest without re-listing.
+pub(super) fn teardown_stale_sandboxes_from_list(
     sandboxes: &mut impl SandboxBackend,
-    ns: &str,
-    name: &str,
+    active: &mut Vec<ActiveSandboxInfo>,
     current_gen: i64,
 ) -> Result<(), PortError> {
-    let active = sandboxes.active_sandboxes(ns, name);
-    for sb in active {
-        if sb.started_generation != current_gen {
-            sandboxes.teardown_sandbox(&sb.assay_id)?;
-        }
+    let stale_ids: Vec<String> = active
+        .iter()
+        .filter(|sb| sb.started_generation != current_gen)
+        .map(|sb| sb.assay_id.clone())
+        .collect();
+    for id in stale_ids {
+        sandboxes.teardown_sandbox(&id)?;
     }
+    active.retain(|sb| sb.started_generation == current_gen);
     Ok(())
 }
 
@@ -112,6 +141,18 @@ pub(super) fn finish_timeout_or_failure(
     )
 }
 
+pub(super) fn collect_observable_gvrs(
+    footprint: &DiscoveredFootprint,
+) -> BTreeSet<cupeler_types::GvrSelector> {
+    footprint
+        .input_gvrs
+        .iter()
+        .chain(footprint.output_gvrs.iter())
+        .chain(footprint.status_output_gvrs.iter())
+        .cloned()
+        .collect()
+}
+
 pub(super) struct ProvisionSandboxParams<'a> {
     pub(super) assay_id: &'a str,
     pub(super) run_seq: u64,
@@ -119,6 +160,7 @@ pub(super) struct ProvisionSandboxParams<'a> {
     pub(super) target_st: &'a TargetWorkloadStatus,
     pub(super) snapshot_digest: &'a str,
     pub(super) seed: Arc<SanitizedSeed>,
+    pub(super) observable_gvrs: BTreeSet<cupeler_types::GvrSelector>,
     pub(super) rv: Option<&'a str>,
     pub(super) has_wildcard_rbac: bool,
     pub(super) has_unversioned_crd: bool,
@@ -127,6 +169,10 @@ pub(super) struct ProvisionSandboxParams<'a> {
 /// Provisions a sandbox from `params`, converting deterministic manifest/seed
 /// failures into a terminal [`CupelPhase::Inconclusive`] (`SandboxFailed`)
 /// outcome while surfacing transient errors to the caller.
+///
+/// **Phase 2a integration note:** currently passes `target_deployment: None`
+/// and an empty `crds` list until Phase 2b (`KubeClusterPort`) supplies the
+/// target `Deployment` and required CRD manifests for live sandboxes.
 pub(super) fn provision_sandbox(
     ctx: &ReconcileCtx<'_>,
     params: ProvisionSandboxParams<'_>,
@@ -144,6 +190,7 @@ pub(super) fn provision_sandbox(
         target_generation: params.target_st.generation,
         snapshot_digest: params.snapshot_digest.to_string(),
         seed: params.seed,
+        observable_gvrs: params.observable_gvrs,
         images: ctx.cupel.spec.sandbox.clone(),
         pod_overrides: ctx.cupel.spec.pod_overrides.clone(),
         target_deployment: None,
@@ -754,6 +801,7 @@ pub(super) fn handle_quiescent_shadow(
                     target_st,
                     snapshot_digest: &refined_digest,
                     seed: Arc::clone(&refined_seed),
+                    observable_gvrs: collect_observable_gvrs(&effective_footprint),
                     rv: updated.metadata.resource_version.as_deref(),
                     has_wildcard_rbac: effective_footprint.has_wildcard_rbac,
                     has_unversioned_crd: effective_footprint.has_unversioned_custom_resources,
@@ -847,6 +895,7 @@ pub(super) fn handle_terminal_poll(
 
 pub(super) fn poll_active_assay(
     ctx: &ReconcileCtx<'_>,
+    active_sandboxes: &[ActiveSandboxInfo],
     target_st: &TargetWorkloadStatus,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
@@ -857,9 +906,8 @@ pub(super) fn poll_active_assay(
     if active.started_generation != ctx.generation {
         return Ok(None);
     }
-    let Some(live_sb) = sandboxes
-        .active_sandboxes(ctx.ns, ctx.name)
-        .into_iter()
+    let Some(live_sb) = active_sandboxes
+        .iter()
         .find(|sb| sb.assay_id == active.assay_id)
     else {
         return Ok(None);

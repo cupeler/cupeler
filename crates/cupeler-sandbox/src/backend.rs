@@ -1,12 +1,12 @@
 //! Abstract scratch sandbox backend and deterministic in-memory test driver.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::ClusterSnapshot;
-use cupeler_types::{PodOverrides, SandboxImages};
+use cupeler_types::{GvrSelector, PodOverrides, SandboxImages};
 use k8s_openapi::api::apps::v1::Deployment;
 use serde_json::Value;
 use thiserror::Error;
@@ -29,6 +29,25 @@ pub enum SandboxError {
     /// Sandbox identifier not found.
     #[error("sandbox not found: {0}")]
     NotFound(String),
+    /// Kubernetes API error communicating with host or scratch apiserver.
+    #[error("kubernetes api error: {0}")]
+    Api(String),
+    /// Local filesystem or transport I/O error preparing the sandbox.
+    #[error("sandbox I/O error: {0}")]
+    Io(String),
+    /// Ephemeral PKI generation or parsing error.
+    #[error("ephemeral PKI error: {0}")]
+    Crypto(String),
+    /// Live managed sandbox namespace owned by a `Cupel` is incomplete or has malformed metadata.
+    #[error("malformed or incomplete sandbox namespace `{namespace}`: {reason}")]
+    MalformedNamespace {
+        /// Actual Kubernetes namespace name requiring cleanup.
+        namespace: String,
+        /// Human-readable description of the missing or unparseable metadata.
+        reason: String,
+        /// Highest readable `cupeler.org/run-seq` seen across unusable owned namespaces.
+        max_run_seq: Option<u64>,
+    },
 }
 
 /// Request to provision a disposable scratch control plane for an assay.
@@ -54,6 +73,9 @@ pub struct SandboxRequest {
     pub snapshot_digest: String,
     /// Clean sanitized seed snapshot.
     pub seed: Arc<SanitizedSeed>,
+    /// Additional GVRs to list/observe on the scratch `kube-apiserver` during
+    /// polling (beyond GVRs already present in `seed`).
+    pub observable_gvrs: BTreeSet<GvrSelector>,
     /// Container images used for the disposable `kube-apiserver` and `kine` control plane.
     pub images: SandboxImages,
     /// Overrides applied when cloning the target operator Pod into the sandbox.
@@ -113,6 +135,15 @@ pub enum ShadowPollStatus {
     },
 }
 
+/// Summary of incomplete or malformed sandbox namespaces deleted for a `Cupel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnusableCleanupReport {
+    /// Number of unusable managed namespaces deleted.
+    pub deleted: usize,
+    /// Highest readable `cupeler.org/run-seq` annotation seen among deleted namespaces.
+    pub max_run_seq: Option<u64>,
+}
+
 /// Pluggable scratch control plane backend (live Kubernetes namespace runner
 /// in production, deterministic in-memory simulator in tests and ESR checks).
 pub trait SandboxBackend {
@@ -126,7 +157,21 @@ pub trait SandboxBackend {
     fn teardown_sandbox(&mut self, assay_id: &str) -> Result<(), SandboxError>;
 
     /// Lists active sandboxes owned by `cupel_ns/cupel_name`.
-    fn active_sandboxes(&self, cupel_ns: &str, cupel_name: &str) -> Vec<ActiveSandboxInfo>;
+    fn active_sandboxes(
+        &self,
+        cupel_ns: &str,
+        cupel_name: &str,
+    ) -> Result<Vec<ActiveSandboxInfo>, SandboxError>;
+
+    /// Deletes live managed sandbox namespaces owned by `cupel_ns/cupel_name`
+    /// that are incomplete or have malformed metadata annotations.
+    fn cleanup_unusable_sandboxes(
+        &mut self,
+        _cupel_ns: &str,
+        _cupel_name: &str,
+    ) -> Result<UnusableCleanupReport, SandboxError> {
+        Ok(UnusableCleanupReport::default())
+    }
 
     /// Returns the boot-time [`SanitizedSeed`] used when `assay_id` was
     /// provisioned, if retained by the backend.
@@ -310,12 +355,17 @@ impl SandboxBackend for InMemorySandboxBackend {
         Ok(())
     }
 
-    fn active_sandboxes(&self, cupel_ns: &str, cupel_name: &str) -> Vec<ActiveSandboxInfo> {
-        self.entries
+    fn active_sandboxes(
+        &self,
+        cupel_ns: &str,
+        cupel_name: &str,
+    ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+        Ok(self
+            .entries
             .values()
             .filter(|e| e.info.cupel_ns == cupel_ns && e.info.cupel_name == cupel_name)
             .map(|e| e.info.clone())
-            .collect()
+            .collect())
     }
 
     fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
@@ -347,6 +397,7 @@ mod tests {
             target_generation: 1,
             snapshot_digest: "0123456789abcdef".into(),
             seed: Arc::new(SanitizedSeed::default()),
+            observable_gvrs: BTreeSet::new(),
             images: SandboxImages::default(),
             pod_overrides: PodOverrides::default(),
             target_deployment: None,
@@ -360,7 +411,10 @@ mod tests {
         assert_eq!(info.run_seq, 1);
         assert_eq!(info.snapshot_digest, "0123456789abcdef");
         assert_eq!(backend.total_provisioned, 1);
-        assert_eq!(backend.active_sandboxes("ns", "cpl").len(), 1);
+        assert_eq!(
+            backend.active_sandboxes("ns", "cpl").expect("active").len(),
+            1
+        );
         assert_eq!(
             backend.poll_sandbox("assay-1").expect("poll"),
             ShadowPollStatus::Settling { elapsed_secs: 1 }
@@ -380,7 +434,12 @@ mod tests {
 
         backend.teardown_sandbox("assay-1").expect("teardown");
         assert!(backend.boot_seed("assay-1").is_none());
-        assert!(backend.active_sandboxes("ns", "cpl").is_empty());
+        assert!(
+            backend
+                .active_sandboxes("ns", "cpl")
+                .expect("active")
+                .is_empty()
+        );
         assert!(backend.poll_sandbox("assay-1").is_err());
 
         // Seed containing a namespaced object without its Namespace fails MissingNamespace.
@@ -405,6 +464,7 @@ mod tests {
             target_generation: 1,
             snapshot_digest: "deadbeef".into(),
             seed: Arc::new(missing_ns_seed),
+            observable_gvrs: BTreeSet::new(),
             images: SandboxImages::default(),
             pod_overrides: PodOverrides::default(),
             target_deployment: None,
@@ -456,6 +516,7 @@ mod tests {
             target_generation: 1,
             snapshot_digest: "feedface".into(),
             seed: Arc::new(replay_seed),
+            observable_gvrs: BTreeSet::new(),
             images: SandboxImages::default(),
             pod_overrides: PodOverrides::default(),
             target_deployment: None,
