@@ -40,9 +40,19 @@ fn configured_slice_key_match(
     eo: &Map<String, Value>,
     io: &Map<String, Value>,
 ) -> bool {
-    if !configured_keys
+    // Support multiple SharedSliceByField rules on the same slice with distinct
+    // discriminator fields (OR semantics): require at least one configured key
+    // present and equal on both items, and never disagree on any configured key
+    // present on either item.
+    let has_shared_key = configured_keys
         .iter()
-        .all(|k| eo.get(k).is_some() && eo.get(k) == io.get(k))
+        .any(|k| eo.get(k).is_some_and(|v| !v.is_null()) && eo.get(k) == io.get(k));
+    if !has_shared_key {
+        return false;
+    }
+    if configured_keys
+        .iter()
+        .any(|k| (eo.contains_key(k) || io.contains_key(k)) && eo.get(k) != io.get(k))
     {
         return false;
     }
@@ -61,23 +71,6 @@ fn configured_slice_key_match(
     true
 }
 
-fn configured_keys_unique_in_slice(configured_keys: &BTreeSet<String>, items: &[Value]) -> bool {
-    for (idx, a) in items.iter().enumerate() {
-        let Some(ao) = a.as_object() else {
-            continue;
-        };
-        for b in &items[idx + 1..] {
-            let Some(bo) = b.as_object() else {
-                continue;
-            };
-            if configured_slice_key_match(configured_keys, ao, bo) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn well_known_list_map_key_match(field: Option<&str>, existing: &Value, item: &Value) -> bool {
     let (Some(eo), Some(io)) = (existing.as_object(), item.as_object()) else {
         return false;
@@ -89,40 +82,53 @@ fn well_known_list_map_key_match(field: Option<&str>, existing: &Value, item: &V
             {
                 return false;
             }
-            eo.get("type").is_some() && eo.get("type") == io.get("type")
+            eo.get("type").is_some_and(|v| !v.is_null()) && eo.get("type") == io.get("type")
         }
         Some("parents") => {
-            eo.get("controllerName").is_some()
+            eo.get("controllerName").is_some_and(|v| !v.is_null())
                 && eo.get("controllerName") == io.get("controllerName")
                 && eo.get("parentRef") == io.get("parentRef")
         }
         Some("addresses") => {
-            let Some(et) = eo.get("type") else {
+            let Some(et) = eo.get("type").filter(|v| !v.is_null()) else {
                 return false;
             };
-            let Some(it) = io.get("type") else {
+            let Some(it) = io.get("type").filter(|v| !v.is_null()) else {
                 return false;
             };
             if et != it {
                 return false;
             }
-            if let (Some(ev), Some(iv)) = (eo.get("value"), io.get("value")) {
+            if let (Some(ev), Some(iv)) = (
+                eo.get("value").filter(|v| !v.is_null()),
+                io.get("value").filter(|v| !v.is_null()),
+            ) {
                 return ev == iv;
             }
-            if let (Some(ea), Some(ia)) = (eo.get("address"), io.get("address")) {
+            if let (Some(ea), Some(ia)) = (
+                eo.get("address").filter(|v| !v.is_null()),
+                io.get("address").filter(|v| !v.is_null()),
+            ) {
                 return ea == ia;
             }
             false
         }
         Some("ingress") => {
             if eo.contains_key("ip") || io.contains_key("ip") {
-                return eo.get("ip").is_some() && eo.get("ip") == io.get("ip");
+                return eo.get("ip").is_some_and(|v| !v.is_null()) && eo.get("ip") == io.get("ip");
             }
             if eo.contains_key("hostname") || io.contains_key("hostname") {
-                return eo.get("hostname").is_some() && eo.get("hostname") == io.get("hostname");
+                return eo.get("hostname").is_some_and(|v| !v.is_null())
+                    && eo.get("hostname") == io.get("hostname");
             }
             false
         }
+        Some(
+            "listeners"
+            | "containerStatuses"
+            | "initContainerStatuses"
+            | "ephemeralContainerStatuses",
+        ) => eo.get("name").is_some_and(|v| !v.is_null()) && eo.get("name") == io.get("name"),
         // Unknown/custom list without configured slice identity: avoid overwriting
         // entries on a guessed key so separate owners' entries are never clobbered.
         _ => false,
@@ -175,22 +181,43 @@ fn deep_merge_field<'a>(
         }
         (Value::Array(d), Value::Array(s)) => {
             let field = path.last().copied();
-            let configured = lookup_configured_slice_keys(slice_keys, path)
-                .filter(|keys| configured_keys_unique_in_slice(keys, s));
+            let configured = lookup_configured_slice_keys(slice_keys, path);
             for item in s {
-                let matched = if let Some(keys) = configured {
-                    d.iter_mut().find(|ex| {
-                        let (Some(eo), Some(io)) = (ex.as_object(), item.as_object()) else {
-                            return false;
-                        };
-                        configured_slice_key_match(keys, eo, io)
+                let matched_idx = if let Some(keys) = configured {
+                    item.as_object().and_then(|io| {
+                        // Only perform 1-to-1 in-place upsert for this item when its
+                        // configured identity matches uniquely in BOTH `s` and `d`.
+                        let src_matches = s
+                            .iter()
+                            .filter(|other| {
+                                other
+                                    .as_object()
+                                    .is_some_and(|oo| configured_slice_key_match(keys, io, oo))
+                            })
+                            .count();
+                        if src_matches != 1 {
+                            return None;
+                        }
+                        let mut dst_match = None;
+                        for (idx, ex) in d.iter().enumerate() {
+                            if ex
+                                .as_object()
+                                .is_some_and(|eo| configured_slice_key_match(keys, eo, io))
+                            {
+                                if dst_match.is_some() {
+                                    return None;
+                                }
+                                dst_match = Some(idx);
+                            }
+                        }
+                        dst_match
                     })
                 } else {
-                    d.iter_mut()
-                        .find(|ex| well_known_list_map_key_match(field, ex, item))
+                    d.iter()
+                        .position(|ex| well_known_list_map_key_match(field, ex, item))
                 };
-                if let Some(existing) = matched {
-                    deep_merge_field(existing, item, path, slice_keys);
+                if let Some(idx) = matched_idx {
+                    deep_merge_field(&mut d[idx], item, path, slice_keys);
                 } else if !d
                     .iter()
                     .any(|existing| contains_fragment_in_field(existing, item, field))
@@ -523,5 +550,198 @@ mod tests {
             .expect("checks");
         assert_eq!(checks.len(), 3);
         assert!(compute_status_replays(&multi_scratch, &multi_map).is_empty());
+
+        // Case 4: Destination holds multiple entries for owner `b` (dns, tls) while source
+        // replays one entry for `b` (tls): must NOT overwrite `dns`!
+        let single_b_map = BTreeMap::from([(
+            cr_key.clone(),
+            json!({
+                "checks": [
+                    {"controllerName": "b", "probe": "tls", "ok": true}
+                ]
+            }),
+        )]);
+        let mut dst_multi_scratch = ClusterSnapshot::default();
+        dst_multi_scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [
+                        {"controllerName": "b", "probe": "dns", "ok": true},
+                        {"controllerName": "b", "probe": "tls", "ok": false}
+                    ]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&dst_multi_scratch, &single_b_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = dst_multi_scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay_with_slice_keys(&mut obj.raw, &patches[0].status_fragment, &slice_keys);
+        dst_multi_scratch.insert(obj);
+        let checks = dst_multi_scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        assert!(
+            checks
+                .iter()
+                .any(|e| e["probe"] == "dns" && e["ok"] == true),
+            "existing `dns` entry for owner `b` must not be clobbered"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|e| e["probe"] == "tls" && e["ok"] == true),
+            "replayed `tls` entry must be present"
+        );
+        assert!(compute_status_replays(&dst_multi_scratch, &single_b_map).is_empty());
+
+        // Case 5: Mixed owners in source — owner `c` has two entries while owner `b` has
+        // one unique update: `b` MUST still upsert in place (False -> True) without duplicating!
+        let mixed_map = BTreeMap::from([(
+            cr_key.clone(),
+            json!({
+                "checks": [
+                    {"controllerName": "b", "type": "Ready", "status": "True"},
+                    {"controllerName": "c", "probe": "dns", "ok": true},
+                    {"controllerName": "c", "probe": "tls", "ok": true}
+                ]
+            }),
+        )]);
+        let mut mixed_scratch = ClusterSnapshot::default();
+        mixed_scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [
+                        {"controllerName": "b", "type": "Ready", "status": "False"}
+                    ]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&mixed_scratch, &mixed_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = mixed_scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay_with_slice_keys(&mut obj.raw, &patches[0].status_fragment, &slice_keys);
+        mixed_scratch.insert(obj);
+        let checks = mixed_scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        assert_eq!(
+            checks.len(),
+            3,
+            "owner `b` must upsert in place while both `c` entries are appended"
+        );
+        assert_eq!(
+            checks.iter().filter(|e| e["controllerName"] == "b").count(),
+            1
+        );
+        assert_eq!(
+            checks
+                .iter()
+                .find(|e| e["controllerName"] == "b")
+                .expect("b")["status"],
+            "True"
+        );
+        assert!(compute_status_replays(&mixed_scratch, &mixed_map).is_empty());
+
+        // Case 6: Multiple SharedSliceByField rules with distinct discriminator fields
+        // (`controllerName` OR `owner`) match entries carrying either field independently.
+        let or_keys = BTreeMap::from([(
+            vec!["checks".to_string()],
+            BTreeSet::from(["controllerName".to_string(), "owner".to_string()]),
+        )]);
+        let or_map = BTreeMap::from([(
+            cr_key.clone(),
+            json!({
+                "checks": [
+                    {"controllerName": "b", "status": "True"},
+                    {"owner": "c", "status": "True"}
+                ]
+            }),
+        )]);
+        let mut or_scratch = ClusterSnapshot::default();
+        or_scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [
+                        {"controllerName": "b", "status": "False"},
+                        {"owner": "c", "status": "False"}
+                    ]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&or_scratch, &or_map);
+        let mut obj = or_scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay_with_slice_keys(&mut obj.raw, &patches[0].status_fragment, &or_keys);
+        or_scratch.insert(obj);
+        let checks = or_scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|e| e["status"] == "True"));
+        assert!(compute_status_replays(&or_scratch, &or_map).is_empty());
+    }
+
+    #[test]
+    fn upserts_gateway_listeners_and_pod_container_statuses_by_name() {
+        let gw_key = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+            "infra",
+            "edge",
+        );
+        let replay_map = BTreeMap::from([(
+            gw_key.clone(),
+            json!({
+                "listeners": [
+                    {"name": "http", "attachedRoutes": 2}
+                ]
+            }),
+        )]);
+        let mut scratch = ClusterSnapshot::default();
+        scratch.insert(StoredObject::new(
+            gw_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": "edge", "namespace": "infra"},
+                "status": {
+                    "listeners": [
+                        {"name": "http", "attachedRoutes": 0},
+                        {"name": "https", "attachedRoutes": 1}
+                    ]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&scratch, &replay_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = scratch.get(&gw_key).expect("gw").clone();
+        apply_status_replay(&mut obj.raw, &patches[0].status_fragment);
+        scratch.insert(obj);
+        let listeners = scratch.get(&gw_key).expect("gw").raw["status"]["listeners"]
+            .as_array()
+            .expect("listeners");
+        assert_eq!(
+            listeners.len(),
+            2,
+            "existing `http` listener must upsert in place without duplicating key `name`"
+        );
+        assert_eq!(
+            listeners
+                .iter()
+                .find(|l| l["name"] == "http")
+                .expect("http")["attachedRoutes"],
+            2
+        );
+        assert!(compute_status_replays(&scratch, &replay_map).is_empty());
     }
 }

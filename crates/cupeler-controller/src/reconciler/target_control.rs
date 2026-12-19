@@ -188,6 +188,60 @@ pub(super) fn wait_sibling_target_control(
     )
 }
 
+/// Carries previously learned `observed_field_managers` onto `target_st`
+/// before a `cupeler`-initiated target mutation (returning `None` when
+/// `targetRef` changed). When `allow_prior_step_bump` is `true`, permits a
+/// single `+1` generation hop from an immediately preceding `cupeler` step
+/// (such as `FencingTarget`, `AbortingScrub`, or `CircuitBreakingTarget`);
+/// otherwise requires an exact `(uid, generation)` match so external image
+/// upgrades invalidate stale managers.
+fn carry_managers_before_mutation(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    allow_prior_step_bump: bool,
+) -> Option<(Vec<String>, String, i64)> {
+    if ctx.target_changed || ctx.prev_observed_managers.is_empty() {
+        return None;
+    }
+    if allow_prior_step_bump {
+        preserved_managers_across_restart(
+            &ctx.prev_observed_managers,
+            ctx.prev_observed_managers_target_uid.as_deref(),
+            ctx.prev_observed_managers_target_gen,
+            target_st,
+        )
+    } else if ctx.prev_observed_managers_target_uid.as_deref() == Some(target_st.uid.as_str())
+        && ctx.prev_observed_managers_target_gen == Some(target_st.generation)
+    {
+        Some((
+            ctx.prev_observed_managers.clone(),
+            target_st.uid.clone(),
+            target_st.generation,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Advances `carried` field managers across a just-completed `cupeler`-initiated
+/// target mutation (`unfence_and_restart_target`, `circuit_break_target`,
+/// `clear_circuit_breaker`, or `bounce_target_pods`) by re-reading the target
+/// workload status.
+fn advance_managers_after_target_mutation(
+    carried: Option<(Vec<String>, String, i64)>,
+    ctx: &ReconcileCtx<'_>,
+    cluster: &impl ClusterPort,
+) -> Option<(Vec<String>, String, i64)> {
+    carried.and_then(|(mgrs, uid, gen_n)| {
+        cluster
+            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+            .ok()
+            .and_then(|post_st| {
+                preserved_managers_across_restart(&mgrs, Some(uid.as_str()), Some(gen_n), &post_st)
+            })
+    })
+}
+
 pub(super) fn handle_circuit_breaker(
     ctx: &ReconcileCtx<'_>,
     target_st: &TargetWorkloadStatus,
@@ -216,6 +270,9 @@ pub(super) fn handle_circuit_breaker(
     let can_rearm = owned_by_self
         && (ctx.cupel.spec.mode == AssayMode::Audit
             || broken_gen.is_some_and(|g| ctx.generation > g));
+    let prior_break_step_pending =
+        owned_by_self && ctx.prev_ready_reason() == Some("CircuitBreakingTarget");
+    let carried_managers = carry_managers_before_mutation(ctx, target_st, prior_break_step_pending);
 
     if can_rearm {
         cluster.clear_circuit_breaker(
@@ -225,6 +282,8 @@ pub(super) fn handle_circuit_breaker(
             &ctx.owner_tag,
             &format!("rearm-g{}", ctx.generation),
         )?;
+        let post_rearm_managers =
+            advance_managers_after_target_mutation(carried_managers, ctx, cluster);
         let status = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .last_remediation_at(Some(ctx.now))
@@ -235,7 +294,7 @@ pub(super) fn handle_circuit_breaker(
             .target_lock(None)
             .pending_bounce(None)
             .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
+            .observed_field_managers_preserved(post_rearm_managers)
             .wildcard_rbac(false)
             .unversioned_crd(false)
             .ready(
@@ -273,23 +332,60 @@ pub(super) fn handle_circuit_breaker(
     } else {
         "target paused with circuit-breaker latch after write war"
     };
-    let status = ctx
+    let mut builder = ctx
         .status(CupelPhase::CircuitBroken)
         .observed_generation(Some(ctx.generation))
         .last_assay(Some(summary))
         .target_lock(owned_by_self.then(|| ctx.current_target_lock()))
         .pending_bounce(None)
         .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
+        .observed_field_managers_preserved(carried_managers)
         .last_remediation_at(None)
-        .ready("False", "CircuitBroken", ready_msg)
-        .build();
+        .ready("False", "CircuitBroken", ready_msg);
+    if let Some(pending) = ctx.prev_pending_bounce {
+        let (rem_gen, rem_attempts) =
+            resolve_unapplied_pending_bounce_budget(ctx, pending, target_st);
+        builder = builder
+            .remediation_generation(rem_gen)
+            .remediation_attempts(rem_attempts);
+    }
+    let status = builder.build();
     let outcome = if owned_by_self {
         ReconcileOutcome::AwaitChange
     } else {
         ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1))
     };
     commit_and_teardown(ctx, ctx.rv, status, outcome, cluster, sandboxes).map(Some)
+}
+
+/// Computes `(remediation_generation, remediation_attempts)` when dropping an
+/// unconfirmed `pending` bounce intent against `target_st`:
+/// - Different `Cupel` generation (`pending.generation != ctx.generation`): reset
+///   to `(None, 0)` for the new generation.
+/// - Provably unapplied on this target (`target_st.uid != pending.target_uid` or
+///   `target_st.generation == pending.target_generation`): refund the pre-charged
+///   attempt back to `pending.attempt_number - 1`.
+/// - Ambiguous same-UID generation advance (`target_st.uid == pending.target_uid`
+///   and `target_st.generation != pending.target_generation`): keep the attempt
+///   reserved so a sibling restart overwriting `RESTARTED_GEN_ANNOTATION` never
+///   causes `maxRemediationAttempts` to be exceeded.
+pub(super) fn resolve_unapplied_pending_bounce_budget(
+    ctx: &ReconcileCtx<'_>,
+    pending: &cupeler_types::PendingBounceStatus,
+    target_st: &TargetWorkloadStatus,
+) -> (Option<i64>, u32) {
+    if pending.generation != ctx.generation {
+        return (None, 0);
+    }
+    if target_st.uid != pending.target_uid || target_st.generation == pending.target_generation {
+        let refunded = pending.attempt_number.saturating_sub(1);
+        ((refunded > 0).then_some(ctx.generation), refunded)
+    } else {
+        (
+            Some(ctx.generation),
+            ctx.prev_rem_attempts.max(pending.attempt_number),
+        )
+    }
 }
 
 /// Persists a durable remediation-attempt receipt (`lastRemediationAssayId`,
@@ -350,6 +446,7 @@ fn persist_remediation_receipt(
 #[allow(clippy::too_many_arguments)]
 fn abort_fence_scrub(
     ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
     receipt_assay_id: &str,
     restart_token: &str,
     summary_detail: String,
@@ -362,18 +459,8 @@ fn abort_fence_scrub(
         summary.message = Some(summary_detail);
         summary
     });
-    let carried_managers = cluster
-        .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
-        .ok()
-        .and_then(|pre_st| {
-            preserved_managers_across_restart(
-                &ctx.prev_observed_managers,
-                ctx.prev_observed_managers_target_uid.as_deref(),
-                ctx.prev_observed_managers_target_gen,
-                &pre_st,
-            )
-        });
-    let (accounted_attempts, _accounted_rem_at, next_rv) = persist_remediation_receipt(
+    let carried_managers = carry_managers_before_mutation(ctx, target_st, true);
+    let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
         ctx,
         receipt_assay_id,
         RemediationReceiptOutcome::Aborted,
@@ -389,14 +476,8 @@ fn abort_fence_scrub(
         Some(&ctx.owner_tag),
         restart_token,
     )?;
-    let post_abort_managers = carried_managers.and_then(|(mgrs, uid, gen_n)| {
-        cluster
-            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
-            .ok()
-            .and_then(|post_st| {
-                preserved_managers_across_restart(&mgrs, Some(uid.as_str()), Some(gen_n), &post_st)
-            })
-    });
+    let post_abort_managers =
+        advance_managers_after_target_mutation(carried_managers, ctx, cluster);
     finish_periodic(
         ctx,
         next_rv.as_deref(),
@@ -406,7 +487,7 @@ fn abort_fence_scrub(
             .target_lock(None)
             .snapshot_invalidations(0)
             .observed_field_managers_preserved(post_abort_managers)
-            .last_remediation_at(None)
+            .last_remediation_at(Some(accounted_rem_at))
             .remediation_generation(Some(ctx.generation))
             .remediation_attempts(accounted_attempts)
             .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
@@ -421,6 +502,7 @@ fn abort_fence_scrub(
 /// status conflict or controller restart interrupted the terminal `ScrubAbandoned` write.
 pub(super) fn finish_interrupted_abort(
     ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<Option<ReconcileOutcome>, PortError> {
@@ -437,17 +519,7 @@ pub(super) fn finish_interrupted_abort(
         .last_assay()
         .and_then(|a| a.message)
         .unwrap_or_else(|| "scrub plan aborted and target unfenced".into());
-    let preserved_managers = cluster
-        .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
-        .ok()
-        .and_then(|post_st| {
-            preserved_managers_across_restart(
-                &ctx.prev_observed_managers,
-                ctx.prev_observed_managers_target_uid.as_deref(),
-                ctx.prev_observed_managers_target_gen,
-                &post_st,
-            )
-        });
+    let preserved_managers = carry_managers_before_mutation(ctx, target_st, true);
     finish_periodic(
         ctx,
         ctx.rv,
@@ -456,7 +528,7 @@ pub(super) fn finish_interrupted_abort(
             .target_lock(None)
             .snapshot_invalidations(0)
             .observed_field_managers_preserved(preserved_managers)
-            .last_remediation_at(None)
+            .last_remediation_at(ctx.prev_last_rem_at)
             .ready(
                 "False",
                 "ScrubAbandoned",
@@ -591,34 +663,25 @@ pub(super) fn reconcile_pending_bounce(
 
     // Bounce token has NOT landed on the expected Deployment UID yet.
     if ctx.cupel.spec.mode != AssayMode::Remediate || pending.generation != ctx.generation {
-        let mut builder = ctx
+        let (rem_gen, rem_attempts) =
+            resolve_unapplied_pending_bounce_budget(ctx, pending, target_st);
+        let status = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
             .pending_bounce(None)
             .snapshot_invalidations(0)
+            .remediation_generation(rem_gen)
+            .remediation_attempts(rem_attempts)
             .ready(
                 "False",
                 "BounceCancelled",
                 "cancelled obsolete pending pod bounce after Cupel mode or generation change",
-            );
-        if pending.generation != ctx.generation {
-            builder = builder.remediation_generation(None).remediation_attempts(0);
-        } else if target_st.uid != pending.target_uid
-            || target_st.generation == pending.target_generation
-        {
-            let refunded = pending.attempt_number.saturating_sub(1);
-            builder = builder
-                .remediation_generation((refunded > 0).then_some(ctx.generation))
-                .remediation_attempts(refunded);
-        } else {
-            builder = builder
-                .remediation_generation(Some(ctx.generation))
-                .remediation_attempts(ctx.prev_rem_attempts.max(pending.attempt_number));
-        }
+            )
+            .build();
         return commit_and_teardown(
             ctx,
             ctx.rv,
-            builder.build(),
+            status,
             ReconcileOutcome::RequeueImmediate,
             cluster,
             sandboxes,
@@ -642,34 +705,15 @@ pub(super) fn reconcile_pending_bounce(
         || target_st.generation != pending.target_generation
         || !target_st.is_rollout_progressed()
     {
-        // - Replacement Deployment UID (`uid != pending.target_uid`) or unchanged
-        //   generation (`generation == pending.target_generation`): provably did NOT
-        //   bounce this workload instance -> refund the reserved attempt.
-        // - Same Deployment UID with a changed generation and overwritten token:
-        //   ambiguous (our bounce may have landed before a sibling fenced/unfenced
-        //   and replaced the restart token) -> keep the attempt reserved so
-        //   `maxRemediationAttempts` is never exceeded.
-        let (rem_override, detail) = if target_st.uid != pending.target_uid {
-            let refunded = pending.attempt_number.saturating_sub(1);
-            (
-                Some(((refunded > 0).then_some(ctx.generation), refunded)),
-                "target workload UID changed before pending bounce applied".to_string(),
-            )
+        let rem_override = Some(resolve_unapplied_pending_bounce_budget(
+            ctx, pending, target_st,
+        ));
+        let detail = if target_st.uid != pending.target_uid {
+            "target workload UID changed before pending bounce applied".to_string()
         } else if target_st.generation != pending.target_generation {
-            (
-                Some((
-                    Some(ctx.generation),
-                    ctx.prev_rem_attempts.max(pending.attempt_number),
-                )),
-                "target workload generation advanced with a different restart token before pending bounce confirmation; keeping attempt reserved".to_string(),
-            )
+            "target workload generation advanced with a different restart token before pending bounce confirmation; keeping attempt reserved".to_string()
         } else {
-            let refunded = pending.attempt_number.saturating_sub(1);
-            (
-                Some(((refunded > 0).then_some(ctx.generation), refunded)),
-                "target workload rollout still progressing before pending bounce applied"
-                    .to_string(),
-            )
+            "target workload rollout still progressing before pending bounce applied".to_string()
         };
         return wait_sibling_target_control(
             ctx,
@@ -696,17 +740,8 @@ pub(super) fn reconcile_pending_bounce(
         &pending.assay_id,
     ) {
         Ok(()) => {
-            let preserved = cluster
-                .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
-                .ok()
-                .and_then(|post_st| {
-                    preserved_managers_across_restart(
-                        &ctx.prev_observed_managers,
-                        ctx.prev_observed_managers_target_uid.as_deref(),
-                        ctx.prev_observed_managers_target_gen,
-                        &post_st,
-                    )
-                });
+            let carried = carry_managers_before_mutation(ctx, target_st, false);
+            let preserved = advance_managers_after_target_mutation(carried, ctx, cluster);
             commit_bounce_completion(
                 ctx,
                 BounceCompletion {
@@ -771,6 +806,8 @@ pub(super) fn drive_active_fence(
         .get(FENCE_PLAN_ANNOTATION)
         .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok());
 
+    let carried_fence_managers = carry_managers_before_mutation(ctx, target_st, true);
+
     let plan_obsolete = ctx.cupel.spec.mode != AssayMode::Remediate
         || parsed_plan
             .as_ref()
@@ -784,6 +821,8 @@ pub(super) fn drive_active_fence(
             Some(&ctx.owner_tag),
             &format!("cancel-g{}", ctx.generation),
         )?;
+        let post_cancel_managers =
+            advance_managers_after_target_mutation(carried_fence_managers, ctx, cluster);
         let (rem_gen, rem_attempts) = if ctx.prev_rem_gen == Some(ctx.generation) {
             (Some(ctx.generation), ctx.prev_rem_attempts)
         } else {
@@ -793,7 +832,7 @@ pub(super) fn drive_active_fence(
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
             .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
+            .observed_field_managers_preserved(post_cancel_managers)
             .last_remediation_at(Some(ctx.now))
             .remediation_generation(rem_gen)
             .remediation_attempts(rem_attempts)
@@ -849,6 +888,7 @@ pub(super) fn drive_active_fence(
             .unwrap_or_else(|| "scrub plan previously aborted before unfencing".into());
         return abort_fence_scrub(
             ctx,
+            target_st,
             &receipt_assay_id,
             &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
             detail.clone(),
@@ -863,6 +903,7 @@ pub(super) fn drive_active_fence(
     let Some(plan) = parsed_plan.filter(PersistedFencePlan::is_complete_for_resume) else {
         return abort_fence_scrub(
             ctx,
+            target_st,
             &receipt_assay_id,
             &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
             "aborted scrub plan because cupeler.org/fence-plan annotation was missing, malformed, or incomplete"
@@ -875,13 +916,6 @@ pub(super) fn drive_active_fence(
         .map(Some);
     };
 
-    let carried_fence_managers = preserved_managers_across_restart(
-        &ctx.prev_observed_managers,
-        ctx.prev_observed_managers_target_uid.as_deref(),
-        ctx.prev_observed_managers_target_gen,
-        target_st,
-    );
-
     if !target_st.are_pods_terminated() {
         let drain_timed_out = plan
             .fenced_at_secs
@@ -889,6 +923,7 @@ pub(super) fn drive_active_fence(
         if drain_timed_out {
             return abort_fence_scrub(
                 ctx,
+                target_st,
                 &receipt_assay_id,
                 &format!("drain-timeout-g{}-r{}", ctx.generation, ctx.prev_counter),
                 "aborted scrub plan after pod termination drain timeout".into(),
@@ -941,6 +976,7 @@ pub(super) fn drive_active_fence(
                 ) => {
                     return abort_fence_scrub(
                         ctx,
+                        target_st,
                         &receipt_assay_id,
                         &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
                         format!("aborted scrub plan and restored target: {msg}"),
@@ -980,14 +1016,8 @@ pub(super) fn drive_active_fence(
         Some(&ctx.owner_tag),
         &format!("resume-g{}-r{}", ctx.generation, ctx.prev_counter),
     )?;
-    let post_unfence_managers = carried_fence_managers.and_then(|(mgrs, uid, gen_n)| {
-        cluster
-            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
-            .ok()
-            .and_then(|post_st| {
-                preserved_managers_across_restart(&mgrs, Some(uid.as_str()), Some(gen_n), &post_st)
-            })
-    });
+    let post_unfence_managers =
+        advance_managers_after_target_mutation(carried_fence_managers, ctx, cluster);
     let next_status = ctx
         .status(CupelPhase::Remediating)
         .target_lock(None)
@@ -1091,6 +1121,7 @@ pub(super) fn handle_oscillation(
                     Vec::new(),
                     Some("target circuit-broken due to multi-controller write war".into()),
                 );
+                let carried_managers = carry_managers_before_mutation(ctx, target_st, false);
                 let target_lock = ctx.current_target_lock();
                 let mut next_rv = ctx.cupel.metadata.resource_version.clone();
                 if ctx.prev_target_lock != Some(&target_lock)
@@ -1101,7 +1132,7 @@ pub(super) fn handle_oscillation(
                         .last_assay(Some(summary.clone()))
                         .target_lock(Some(target_lock.clone()))
                         .snapshot_invalidations(0)
-                        .observed_field_managers(Vec::new())
+                        .observed_field_managers_preserved(carried_managers.clone())
                         .last_remediation_at(None)
                         .wildcard_rbac(has_wildcard_rbac)
                         .unversioned_crd(has_unversioned_crd)
@@ -1145,6 +1176,8 @@ pub(super) fn handle_oscillation(
                     }
                     Err(err) => return Err(err),
                 }
+                let post_break_managers =
+                    advance_managers_after_target_mutation(carried_managers, ctx, cluster);
                 let ready_msg = if allow_scale_zero {
                     "target scaled to 0 after write war"
                 } else {
@@ -1156,7 +1189,7 @@ pub(super) fn handle_oscillation(
                     .last_assay(Some(summary))
                     .target_lock(Some(target_lock))
                     .snapshot_invalidations(0)
-                    .observed_field_managers(Vec::new())
+                    .observed_field_managers_preserved(post_break_managers)
                     .last_remediation_at(None)
                     .wildcard_rbac(has_wildcard_rbac)
                     .unversioned_crd(has_unversioned_crd)

@@ -10020,3 +10020,505 @@ fn ordinary_rollout_after_prior_remediation_does_not_upgrade_to_post_remediation
     assert_eq!(st2.phase, CupelPhase::Converged);
     assert_eq!(st2.last_remediation_at_secs, None);
 }
+
+#[test]
+fn sibling_breaker_and_fence_refund_provably_unapplied_pending_bounce_attempt() {
+    let mut sb = InMemorySandboxBackend::default();
+
+    // Subcase A: Cupel A pre-charged attempt 1 in `BouncingTarget` at (deploy-uid-1, gen 1)
+    // and crashed before `bounce_target_pods` ran. Sibling B applied a pause-only circuit
+    // breaker (`allowScaleZero: false`, leaving `generation == 1`). Step 6 (`handle_circuit_breaker`)
+    // drops `pendingBounce` and MUST refund the provably unapplied attempt back to 0!
+    let mut cb_cluster = setup_cluster(AssayMode::Remediate);
+    cb_cluster.now_secs = 1_000;
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("fin cb");
+    {
+        let cpl = cb_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            assay_run_counter: 1,
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            pending_bounce: Some(cupeler_types::PendingBounceStatus {
+                assay_id: "unapplied-r1".into(),
+                generation: 1,
+                target_uid: "deploy-uid-1".into(),
+                target_generation: 1,
+                attempt_number: 1,
+            }),
+            ..Default::default()
+        });
+    }
+    let target_ref = sample_cupel(AssayMode::Remediate).spec.target_ref;
+    let w_st = cb_cluster
+        .target_workload_status("minkgw-system", &target_ref)
+        .expect("w");
+    cb_cluster
+        .circuit_break_target(
+            "minkgw-system",
+            &target_ref,
+            &TargetExpectedRevision::from_status(&w_st),
+            DEFAULT_PAUSE_ANNOTATION,
+            "minkgw-system/sibling",
+            1,
+            false,
+        )
+        .expect("pause-only sibling breaker");
+    assert_eq!(
+        cb_cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation,
+        1,
+        "pause-only breaker preserves Deployment generation"
+    );
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("cb step 6");
+    let st_cb = cb_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_cb.phase, CupelPhase::CircuitBroken);
+    assert!(st_cb.pending_bounce.is_none());
+    assert_eq!(
+        st_cb.remediation_attempts, 0,
+        "pause-only sibling breaker at unchanged generation proves bounce never applied"
+    );
+
+    // Subcase B: Cupel A pre-charged attempt 1 on `deploy-uid-1` (gen 1) and crashed before
+    // `bounce_target_pods` ran. Target was recreated with a new UID and fenced by sibling B.
+    // Step 6b (`WaitingSiblingFenceRelease`) drops `pendingBounce` and MUST refund to 0!
+    let mut fence_cluster = setup_cluster(AssayMode::Remediate);
+    fence_cluster.now_secs = 1_000;
+    reconcile_cupel("minkgw-system", "cpl", &mut fence_cluster, &mut sb).expect("fin fence");
+    {
+        let cpl = fence_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            assay_run_counter: 1,
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            pending_bounce: Some(cupeler_types::PendingBounceStatus {
+                assay_id: "unapplied-r1".into(),
+                generation: 1,
+                target_uid: "deploy-uid-1".into(),
+                target_generation: 1,
+                attempt_number: 1,
+            }),
+            ..Default::default()
+        });
+    }
+    {
+        let w = fence_cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.uid = "deploy-uid-recreated".into();
+        w.annotations
+            .insert(FENCED_BY_ANNOTATION.into(), "minkgw-system/sibling".into());
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut fence_cluster, &mut sb).expect("fence step 6b");
+    let st_fence = fence_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_fence.conditions[0].reason, "WaitingSiblingFenceRelease");
+    assert!(st_fence.pending_bounce.is_none());
+    assert_eq!(
+        st_fence.remediation_attempts, 0,
+        "sibling fence on recreated Deployment UID proves bounce never applied"
+    );
+}
+
+#[test]
+fn scrub_abandoned_and_interrupted_abort_preserve_last_remediation_at_for_quiet_and_filtering() {
+    let mut sb = InMemorySandboxBackend::default();
+    let mut cluster = setup_cluster(AssayMode::Remediate);
+    cluster.now_secs = 1_000;
+    {
+        let cpl = cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        // scheduleIntervalSeconds < prodQuietPeriodSeconds is valid and must still enforce
+        // post-unfence quiet window + since_ts frame filtering after ScrubAbandoned.
+        cpl.spec.schedule_interval_seconds = 10;
+        cpl.spec.prod_quiet_period_seconds = 30;
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin");
+
+    // Seed an active fence whose pod fails to terminate past MAX_FENCE_DRAIN_WAIT_SECS.
+    let plan_json = serde_json::to_string(&crate::port::PersistedFencePlan {
+        assay_id: Some("abort-quiet-r1".into()),
+        generation: Some(1),
+        fenced_at_secs: Some(1_000),
+        scrub_completed: false,
+        actions: Vec::new(),
+    })
+    .expect("plan json");
+    {
+        let w = cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.replicas = 0;
+        w.generation = 2;
+        w.terminating_replicas = Some(1);
+        w.annotations
+            .insert(FENCED_BY_ANNOTATION.into(), "minkgw-system/cpl".into());
+        w.annotations
+            .insert(FENCE_PLAN_ANNOTATION.into(), plan_json);
+        w.annotations.insert(
+            crate::port::PRE_FENCE_REPLICAS_ANNOTATION.into(),
+            "3".into(),
+        );
+    }
+
+    let t_abort = 1_000 + MAX_FENCE_DRAIN_WAIT_SECS;
+    cluster.now_secs = t_abort;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("drain timeout"),
+        ReconcileOutcome::RequeueAfterSecs(10)
+    );
+    let st_abandoned = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_abandoned.phase, CupelPhase::Diverged);
+    assert_eq!(st_abandoned.conditions[0].reason, "ScrubAbandoned");
+    assert_eq!(
+        st_abandoned.last_remediation_at_secs,
+        Some(t_abort),
+        "abort_fence_scrub must retain accounted_rem_at for post-unfence quiet & since_ts filtering"
+    );
+
+    // Next scheduled poll at t_abort + 10 (< t_abort + 30 quiet period) must enter
+    // WaitingPostRemediationQuiet instead of immediately probing prod.
+    let key = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "cm1");
+    cluster.now_secs = t_abort + 10;
+    cluster.custom_frames = Some(vec![
+        cupeler_core::quiescence::ObservationFrame {
+            timestamp_secs: t_abort - 5,
+            versions: BTreeMap::from([(
+                key.clone(),
+                cupeler_core::quiescence::ObjectVersionSample {
+                    generation: Some(1),
+                    resource_version: "10".into(),
+                    last_manager: None,
+                    field_owners: BTreeMap::new(),
+                },
+            )]),
+        },
+        cupeler_core::quiescence::ObservationFrame {
+            timestamp_secs: t_abort + 10,
+            versions: BTreeMap::from([(
+                key.clone(),
+                cupeler_core::quiescence::ObjectVersionSample {
+                    generation: Some(1),
+                    resource_version: "10".into(),
+                    last_manager: None,
+                    field_owners: BTreeMap::new(),
+                },
+            )]),
+        },
+    ]);
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("post-abort quiet"),
+        ReconcileOutcome::RequeueAfterSecs(20)
+    );
+    let st_quiet = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_quiet.conditions[0].reason, "WaitingPostRemediationQuiet");
+    assert_eq!(st_quiet.last_remediation_at_secs, Some(t_abort));
+
+    // Once quiet period elapses at t_abort + 35, the pre-unfence frame at t_abort - 5 must be
+    // filtered out by since_ts = Some(t_abort), so a single post-unfence sample at t_abort + 35
+    // stays WaitingProdQuiescent (InsufficientSamples) instead of falsely passing quiescence.
+    cluster.now_secs = t_abort + 35;
+    cluster.custom_frames = Some(vec![
+        cupeler_core::quiescence::ObservationFrame {
+            timestamp_secs: t_abort - 5,
+            versions: BTreeMap::from([(
+                key.clone(),
+                cupeler_core::quiescence::ObjectVersionSample {
+                    generation: Some(1),
+                    resource_version: "10".into(),
+                    last_manager: None,
+                    field_owners: BTreeMap::new(),
+                },
+            )]),
+        },
+        cupeler_core::quiescence::ObservationFrame {
+            timestamp_secs: t_abort + 35,
+            versions: BTreeMap::from([(
+                key,
+                cupeler_core::quiescence::ObjectVersionSample {
+                    generation: Some(1),
+                    resource_version: "10".into(),
+                    last_manager: None,
+                    field_owners: BTreeMap::new(),
+                },
+            )]),
+        },
+    ]);
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("since_ts filter");
+    let st_filtered = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_filtered.phase, CupelPhase::WaitingProdQuiescent);
+    assert_eq!(st_filtered.conditions[0].reason, "WaitingProdQuiescent");
+
+    // finish_interrupted_abort must also preserve prev_last_rem_at when finalizing AbortingScrub.
+    let mut intr_cluster = setup_cluster(AssayMode::Remediate);
+    intr_cluster.now_secs = 2_005;
+    reconcile_cupel("minkgw-system", "cpl", &mut intr_cluster, &mut sb).expect("fin intr");
+    {
+        let cpl = intr_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            last_remediation_at_secs: Some(2_000),
+            last_remediation_assay_id: Some("intr-r1".into()),
+            last_remediation_outcome: Some(cupeler_types::RemediationReceiptOutcome::Aborted),
+            conditions: vec![k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition {
+                type_: "Ready".into(),
+                status: "False".into(),
+                reason: "AbortingScrub".into(),
+                message: "persisting aborted scrub".into(),
+                observed_generation: Some(1),
+                last_transition_time: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                ),
+            }],
+            ..Default::default()
+        });
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut intr_cluster, &mut sb).expect("finish intr abort");
+    let st_intr = intr_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_intr.phase, CupelPhase::Diverged);
+    assert_eq!(st_intr.conditions[0].reason, "ScrubAbandoned");
+    assert_eq!(
+        st_intr.last_remediation_at_secs,
+        Some(2_000),
+        "finish_interrupted_abort must preserve prev_last_rem_at"
+    );
+}
+
+#[test]
+fn observed_field_managers_survive_fence_cancelled_and_circuit_breaker_rearm_but_clear_on_image_upgrade()
+ {
+    let mut sb = InMemorySandboxBackend::default();
+
+    // Subcase A: Active fence with shadow-learned generic manager ["manager"] pinned at pre-fence
+    // gen 1 (Deployment scaled to gen 2 by fence). Switching mode Remediate -> Audit cancels the
+    // fence (gen 2 -> 3) and MUST preserve ["manager"] pinned to ("deploy-uid-1", 3).
+    let mut fc_cluster = setup_cluster(AssayMode::Remediate);
+    fc_cluster.now_secs = 1_000;
+    reconcile_cupel("minkgw-system", "cpl", &mut fc_cluster, &mut sb).expect("fin fc");
+    let fence_plan = serde_json::to_string(&crate::port::PersistedFencePlan {
+        assay_id: Some("fc-r1".into()),
+        generation: Some(1),
+        fenced_at_secs: Some(1_000),
+        scrub_completed: false,
+        actions: Vec::new(),
+    })
+    .expect("plan");
+    {
+        let w = fc_cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.replicas = 0;
+        w.generation = 2;
+        w.annotations
+            .insert(FENCED_BY_ANNOTATION.into(), "minkgw-system/cpl".into());
+        w.annotations
+            .insert(FENCE_PLAN_ANNOTATION.into(), fence_plan);
+        w.annotations.insert(
+            crate::port::PRE_FENCE_REPLICAS_ANNOTATION.into(),
+            "3".into(),
+        );
+    }
+    {
+        let cpl = fc_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.spec.mode = AssayMode::Audit;
+        cpl.metadata.generation = Some(2);
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            observed_field_managers: vec!["manager".into()],
+            observed_managers_target_uid: Some("deploy-uid-1".into()),
+            observed_managers_target_generation: Some(1),
+            ..Default::default()
+        });
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut fc_cluster, &mut sb).expect("fence cancelled");
+    let st_fc = fc_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_fc.conditions[0].reason, "FenceCancelled");
+    assert_eq!(st_fc.observed_field_managers, vec!["manager".to_string()]);
+    assert_eq!(
+        st_fc.observed_managers_target_uid.as_deref(),
+        Some("deploy-uid-1")
+    );
+    assert_eq!(st_fc.observed_managers_target_generation, Some(3));
+
+    // Subcase B: CircuitBreakingTarget -> CircuitBroken -> re-reconcile while latched ->
+    // switch Remediate -> Audit (CircuitBreakerRearmed) preserves ["manager"] across the entire
+    // lifecycle (gen 1 -> 2 -> 3).
+    let mut cb_cluster = setup_cluster(AssayMode::Remediate);
+    cb_cluster.now_secs = 1_000;
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("fin cb");
+    {
+        let cpl = cb_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::WaitingProdQuiescent,
+            observed_field_managers: vec!["manager".into()],
+            observed_managers_target_uid: Some("deploy-uid-1".into()),
+            observed_managers_target_generation: Some(1),
+            ..Default::default()
+        });
+    }
+    let route_key = ObjectKey::namespaced(
+        GvrSelector::new("gateway.networking.k8s.io", "v1", "httproutes"),
+        "apps",
+        "api",
+    );
+    cb_cluster.custom_frames = Some(
+        (0u64..4)
+            .map(|i| {
+                let mgr = if i % 2 == 0 {
+                    "minkgw-controller"
+                } else {
+                    "rival-controller"
+                };
+                cupeler_core::quiescence::ObservationFrame {
+                    timestamp_secs: 1_000 + i,
+                    versions: BTreeMap::from([(
+                        route_key.clone(),
+                        cupeler_core::quiescence::ObjectVersionSample {
+                            generation: Some(1),
+                            resource_version: format!("{}", 500 + i),
+                            last_manager: Some(mgr.into()),
+                            field_owners: BTreeMap::from([("f:status".into(), mgr.into())]),
+                        },
+                    )]),
+                }
+            })
+            .collect(),
+    );
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("trip cb"),
+        ReconcileOutcome::AwaitChange
+    );
+    let st_cb1 = cb_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_cb1.phase, CupelPhase::CircuitBroken);
+    assert_eq!(st_cb1.observed_field_managers, vec!["manager".to_string()]);
+    assert_eq!(st_cb1.observed_managers_target_generation, Some(2));
+
+    // Re-reconcile while still latched keeps ["manager"] at gen 2.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("latched cb"),
+        ReconcileOutcome::AwaitChange
+    );
+    let st_cb2 = cb_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_cb2.observed_field_managers, vec!["manager".to_string()]);
+    assert_eq!(st_cb2.observed_managers_target_generation, Some(2));
+
+    // Switch Remediate -> Audit triggers CircuitBreakerRearmed (gen 2 -> 3) and preserves ["manager"].
+    let mut cb_upgrade_cluster = cb_cluster.clone();
+    {
+        let cpl = cb_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.spec.mode = AssayMode::Audit;
+        cpl.metadata.generation = Some(2);
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("rearm cb");
+    let st_rearm = cb_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_rearm.conditions[0].reason, "CircuitBreakerRearmed");
+    assert_eq!(
+        st_rearm.observed_field_managers,
+        vec!["manager".to_string()]
+    );
+    assert_eq!(st_rearm.observed_managers_target_generation, Some(3));
+
+    // Subcase C: If the operator upgraded the Deployment image (gen 2 -> 3) while CircuitBroken,
+    // rearming MUST clear stale observed_field_managers instead of carrying them across an upgrade.
+    {
+        let w = cb_upgrade_cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.generation = 3;
+    }
+    {
+        let cpl = cb_upgrade_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.metadata.generation = Some(2);
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_upgrade_cluster, &mut sb)
+        .expect("rearm after upgrade");
+    let st_upgraded = cb_upgrade_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_upgraded.conditions[0].reason, "CircuitBreakerRearmed");
+    assert!(
+        st_upgraded.observed_field_managers.is_empty(),
+        "external Deployment generation advance while CircuitBroken must invalidate learned managers"
+    );
+}

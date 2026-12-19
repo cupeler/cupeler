@@ -223,7 +223,7 @@ fn apply_external_replays(
     snapshot: &mut ClusterSnapshot,
     replay_map: &BTreeMap<cupeler_types::ObjectKey, Value>,
     slice_keys_map: &BTreeMap<
-        cupeler_types::ObjectKey,
+        cupeler_types::GvrSelector,
         BTreeMap<Vec<String>, std::collections::BTreeSet<String>>,
     >,
 ) {
@@ -234,7 +234,7 @@ fn apply_external_replays(
     let empty_keys = BTreeMap::new();
     for patch in patches {
         if let Some(obj) = snapshot.objects.get_mut(&patch.key) {
-            let slice_keys = slice_keys_map.get(&patch.key).unwrap_or(&empty_keys);
+            let slice_keys = slice_keys_map.get(&patch.key.gvr).unwrap_or(&empty_keys);
             crate::replay::apply_status_replay_with_slice_keys(
                 &mut obj.raw,
                 &patch.status_fragment,

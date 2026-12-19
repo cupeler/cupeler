@@ -1145,11 +1145,15 @@ impl Sim {
                     .get(&(TEST_NS.into(), TEST_CUPEL.into()))
                 {
                     if let Some(rem_ts) = c.status.as_ref().and_then(|s| s.last_remediation_at_secs)
+                        && c.status
+                            .as_ref()
+                            .and_then(|s| s.next_assay_at_secs)
+                            .is_none_or(|next_deadline| due_hint != Some(next_deadline))
+                        && self.cluster.inner.now_secs
+                            < rem_ts.saturating_add(c.spec.prod_quiet_period_seconds)
                     {
-                        let quiet_due = rem_ts.saturating_add(c.spec.prod_quiet_period_seconds);
-                        if self.cluster.inner.now_secs < quiet_due {
-                            self.cluster.inner.now_secs = quiet_due;
-                        }
+                        self.cluster.inner.now_secs =
+                            rem_ts.saturating_add(c.spec.prod_quiet_period_seconds);
                     } else if let Some(next_deadline) =
                         c.status.as_ref().and_then(|s| s.next_assay_at_secs)
                     {

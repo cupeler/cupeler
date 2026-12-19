@@ -46,7 +46,7 @@ use status::{
 use target_control::{
     confirm_applied_pending_bounce, drive_active_fence, finalize_cupel, finish_interrupted_abort,
     handle_circuit_breaker, handle_oscillation, lock_matches_spec, reconcile_pending_bounce,
-    release_lock_and_spec_target, release_target_effects,
+    release_lock_and_spec_target, release_target_effects, resolve_unapplied_pending_bounce_budget,
 };
 
 /// Finalizer placed on every `Cupel` to guarantee sandbox and fence cleanup.
@@ -370,7 +370,7 @@ pub fn reconcile_cupel(
     }
 
     // 5b. Finalize an aborted scrub whose target unfence already landed before a restart/conflict.
-    if let Some(outcome) = finish_interrupted_abort(&ctx, cluster, sandboxes)? {
+    if let Some(outcome) = finish_interrupted_abort(&ctx, &target_st, cluster, sandboxes)? {
         return Ok(outcome);
     }
 
@@ -402,7 +402,7 @@ pub fn reconcile_cupel(
     if has_foreign_fence_plan {
         let holder = sibling_fence_owner.unwrap_or("another owner");
         ctx.lock_verified_absent = true;
-        let status = ctx
+        let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
             .snapshot_invalidations(0)
@@ -414,12 +414,18 @@ pub fn reconcile_cupel(
                 format!(
                     "target workload is currently fenced by {holder}; waiting for release before reassessing"
                 ),
-            )
-            .build();
+            );
+        if let Some(pending) = ctx.prev_pending_bounce {
+            let (rem_gen, rem_attempts) =
+                resolve_unapplied_pending_bounce_budget(&ctx, pending, &target_st);
+            builder = builder
+                .remediation_generation(rem_gen)
+                .remediation_attempts(rem_attempts);
+        }
         return commit_and_teardown(
             &ctx,
             ctx.rv,
-            status,
+            builder.build(),
             ReconcileOutcome::RequeueAfterSecs(cupel.spec.prod_quiet_period_seconds.max(1)),
             cluster,
             sandboxes,

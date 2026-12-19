@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cupeler_types::{ChildSelector, CupelSpec, ObjectKey, StatusStripKind, StatusStripRule};
+use cupeler_types::{
+    ChildSelector, CupelSpec, GvrSelector, ObjectKey, StatusStripKind, StatusStripRule,
+};
 use serde_json::{Map, Value, json};
 
 use crate::canonical::{canonicalize_status, canonicalize_value};
@@ -34,9 +36,10 @@ pub struct SanitizedSeed {
     /// Environment-owned `.status` fragments captured from prod before stripping.
     pub external_status_replay_map: BTreeMap<ObjectKey, Value>,
     /// Configured `SharedSliceByField` identity field names per status-relative
-    /// slice path for objects in `external_status_replay_map` (e.g., `["checks"] -> {"controllerName"}`),
+    /// slice path, indexed by [`GvrSelector`] for GVRs present in
+    /// `external_status_replay_map` (e.g., `["checks"] -> {"controllerName"}`),
     /// so status replay preserves separate owners and upserts only matching identities.
-    pub external_status_slice_keys: BTreeMap<ObjectKey, BTreeMap<Vec<String>, BTreeSet<String>>>,
+    pub external_status_slice_keys: BTreeMap<GvrSelector, BTreeMap<Vec<String>, BTreeSet<String>>>,
     /// Non-status JSON field paths owned by the target operator on surviving
     /// co-managed objects (stripped before seeding so clean-start reproduction
     /// can be verified without misclassifying built-in controller objects as children).
@@ -95,8 +98,10 @@ impl SanitizedSeed {
         }
 
         hasher.write_usize(self.external_status_slice_keys.len());
-        for (key, slices) in &self.external_status_slice_keys {
-            hasher.write_object_key(key);
+        for (gvr, slices) in &self.external_status_slice_keys {
+            hasher.write_str(&gvr.group);
+            hasher.write_str(&gvr.version);
+            hasher.write_str(&gvr.resource);
             hasher.write_usize(slices.len());
             for (path, fields) in slices {
                 hasher.write_usize(path.len());
@@ -513,27 +518,25 @@ pub fn sanitize_snapshot(
     let status_ownership = StatusOwnership::new(spec, footprint);
     let external_status_replay_map =
         capture_external_status(prod, spec, &status_ownership, footprint);
+    let replay_gvrs: BTreeSet<&GvrSelector> =
+        external_status_replay_map.keys().map(|k| &k.gvr).collect();
     let mut external_status_slice_keys: BTreeMap<
-        ObjectKey,
+        GvrSelector,
         BTreeMap<Vec<String>, BTreeSet<String>>,
     > = BTreeMap::new();
-    for key in external_status_replay_map.keys() {
-        let mut slices: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
-        for rule in &spec.status_strip {
-            if rule.gvr == key.gvr
-                && rule.kind == StatusStripKind::SharedSliceByField
-                && rule.slice_path.first().map(String::as_str) == Some("status")
-                && rule.slice_path.len() >= 2
-                && let Some(field) = rule.field.as_deref().filter(|f| !f.trim().is_empty())
-            {
-                slices
-                    .entry(rule.slice_path[1..].to_vec())
-                    .or_default()
-                    .insert(field.to_string());
-            }
-        }
-        if !slices.is_empty() {
-            external_status_slice_keys.insert(key.clone(), slices);
+    for rule in &spec.status_strip {
+        if rule.kind == StatusStripKind::SharedSliceByField
+            && replay_gvrs.contains(&rule.gvr)
+            && rule.slice_path.first().map(String::as_str) == Some("status")
+            && rule.slice_path.len() >= 2
+            && let Some(field) = rule.field.as_deref().filter(|f| !f.trim().is_empty())
+        {
+            external_status_slice_keys
+                .entry(rule.gvr.clone())
+                .or_default()
+                .entry(rule.slice_path[1..].to_vec())
+                .or_default()
+                .insert(field.to_string());
         }
     }
     let (all_input_uids, root_input_uids) = collect_input_uid_sets(
@@ -1936,7 +1939,7 @@ mod tests {
         ];
         let footprint = DiscoveredFootprint {
             input_gvrs: BTreeSet::from([route_gvr.clone(), widget_gvr.clone()]),
-            status_output_gvrs: BTreeSet::from([route_gvr, widget_gvr]),
+            status_output_gvrs: BTreeSet::from([route_gvr.clone(), widget_gvr]),
             ..DiscoveredFootprint::default()
         };
 
@@ -1949,6 +1952,16 @@ mod tests {
             Some(&json!({
                 "parents": [{"controllerName": "other.io/gw", "accepted": true}]
             }))
+        );
+        assert_eq!(
+            seed.external_status_slice_keys,
+            BTreeMap::from([(
+                route_gvr,
+                BTreeMap::from([(
+                    vec!["parents".to_string()],
+                    BTreeSet::from(["controllerName".to_string()]),
+                )]),
+            )])
         );
 
         // If shadow writes nothing (only replayed external status exists), diff reports StatusMismatch.
