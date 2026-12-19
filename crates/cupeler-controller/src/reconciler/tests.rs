@@ -137,7 +137,13 @@ fn clean_audit_converges_and_cleans_up_on_delete() {
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("boot"),
         ReconcileOutcome::RequeueAfterSecs(7)
     );
-    assert_eq!(sandboxes.active_sandboxes("minkgw-system", "cpl").len(), 1);
+    assert_eq!(
+        sandboxes
+            .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
+            .len(),
+        1
+    );
 
     sandboxes.advance_all();
     assert_eq!(
@@ -147,6 +153,7 @@ fn clean_audit_converges_and_cleans_up_on_delete() {
     assert!(
         sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
     let cpl = cluster
@@ -193,6 +200,7 @@ fn shadow_timeout_records_timeout_verdict() {
     assert!(
         sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
 }
@@ -627,6 +635,7 @@ fn fence_scrub_restart_and_mid_fence_delete_and_port_conflicts() {
             target_generation: 1,
             snapshot_digest: String::new(),
             seed: Default::default(),
+            observable_gvrs: BTreeSet::new(),
             images: SandboxImages::default(),
             pod_overrides: PodOverrides::default(),
             target_deployment: None,
@@ -639,6 +648,7 @@ fn fence_scrub_restart_and_mid_fence_delete_and_port_conflicts() {
     assert!(
         sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
 
@@ -1283,6 +1293,7 @@ fn mid_shadow_prod_change_invalidates_stale_sandbox_and_restarts_assay() {
     assert!(
         sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
     assert_eq!(
@@ -1290,7 +1301,13 @@ fn mid_shadow_prod_change_invalidates_stale_sandbox_and_restarts_assay() {
         ReconcileOutcome::RequeueAfterSecs(7)
     );
     assert_eq!(sandboxes.total_provisioned, 2);
-    assert_eq!(sandboxes.active_sandboxes("minkgw-system", "cpl").len(), 1);
+    assert_eq!(
+        sandboxes
+            .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
+            .len(),
+        1
+    );
 
     sandboxes.advance_all();
     assert_eq!(
@@ -2174,6 +2191,7 @@ fn sandbox_failed_and_wildcard_rbac_empty_footprint_are_surfaced() {
     assert!(
         sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
 
@@ -2404,6 +2422,7 @@ fn active_assay_poll_skips_prod_snapshot_and_status_conflict_keeps_sandbox() {
     assert_eq!(
         immediate_sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .len(),
         1
     );
@@ -2423,6 +2442,7 @@ fn active_assay_poll_skips_prod_snapshot_and_status_conflict_keeps_sandbox() {
     assert!(
         immediate_sandboxes
             .active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
             .is_empty()
     );
 }
@@ -7366,7 +7386,7 @@ fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespa
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("boot pass1"),
         ReconcileOutcome::RequeueAfterSecs(7)
     );
-    let pass1_id = sb.active_sandboxes("minkgw-system", "cpl")[0]
+    let pass1_id = sb.active_sandboxes("minkgw-system", "cpl").expect("active")[0]
         .assay_id
         .clone();
     assert_eq!(sb.total_provisioned, 1);
@@ -7379,7 +7399,7 @@ fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespa
         "status write conflict during RefiningFieldManagers should surface error"
     );
     // Pass 1 sandbox MUST still be intact (not torn down) and Pass 2 MUST NOT have been provisioned yet!
-    let active_after_err = sb.active_sandboxes("minkgw-system", "cpl");
+    let active_after_err = sb.active_sandboxes("minkgw-system", "cpl").expect("active");
     assert_eq!(active_after_err.len(), 1);
     assert_eq!(active_after_err[0].assay_id, pass1_id);
     assert_eq!(sb.total_provisioned, 1);
@@ -7389,7 +7409,7 @@ fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespa
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("retry refine"),
         ReconcileOutcome::RequeueAfterSecs(7)
     );
-    let pass2_info = sb.active_sandboxes("minkgw-system", "cpl")[0].clone();
+    let pass2_info = sb.active_sandboxes("minkgw-system", "cpl").expect("active")[0].clone();
     assert_eq!(pass2_info.run_seq, 2);
     assert_ne!(pass2_info.assay_id, pass1_id);
     let st_refining = cluster
@@ -7460,7 +7480,10 @@ fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespa
         reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).is_err(),
         "Step 12 RunningShadow status conflict should fail after provisioning r1"
     );
-    let orphaned_r1 = sb_b.active_sandboxes("minkgw-system", "cpl")[0].clone();
+    let orphaned_r1 = sb_b
+        .active_sandboxes("minkgw-system", "cpl")
+        .expect("active")[0]
+        .clone();
     assert_eq!(orphaned_r1.run_seq, 1);
 
     // Mutate prod input so snapshot_digest shifts before retry.
@@ -7477,7 +7500,9 @@ fn refining_field_managers_status_failure_and_digest_shift_never_collide_namespa
         reconcile_cupel("minkgw-system", "cpl", &mut cluster_b, &mut sb_b).expect("retry shifted"),
         ReconcileOutcome::RequeueAfterSecs(7)
     );
-    let active_b = sb_b.active_sandboxes("minkgw-system", "cpl");
+    let active_b = sb_b
+        .active_sandboxes("minkgw-system", "cpl")
+        .expect("active");
     assert_eq!(active_b.len(), 1);
     assert_eq!(
         active_b[0].run_seq, 2,
@@ -8627,6 +8652,7 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
         target_generation: 1,
         snapshot_digest: "stale-digest".into(),
         seed: std::sync::Arc::new(cupeler_core::sanitize::SanitizedSeed::default()),
+        observable_gvrs: BTreeSet::new(),
         images: cupeler_types::SandboxImages::default(),
         pod_overrides: cupeler_types::PodOverrides::default(),
         target_deployment: None,
@@ -8649,7 +8675,9 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
         Err(PortError::Conflict(_))
     ));
     assert_eq!(
-        sb.active_sandboxes("minkgw-system", "cpl").len(),
+        sb.active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
+            .len(),
         1,
         "status-write failure must leave orphan sandbox alive so floor_run_seq survives retry"
     );
@@ -8659,7 +8687,11 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("rollout retry"),
         ReconcileOutcome::RequeueAfterSecs(30)
     );
-    assert!(sb.active_sandboxes("minkgw-system", "cpl").is_empty());
+    assert!(
+        sb.active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
+            .is_empty()
+    );
     let st_rollout = cluster
         .inner
         .get_cupel("minkgw-system", "cpl")
@@ -8697,6 +8729,7 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
         target_generation: 1,
         snapshot_digest: "stale-digest-2".into(),
         seed: std::sync::Arc::new(cupeler_core::sanitize::SanitizedSeed::default()),
+        observable_gvrs: BTreeSet::new(),
         images: cupeler_types::SandboxImages::default(),
         pod_overrides: cupeler_types::PodOverrides::default(),
         target_deployment: None,
@@ -8711,7 +8744,9 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
         ReconcileOutcome::RequeueAfterSecs(30)
     );
     assert!(
-        sb.active_sandboxes("minkgw-system", "cpl").is_empty(),
+        sb.active_sandboxes("minkgw-system", "cpl")
+            .expect("active")
+            .is_empty(),
         "WaitingPostRemediationQuiet must tear down unrecorded orphan sandboxes"
     );
     let st_quiet = cluster

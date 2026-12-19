@@ -41,7 +41,7 @@ pub(super) fn teardown_all_sandboxes(
     ns: &str,
     name: &str,
 ) -> Result<(), PortError> {
-    let active = sandboxes.active_sandboxes(ns, name);
+    let active = sandboxes.active_sandboxes(ns, name)?;
     for sb in active {
         sandboxes.teardown_sandbox(&sb.assay_id)?;
     }
@@ -54,7 +54,7 @@ pub(super) fn teardown_stale_sandboxes(
     name: &str,
     current_gen: i64,
 ) -> Result<(), PortError> {
-    let active = sandboxes.active_sandboxes(ns, name);
+    let active = sandboxes.active_sandboxes(ns, name)?;
     for sb in active {
         if sb.started_generation != current_gen {
             sandboxes.teardown_sandbox(&sb.assay_id)?;
@@ -112,6 +112,18 @@ pub(super) fn finish_timeout_or_failure(
     )
 }
 
+pub(super) fn collect_observable_gvrs(
+    footprint: &DiscoveredFootprint,
+) -> BTreeSet<cupeler_types::GvrSelector> {
+    footprint
+        .input_gvrs
+        .iter()
+        .chain(footprint.output_gvrs.iter())
+        .chain(footprint.status_output_gvrs.iter())
+        .cloned()
+        .collect()
+}
+
 pub(super) struct ProvisionSandboxParams<'a> {
     pub(super) assay_id: &'a str,
     pub(super) run_seq: u64,
@@ -119,6 +131,7 @@ pub(super) struct ProvisionSandboxParams<'a> {
     pub(super) target_st: &'a TargetWorkloadStatus,
     pub(super) snapshot_digest: &'a str,
     pub(super) seed: Arc<SanitizedSeed>,
+    pub(super) observable_gvrs: BTreeSet<cupeler_types::GvrSelector>,
     pub(super) rv: Option<&'a str>,
     pub(super) has_wildcard_rbac: bool,
     pub(super) has_unversioned_crd: bool,
@@ -144,6 +157,7 @@ pub(super) fn provision_sandbox(
         target_generation: params.target_st.generation,
         snapshot_digest: params.snapshot_digest.to_string(),
         seed: params.seed,
+        observable_gvrs: params.observable_gvrs,
         images: ctx.cupel.spec.sandbox.clone(),
         pod_overrides: ctx.cupel.spec.pod_overrides.clone(),
         target_deployment: None,
@@ -754,6 +768,7 @@ pub(super) fn handle_quiescent_shadow(
                     target_st,
                     snapshot_digest: &refined_digest,
                     seed: Arc::clone(&refined_seed),
+                    observable_gvrs: collect_observable_gvrs(&effective_footprint),
                     rv: updated.metadata.resource_version.as_deref(),
                     has_wildcard_rbac: effective_footprint.has_wildcard_rbac,
                     has_unversioned_crd: effective_footprint.has_unversioned_custom_resources,
@@ -858,7 +873,7 @@ pub(super) fn poll_active_assay(
         return Ok(None);
     }
     let Some(live_sb) = sandboxes
-        .active_sandboxes(ctx.ns, ctx.name)
+        .active_sandboxes(ctx.ns, ctx.name)?
         .into_iter()
         .find(|sb| sb.assay_id == active.assay_id)
     else {

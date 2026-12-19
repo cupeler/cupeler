@@ -221,7 +221,7 @@ impl SandboxBackend for ModelSandboxBackend {
         &self,
         cupel_ns: &str,
         cupel_name: &str,
-    ) -> Vec<cupeler_sandbox::backend::ActiveSandboxInfo> {
+    ) -> Result<Vec<cupeler_sandbox::backend::ActiveSandboxInfo>, SandboxError> {
         self.inner.active_sandboxes(cupel_ns, cupel_name)
     }
 
