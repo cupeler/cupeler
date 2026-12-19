@@ -195,6 +195,7 @@ struct LocalAssayState {
     quiet_tracker: BoundedQuiescenceTracker,
     apiserver_instance: Option<PodInstanceIdentity>,
     shadow_instance: Option<PodInstanceIdentity>,
+    unresolved_replay_errors: BTreeMap<ObjectKey, String>,
 }
 
 /// Live Kubernetes implementation of [`SandboxBackend`].
@@ -619,6 +620,7 @@ impl KubeSandboxBackend {
             quiet_tracker: BoundedQuiescenceTracker::new(),
             apiserver_instance: None,
             shadow_instance: None,
+            unresolved_replay_errors: BTreeMap::new(),
         };
         Ok((info, state))
     }
@@ -733,6 +735,7 @@ impl KubeSandboxBackend {
             quiet_tracker: BoundedQuiescenceTracker::new(),
             apiserver_instance: None,
             shadow_instance: None,
+            unresolved_replay_errors: BTreeMap::new(),
         })
     }
 
@@ -888,6 +891,18 @@ impl KubeSandboxBackend {
             state.quiet_tracker.reset();
             state.shadow_instance = None;
         }
+    }
+
+    fn first_unresolved_replay_error(&self, assay_id: &str) -> Option<(ObjectKey, String)> {
+        self.local.lock().ok().and_then(|guard| {
+            guard.get(assay_id).and_then(|state| {
+                state
+                    .unresolved_replay_errors
+                    .iter()
+                    .next()
+                    .map(|(k, msg)| (k.clone(), msg.clone()))
+            })
+        })
     }
 
     fn prune_local_against_namespaces(&self, namespaces: &[Namespace]) {
@@ -1211,20 +1226,63 @@ impl KubeSandboxBackend {
         let scan_finished_at = sample_now();
         let scan_elapsed = elapsed_at(scan_finished_at);
 
+        let replay_patches =
+            compute_status_replays(&scratch_snap, &meta.external_status_replay_map);
+        let pending_replay_keys: BTreeSet<ObjectKey> =
+            replay_patches.iter().map(|p| p.key.clone()).collect();
+        let outstanding_replay_error = {
+            let mut guard = self
+                .local
+                .lock()
+                .map_err(|_| SandboxError::Io("sandbox state lock poisoned".into()))?;
+            let state = guard
+                .get_mut(assay_id)
+                .ok_or_else(|| SandboxError::NotFound(assay_id.to_string()))?;
+            state
+                .unresolved_replay_errors
+                .retain(|k, _| pending_replay_keys.contains(k));
+            state
+                .unresolved_replay_errors
+                .iter()
+                .next()
+                .map(|(k, msg)| (k.clone(), msg.clone()))
+        };
+
         // Reserve TimedOut strictly for started shadow operators that failed to
-        // settle against a healthy scratch control plane serving all required GVRs.
+        // settle against a healthy scratch control plane serving all required GVRs
+        // and without an unresolved external status replay failure.
         if is_timed_out(scan_finished_at) {
+            if let Some((key, err_msg)) = outstanding_replay_error {
+                return Ok(ShadowPollStatus::Failed {
+                    reason: format!(
+                        "scratch external status replay for `{key}` remained unresolved after {scan_elapsed}s: {err_msg}"
+                    ),
+                });
+            }
             return Ok(ShadowPollStatus::TimedOut {
                 elapsed_secs: scan_elapsed,
             });
         }
 
         // 5. Replay any missing environment-owned external `.status` fragments with RV precondition.
-        let replay_patches =
-            compute_status_replays(&scratch_snap, &meta.external_status_replay_map);
         let empty_keys = BTreeMap::new();
         let mut applied_replay = false;
         for patch in &replay_patches {
+            let before_patch_at = sample_now();
+            if is_timed_out(before_patch_at) {
+                if applied_replay {
+                    self.reset_quiet_baseline(assay_id);
+                }
+                let elapsed_secs = elapsed_at(before_patch_at);
+                if let Some((key, err_msg)) = self.first_unresolved_replay_error(assay_id) {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!(
+                            "scratch external status replay for `{key}` remained unresolved after {elapsed_secs}s: {err_msg}"
+                        ),
+                    });
+                }
+                return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
+            }
             if let Some(obj) = scratch_snap.get(&patch.key) {
                 let slice_keys = meta
                     .external_status_slice_keys
@@ -1238,9 +1296,28 @@ impl KubeSandboxBackend {
                 )
                 .await
                 {
-                    Ok(_conflicted) => applied_replay = true,
+                    Ok(conflicted) => {
+                        applied_replay = true;
+                        if !conflicted
+                            && let Ok(mut guard) = self.local.lock()
+                            && let Some(state) = guard.get_mut(assay_id)
+                        {
+                            state.unresolved_replay_errors.remove(&patch.key);
+                        }
+                    }
                     Err(err) => {
-                        self.reset_quiet_baseline(assay_id);
+                        {
+                            let mut guard = self.local.lock().map_err(|_| {
+                                SandboxError::Io("sandbox state lock poisoned".into())
+                            })?;
+                            if let Some(state) = guard.get_mut(assay_id) {
+                                state.quiet_tracker.reset();
+                                state.shadow_instance = None;
+                                state
+                                    .unresolved_replay_errors
+                                    .insert(patch.key.clone(), err.to_string());
+                            }
+                        }
                         let after_patch_at = sample_now();
                         let elapsed_secs = elapsed_at(after_patch_at);
                         if is_timed_out(after_patch_at) {
@@ -1257,7 +1334,7 @@ impl KubeSandboxBackend {
         }
 
         if applied_replay {
-            {
+            let remaining_replay_error = {
                 let mut guard = self
                     .local
                     .lock()
@@ -1267,10 +1344,22 @@ impl KubeSandboxBackend {
                     .ok_or_else(|| SandboxError::NotFound(assay_id.to_string()))?;
                 state.quiet_tracker.reset();
                 state.shadow_instance = Some(current_shadow_instance);
-            }
+                state
+                    .unresolved_replay_errors
+                    .iter()
+                    .next()
+                    .map(|(k, msg)| (k.clone(), msg.clone()))
+            };
             let after_replay_at = sample_now();
             let elapsed_secs = elapsed_at(after_replay_at);
             if is_timed_out(after_replay_at) {
+                if let Some((key, err_msg)) = remaining_replay_error {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!(
+                            "scratch external status replay for `{key}` remained unresolved after {elapsed_secs}s: {err_msg}"
+                        ),
+                    });
+                }
                 return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
             }
             return Ok(ShadowPollStatus::Settling { elapsed_secs });
@@ -1946,43 +2035,47 @@ mod tests {
                                 ))
                             }
                         } else if method == "PATCH" && path.ends_with("/status") {
-                            let patch_val: Value =
-                                serde_json::from_slice(&body_bytes).expect("patch json");
-                            st.status_patches.push((path.clone(), patch_val.clone()));
-                            let expected_rv = patch_val
-                                .pointer("/metadata/resourceVersion")
-                                .and_then(Value::as_str);
-                            let base_path = path.trim_end_matches("/status");
-                            let segs: Vec<&str> = base_path.rsplitn(2, '/').collect();
-                            let obj_name = segs[0];
-                            let mut conflict = false;
-                            let mut updated = json!({});
-                            for list in st.objects.values_mut() {
-                                for item in list.iter_mut() {
-                                    if item["metadata"]["name"].as_str() == Some(obj_name) {
-                                        let current_rv = item
-                                            .pointer("/metadata/resourceVersion")
-                                            .and_then(Value::as_str);
-                                        if let Some(exp) = expected_rv
-                                            && current_rv != Some(exp)
-                                        {
-                                            conflict = true;
-                                            break;
+                            if st.internal_error_paths.contains(&path) {
+                                Some(status_err(500, "InternalError", &path))
+                            } else {
+                                let patch_val: Value =
+                                    serde_json::from_slice(&body_bytes).expect("patch json");
+                                st.status_patches.push((path.clone(), patch_val.clone()));
+                                let expected_rv = patch_val
+                                    .pointer("/metadata/resourceVersion")
+                                    .and_then(Value::as_str);
+                                let base_path = path.trim_end_matches("/status");
+                                let segs: Vec<&str> = base_path.rsplitn(2, '/').collect();
+                                let obj_name = segs[0];
+                                let mut conflict = false;
+                                let mut updated = json!({});
+                                for list in st.objects.values_mut() {
+                                    for item in list.iter_mut() {
+                                        if item["metadata"]["name"].as_str() == Some(obj_name) {
+                                            let current_rv = item
+                                                .pointer("/metadata/resourceVersion")
+                                                .and_then(Value::as_str);
+                                            if let Some(exp) = expected_rv
+                                                && current_rv != Some(exp)
+                                            {
+                                                conflict = true;
+                                                break;
+                                            }
+                                            item["status"] = patch_val["status"].clone();
+                                            item["metadata"]["resourceVersion"] = json!("2");
+                                            updated = item.clone();
                                         }
-                                        item["status"] = patch_val["status"].clone();
-                                        item["metadata"]["resourceVersion"] = json!("2");
-                                        updated = item.clone();
                                     }
                                 }
-                            }
-                            if conflict {
-                                Some(status_err(
-                                    409,
-                                    "Conflict",
-                                    "resourceVersion precondition failed",
-                                ))
-                            } else {
-                                Some((StatusCode::OK, updated))
+                                if conflict {
+                                    Some(status_err(
+                                        409,
+                                        "Conflict",
+                                        "resourceVersion precondition failed",
+                                    ))
+                                } else {
+                                    Some((StatusCode::OK, updated))
+                                }
                             }
                         } else {
                             None
@@ -3549,24 +3642,28 @@ mod tests {
         let now = Arc::new(AtomicU64::new(1_000));
         let advance_on_readyz = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let advance_on_services_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let advance_on_status_patch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let services_list = Arc::new(Mutex::new(Vec::<Value>::new()));
         let status_patches = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let scratch_factory: ScratchClientFactory = {
             let now = Arc::clone(&now);
             let advance_on_readyz = Arc::clone(&advance_on_readyz);
             let advance_on_services_list = Arc::clone(&advance_on_services_list);
+            let advance_on_status_patch = Arc::clone(&advance_on_status_patch);
             let services_list = Arc::clone(&services_list);
             let status_patches = Arc::clone(&status_patches);
             Arc::new(move |_ns, _cfg| {
                 let now = Arc::clone(&now);
                 let advance_on_readyz = Arc::clone(&advance_on_readyz);
                 let advance_on_services_list = Arc::clone(&advance_on_services_list);
+                let advance_on_status_patch = Arc::clone(&advance_on_status_patch);
                 let services_list = Arc::clone(&services_list);
                 let status_patches = Arc::clone(&status_patches);
                 let svc = service_fn(move |req: Request<Body>| {
                     let now = Arc::clone(&now);
                     let advance_on_readyz = Arc::clone(&advance_on_readyz);
                     let advance_on_services_list = Arc::clone(&advance_on_services_list);
+                    let advance_on_status_patch = Arc::clone(&advance_on_status_patch);
                     let services_list = Arc::clone(&services_list);
                     let status_patches = Arc::clone(&status_patches);
                     async move {
@@ -3589,6 +3686,9 @@ mod tests {
                             let patch_val: Value =
                                 serde_json::from_slice(&body_bytes).expect("patch json");
                             status_patches.lock().expect("lock").push((path, patch_val));
+                            if advance_on_status_patch.swap(false, Ordering::SeqCst) {
+                                now.store(1_183, Ordering::SeqCst);
+                            }
                             return Ok::<_, std::convert::Infallible>(json_response(
                                 StatusCode::OK,
                                 &json!({}),
@@ -3708,5 +3808,285 @@ mod tests {
             status_patches.lock().expect("lock").is_empty(),
             "status replay PATCH must not run after snapshot scan crosses deadline"
         );
+
+        // Sub-case C: slow first PATCH crossing deadline stops the batch before the second PATCH starts.
+        now.store(1_000, Ordering::SeqCst);
+        let mut seed_c = (*sample_seed()).clone();
+        seed_c.external_status_replay_map.clear();
+        for svc_name in ["web-1", "web-2"] {
+            let svc_key =
+                ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", svc_name);
+            seed_c.external_status_replay_map.insert(
+                svc_key,
+                json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.9"}]}}),
+            );
+        }
+        let req_c = sample_request("assay-slow-patch", Arc::new(seed_c));
+        let ns_c = req_c.sandbox_namespace.clone();
+        backend.ensure_sandbox(req_c).expect("ensure c");
+        mark_ready_and_started(&ns_c, "assay-slow-patch", &backend);
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_c, "shadow-demo-op".into()))
+            .expect("shadow c")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-c", "restartCount": 0, "state": {"running": {}}}]
+        });
+        {
+            let mut list = services_list.lock().expect("lock");
+            list.clear();
+            for svc_name in ["web-1", "web-2"] {
+                list.push(json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": svc_name, "namespace": "apps", "resourceVersion": "1"}
+                }));
+            }
+        }
+        status_patches.lock().expect("lock").clear();
+        now.store(1_179, Ordering::SeqCst);
+        advance_on_status_patch.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-slow-patch")
+                .expect("slow patch past deadline"),
+            ShadowPollStatus::TimedOut { elapsed_secs: 183 }
+        );
+        assert_eq!(
+            status_patches.lock().expect("lock").len(),
+            1,
+            "second PATCH must not start after first PATCH crossed deadline"
+        );
+    }
+
+    #[test]
+    fn unresolved_status_replay_error_returns_failed_at_expiry_for_both_timings() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let now = Arc::new(AtomicU64::new(1_000));
+        let patch_status_path = "/api/v1/namespaces/apps/services/web/status".to_string();
+        let scratch = Arc::new(Mutex::new(MockScratchState {
+            ready: true,
+            objects: BTreeMap::from([(
+                "/api/v1/services".into(),
+                vec![json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {"name": "web", "namespace": "apps", "resourceVersion": "1"}
+                })],
+            )]),
+            status_patches: Vec::new(),
+            not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::from([patch_status_path.clone()]),
+        }));
+        let clock: ClockFn = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let mut backend = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            make_scratch_factory(Arc::clone(&scratch)),
+            clock,
+        );
+
+        let setup_started = |backend: &mut KubeSandboxBackend, assay_id: &str| {
+            let req = sample_request(assay_id, sample_seed());
+            let ns = req.sandbox_namespace.clone();
+            backend.ensure_sandbox(req).expect("ensure");
+            host.lock()
+                .expect("lock")
+                .pods
+                .get_mut(&(ns.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+                .expect("api")["status"] = json!({
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}]
+            });
+            let _ = backend.poll_sandbox(assay_id).expect("spawn shadow");
+            host.lock()
+                .expect("lock")
+                .pods
+                .get_mut(&(ns, "shadow-demo-op".into()))
+                .expect("shadow")["status"] = json!({
+                "phase": "Running",
+                "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-1", "restartCount": 0, "state": {"running": {}}}]
+            });
+        };
+
+        // Timing A: PATCH 500 at 179s returns retryable error; healthy LIST at 181s MUST return Failed, not TimedOut.
+        setup_started(&mut backend, "assay-replay-a");
+        now.store(1_179, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-replay-a"),
+            Err(SandboxError::Api(_))
+        ));
+        now.store(1_181, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-replay-a").expect("failed at expiry"),
+            ShadowPollStatus::Failed { reason }
+                if reason.contains("apps/web") && reason.contains("unresolved")
+        ));
+
+        // Successful replay clears the tracked error so a subsequent deadline reports TimedOut.
+        scratch
+            .lock()
+            .expect("lock")
+            .internal_error_paths
+            .remove(&patch_status_path);
+        now.store(1_100, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-replay-a")
+                .expect("replay succeeds"),
+            ShadowPollStatus::Settling { elapsed_secs: 100 }
+        );
+        now.store(1_181, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-replay-a")
+                .expect("timed out after cleared error"),
+            ShadowPollStatus::TimedOut { elapsed_secs: 181 }
+        );
+
+        // Observed recovery (status already populated without another PATCH) also clears the error.
+        {
+            let mut st = scratch.lock().expect("lock");
+            st.internal_error_paths.insert(patch_status_path.clone());
+            st.objects.get_mut("/api/v1/services").expect("svcs")[0] = json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "web", "namespace": "apps", "resourceVersion": "1"}
+            });
+        }
+        now.store(1_000, Ordering::SeqCst);
+        setup_started(&mut backend, "assay-replay-recover");
+        now.store(1_100, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-replay-recover"),
+            Err(SandboxError::Api(_))
+        ));
+        scratch
+            .lock()
+            .expect("lock")
+            .objects
+            .get_mut("/api/v1/services")
+            .expect("svcs")[0] = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "web", "namespace": "apps", "resourceVersion": "2"},
+            "status": {"loadBalancer": {"ingress": [{"ip": "203.0.113.9"}]}}
+        });
+        now.store(1_181, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-replay-recover")
+                .expect("timed out after observed recovery"),
+            ShadowPollStatus::TimedOut { elapsed_secs: 181 }
+        );
+
+        // Timing B: same failed PATCH arriving at 181s on the first poll returns Failed directly.
+        let now_b = Arc::new(AtomicU64::new(1_000));
+        let host_b = Arc::new(Mutex::new(MockHostState::new()));
+        let scratch_factory_b: ScratchClientFactory = {
+            let now_b = Arc::clone(&now_b);
+            let patch_status_path = patch_status_path.clone();
+            Arc::new(move |_ns, _cfg| {
+                let now_b = Arc::clone(&now_b);
+                let patch_status_path = patch_status_path.clone();
+                let svc = service_fn(move |req: Request<Body>| {
+                    let now_b = Arc::clone(&now_b);
+                    let patch_status_path = patch_status_path.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        if path == "/readyz" {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Body::from(Bytes::from_static(b"ok")))
+                                    .expect("ok"),
+                            );
+                        }
+                        if method == "PATCH" && path == patch_status_path {
+                            now_b.store(1_181, Ordering::SeqCst);
+                            let (code, body) = status_err(500, "InternalError", &path);
+                            return Ok::<_, std::convert::Infallible>(json_response(code, &body));
+                        }
+                        if path == "/api/v1/services" {
+                            return Ok::<_, std::convert::Infallible>(json_response(
+                                StatusCode::OK,
+                                &json!({
+                                    "apiVersion": "v1",
+                                    "kind": "List",
+                                    "items": [{
+                                        "apiVersion": "v1",
+                                        "kind": "Service",
+                                        "metadata": {"name": "web", "namespace": "apps", "resourceVersion": "1"}
+                                    }]
+                                }),
+                            ));
+                        }
+                        Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({"apiVersion": "v1", "kind": "List", "items": []}),
+                        ))
+                    }
+                });
+                Ok(kube::Client::new(svc, "default"))
+            })
+        };
+        let clock_b: ClockFn = {
+            let now_b = Arc::clone(&now_b);
+            Arc::new(move || now_b.load(Ordering::SeqCst))
+        };
+        let mut backend_b = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host_b), rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            scratch_factory_b,
+            clock_b,
+        );
+        let req_b = sample_request("assay-replay-b", sample_seed());
+        let ns_b = req_b.sandbox_namespace.clone();
+        backend_b.ensure_sandbox(req_b).expect("ensure b");
+        host_b
+            .lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_b.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+            .expect("api b")["status"] = json!({
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+        let _ = backend_b.poll_sandbox("assay-replay-b").expect("spawn b");
+        host_b
+            .lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_b, "shadow-demo-op".into()))
+            .expect("shadow b")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-b", "restartCount": 0, "state": {"running": {}}}]
+        });
+        now_b.store(1_179, Ordering::SeqCst);
+        assert!(matches!(
+            backend_b
+                .poll_sandbox("assay-replay-b")
+                .expect("failed directly at 181s"),
+            ShadowPollStatus::Failed { reason }
+                if reason.contains("scratch external status replay failed after 181s")
+        ));
     }
 }
