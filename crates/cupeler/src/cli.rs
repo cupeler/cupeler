@@ -33,6 +33,59 @@ fn collect_all_of_branches<'a>(schema: &'a JSONSchemaProps, out: &mut Vec<&'a JS
     }
 }
 
+fn json_value_matches_schema_type(val: &serde_json::Value, schema_type: &str) -> bool {
+    match schema_type {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+        "number" => val.is_number(),
+        "null" => val.is_null(),
+        _ => true,
+    }
+}
+
+fn value_matches_union_branch(
+    val: &serde_json::Value,
+    schema: &JSONSchemaProps,
+    check_required: bool,
+) -> bool {
+    let mut sub_branches = Vec::new();
+    collect_all_of_branches(schema, &mut sub_branches);
+    for b in &sub_branches {
+        if let Some(t) = b.type_.as_deref()
+            && !json_value_matches_schema_type(val, t)
+        {
+            return false;
+        }
+        if let Some(allowed) = &b.enum_
+            && !allowed.is_empty()
+            && !allowed.iter().any(|item| &item.0 == val)
+        {
+            return false;
+        }
+        if let serde_json::Value::Object(map) = val {
+            if check_required
+                && let Some(required) = &b.required
+                && required.iter().any(|k| !map.contains_key(k))
+            {
+                return false;
+            }
+            if let Some(props) = &b.properties {
+                for (k, prop_val) in map {
+                    if let Some(prop_schema) = props.get(k)
+                        && !value_matches_union_branch(prop_val, prop_schema, check_required)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn check_unknown_fields_against_schema(
     val: &serde_json::Value,
     schema: &JSONSchemaProps,
@@ -47,7 +100,9 @@ fn check_unknown_fields_against_schema(
         return Ok(());
     }
 
-    // Handle genuine multi-branch anyOf / oneOf unions: succeed if any non-null branch accepts `val`.
+    // Handle genuine multi-branch anyOf / oneOf unions: filter candidates to
+    // type/enum/required-compatible branches before accepting `Ok(())`, so a
+    // non-matching primitive or variant branch cannot bypass unknown-field checks.
     for branch in &branches {
         for union_list in [&branch.any_of, &branch.one_of].into_iter().flatten() {
             let non_null: Vec<&JSONSchemaProps> = union_list
@@ -55,9 +110,23 @@ fn check_unknown_fields_against_schema(
                 .filter(|c| c.type_.as_deref() != Some("null"))
                 .collect();
             if non_null.len() > 1 {
+                let strict: Vec<&JSONSchemaProps> = non_null
+                    .iter()
+                    .copied()
+                    .filter(|c| value_matches_union_branch(val, c, true))
+                    .collect();
+                let candidates = if strict.is_empty() {
+                    non_null
+                        .iter()
+                        .copied()
+                        .filter(|c| value_matches_union_branch(val, c, false))
+                        .collect::<Vec<_>>()
+                } else {
+                    strict
+                };
                 let mut first_err: Option<CliError> = None;
                 let mut matched = false;
-                for candidate in non_null {
+                for candidate in candidates {
                     match check_unknown_fields_against_schema(val, candidate, path) {
                         Ok(()) => {
                             matched = true;
@@ -346,10 +415,11 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
                 .and_then(|s| s.open_api_v3_schema.as_ref())
                 .and_then(|root| root.properties.as_ref());
 
-            let mut validated = Vec::with_capacity(docs.len());
+            let doc_count = docs.len();
+            let mut validated = Vec::with_capacity(doc_count);
             for (idx, raw) in docs.into_iter().enumerate() {
                 let cupel = validate_cupel_document(raw, root_props).map_err(|err| {
-                    if validated.is_empty() && idx == 0 {
+                    if doc_count == 1 {
                         err
                     } else {
                         match err {
@@ -658,6 +728,21 @@ mod tests {
         assert!(stderr.contains("document 2"));
         assert!(stderr.contains("spec.bogusField"));
 
+        let mut doc1_bad_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            doc1_bad_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n  firstDocBogus: true\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n"
+        )
+        .expect("write");
+        let doc1_bad_path = doc1_bad_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &doc1_bad_path], &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(stderr.contains("document 1:"));
+        assert!(stderr.contains("spec.firstDocBogus"));
+
         let mut empty_tmp = NamedTempFile::new().expect("tmp");
         write!(empty_tmp, "---\n# comment only\n---\n").expect("write");
         let empty_path = empty_tmp.path().to_str().expect("path").to_string();
@@ -669,5 +754,109 @@ mod tests {
                 .expect("utf8")
                 .contains("at least one YAML document")
         );
+    }
+
+    #[test]
+    fn check_unknown_fields_filters_union_branches_by_type_required_and_enum() {
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::JSON;
+
+        let mut obj_props = std::collections::BTreeMap::new();
+        obj_props.insert(
+            "host".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        let prim_or_obj = JSONSchemaProps {
+            any_of: Some(vec![
+                JSONSchemaProps {
+                    type_: Some("string".to_string()),
+                    ..Default::default()
+                },
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(obj_props),
+                    required: Some(vec!["host".to_string()]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            check_unknown_fields_against_schema(
+                &serde_json::json!("inline-host"),
+                &prim_or_obj,
+                "spec.endpoint"
+            )
+            .is_ok()
+        );
+        assert!(
+            check_unknown_fields_against_schema(
+                &serde_json::json!({"host": "example.com"}),
+                &prim_or_obj,
+                "spec.endpoint"
+            )
+            .is_ok()
+        );
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"host": "example.com", "bogus": 1}),
+            &prim_or_obj,
+            "spec.endpoint",
+        )
+        .expect_err("primitive string union branch must not bypass object unknown-field check");
+        assert!(err.to_string().contains("spec.endpoint.bogus"));
+
+        // Two discriminated object variants: mismatched enum/required variant must not mask unknown fields.
+        let mut var_a_props = std::collections::BTreeMap::new();
+        var_a_props.insert(
+            "kind".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                enum_: Some(vec![JSON(serde_json::json!("Alpha"))]),
+                ..Default::default()
+            },
+        );
+        var_a_props.insert(
+            "alphaVal".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut var_b_props = std::collections::BTreeMap::new();
+        var_b_props.insert(
+            "kind".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                enum_: Some(vec![JSON(serde_json::json!("Beta"))]),
+                ..Default::default()
+            },
+        );
+        let discriminated = JSONSchemaProps {
+            one_of: Some(vec![
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(var_b_props),
+                    required: Some(vec!["kind".to_string()]),
+                    additional_properties: Some(JSONSchemaPropsOrBool::Bool(true)),
+                    ..Default::default()
+                },
+                JSONSchemaProps {
+                    type_: Some("object".to_string()),
+                    properties: Some(var_a_props),
+                    required: Some(vec!["kind".to_string(), "alphaVal".to_string()]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"kind": "Alpha", "alphaVal": "ok", "typo": 2}),
+            &discriminated,
+            "spec.rule",
+        )
+        .expect_err("Beta branch with additionalProperties=true must not accept Alpha variant");
+        assert!(err.to_string().contains("spec.rule.typo"));
     }
 }

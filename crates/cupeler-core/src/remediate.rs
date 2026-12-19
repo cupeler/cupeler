@@ -128,11 +128,13 @@ pub fn plan_divergence_remediation(
     let mut has_missed_event_drift = false;
 
     for div in divergences {
+        if seed.recovery_evidence_keys.contains(&div.key) {
+            has_non_deletable_orphan = true;
+            continue;
+        }
         match div.kind {
             DivergenceKind::MissingInShadow => {
-                if seed.manager_only_stripped.contains(&div.key)
-                    || seed.recovery_evidence_keys.contains(&div.key)
-                {
+                if seed.manager_only_stripped.contains(&div.key) {
                     has_non_deletable_orphan = true;
                 } else {
                     scrub_steps.push(RemediationStep::ScrubOrphanedObject {
@@ -562,5 +564,34 @@ mod tests {
         );
         assert_eq!(weak_plan.recommended_action, RemediationActionKind::None);
         assert!(weak_plan.executable_steps.is_empty());
+
+        // recoveryEvidence SpecMismatch must also remain report-only (never scale-to-zero fence).
+        let rec_key =
+            ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "marker");
+        let mut rec_seed = SanitizedSeed::default();
+        rec_seed.recovery_evidence_keys.insert(rec_key.clone());
+        for kind in [
+            DivergenceKind::SpecMismatch,
+            DivergenceKind::MissingInShadow,
+            DivergenceKind::StatusMismatch,
+            DivergenceKind::UnexpectedInShadow,
+        ] {
+            let rec_plan = plan_divergence_remediation(
+                &[ResourceDivergence {
+                    key: rec_key.clone(),
+                    kind,
+                    detail: "recovery marker differed".into(),
+                    mismatched_status_rules: Vec::new(),
+                }],
+                &rec_seed,
+                &prod,
+                &spec_with_mode(AssayMode::Remediate),
+            );
+            assert_eq!(rec_plan.recommended_action, RemediationActionKind::None);
+            assert!(
+                rec_plan.executable_steps.is_empty(),
+                "recoveryEvidence divergence {kind:?} must remain report-only"
+            );
+        }
     }
 }

@@ -449,31 +449,38 @@ pub fn learn_shadow_field_managers(
     observe_shadow_writes(boot_seed, shadow, footprint).confirmed_managers()
 }
 
-/// Determines whether `obj` is a target-provisioned child resource, requiring
-/// explicit evidence (selector match, `create` permission + confirmed target
-/// `managedFields` when known + `controller: true` `ownerReference` not created
-/// by a built-in subcontroller like Deployment->ReplicaSet or Service->EndpointSlice).
-#[must_use]
-pub fn classify_child_ownership(
+enum ObjectOwnershipPrecheck {
+    Excluded,
+    StrongImmediate,
+    Pending {
+        has_managed_fields: bool,
+        live_ctrl_parents: Vec<String>,
+        live_non_root_refs: Vec<String>,
+        owns_via_deleted_input: bool,
+    },
+}
+
+fn preclassify_object(
     obj: &StoredObject,
-    root_input_uids: &BTreeSet<String>,
+    strong_parent_uids: &BTreeSet<String>,
     all_live_uids: &BTreeSet<String>,
     footprint: &DiscoveredFootprint,
     extra_selectors: &[ChildSelector],
-) -> ChildOwnership {
-    if is_namespace_gvr(&obj.key.gvr) || is_noise_gvr(&obj.key.gvr) {
-        return ChildOwnership::None;
+    recovery_evidence: &[ChildSelector],
+) -> ObjectOwnershipPrecheck {
+    if is_namespace_gvr(&obj.key.gvr)
+        || is_noise_gvr(&obj.key.gvr)
+        || matches_child_selector(obj, recovery_evidence)
+    {
+        return ObjectOwnershipPrecheck::Excluded;
     }
     if matches_child_selector(obj, extra_selectors) {
-        return ChildOwnership::Strong;
+        return ObjectOwnershipPrecheck::StrongImmediate;
     }
     // Fail closed if malformed ownerReferences exist: do not guess ownership from
     // dangling refs or managedFields when metadata.ownerReferences could not be parsed cleanly.
-    if obj.has_malformed_owner_references() {
-        return ChildOwnership::None;
-    }
-    if !footprint.allows_create(&obj.key) {
-        return ChildOwnership::None;
+    if obj.has_malformed_owner_references() || !footprint.allows_create(&obj.key) {
+        return ObjectOwnershipPrecheck::Excluded;
     }
 
     let has_managed_fields = obj.managers().next().is_some();
@@ -481,7 +488,7 @@ pub fn classify_child_ownership(
         && has_managed_fields
         && !obj.managers().any(|m| footprint.is_confirmed_manager(m))
     {
-        return ChildOwnership::None;
+        return ObjectOwnershipPrecheck::Excluded;
     }
 
     let owner_refs = obj.owner_references();
@@ -494,23 +501,21 @@ pub fn classify_child_ownership(
         .iter()
         .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
     {
-        return ChildOwnership::None;
+        return ObjectOwnershipPrecheck::Excluded;
     }
 
     if controller_refs
         .iter()
-        .any(|r| root_input_uids.contains(&r.uid))
+        .any(|r| strong_parent_uids.contains(&r.uid))
     {
-        return ChildOwnership::Strong;
+        return ObjectOwnershipPrecheck::StrongImmediate;
     }
 
-    // If an object is owned by another live object outside our target's root
-    // inputs (for example a Pod owning a Service), leave it untouched.
-    let owned_by_live_non_input = owner_refs
-        .iter()
-        .any(|r| all_live_uids.contains(&r.uid) && !root_input_uids.contains(&r.uid));
-    if owned_by_live_non_input {
-        return ChildOwnership::None;
+    let mut live_non_root_refs_set: BTreeSet<String> = BTreeSet::new();
+    for r in &owner_refs {
+        if all_live_uids.contains(&r.uid) && !strong_parent_uids.contains(&r.uid) {
+            live_non_root_refs_set.insert(r.uid.clone());
+        }
     }
 
     // An orphaned child whose input parent was deleted carries a dangling
@@ -527,22 +532,77 @@ pub fn classify_child_ownership(
                     && kind_matches_resource(&r.kind, &g.resource)
             })
     });
-    if owns_via_deleted_input {
-        return ChildOwnership::Strong;
+    if owns_via_deleted_input && live_non_root_refs_set.is_empty() {
+        return ObjectOwnershipPrecheck::StrongImmediate;
     }
 
+    let mut live_ctrl_parents_set: BTreeSet<String> = BTreeSet::new();
+    for r in &controller_refs {
+        if all_live_uids.contains(&r.uid) {
+            live_ctrl_parents_set.insert(r.uid.clone());
+        }
+    }
+
+    ObjectOwnershipPrecheck::Pending {
+        has_managed_fields,
+        live_ctrl_parents: live_ctrl_parents_set.into_iter().collect(),
+        live_non_root_refs: live_non_root_refs_set.into_iter().collect(),
+        owns_via_deleted_input,
+    }
+}
+
+fn is_explicit_manager_only(
+    obj: &StoredObject,
+    has_managed_fields: bool,
+    footprint: &DiscoveredFootprint,
+) -> bool {
     // Only explicit fieldManagers may attribute unowned children; never use
     // generic inferred container/deployment names like "manager".
-    if !footprint.explicit_field_managers.is_empty()
+    !footprint.explicit_field_managers.is_empty()
         && has_managed_fields
         && obj
             .managers()
             .all(|m| footprint.explicit_field_managers.contains(m))
-    {
-        return ChildOwnership::ManagerOnly;
-    }
+}
 
-    ChildOwnership::None
+/// Determines whether `obj` is a target-provisioned child resource, requiring
+/// explicit evidence (selector match, `create` permission + confirmed target
+/// `managedFields` when known + `controller: true` `ownerReference` not created
+/// by a built-in subcontroller like Deployment->ReplicaSet or Service->EndpointSlice).
+#[must_use]
+pub fn classify_child_ownership(
+    obj: &StoredObject,
+    root_input_uids: &BTreeSet<String>,
+    all_live_uids: &BTreeSet<String>,
+    footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
+) -> ChildOwnership {
+    match preclassify_object(
+        obj,
+        root_input_uids,
+        all_live_uids,
+        footprint,
+        extra_selectors,
+        &[],
+    ) {
+        ObjectOwnershipPrecheck::Excluded => ChildOwnership::None,
+        ObjectOwnershipPrecheck::StrongImmediate => ChildOwnership::Strong,
+        ObjectOwnershipPrecheck::Pending {
+            has_managed_fields,
+            live_non_root_refs,
+            ..
+        } => {
+            // If an object is owned by another live object outside our target's root
+            // inputs (for example a Pod owning a Service), leave it untouched.
+            if live_non_root_refs.is_empty()
+                && is_explicit_manager_only(obj, has_managed_fields, footprint)
+            {
+                ChildOwnership::ManagerOnly
+            } else {
+                ChildOwnership::None
+            }
+        }
+    }
 }
 
 /// Classifies all objects in `prod` with transitive `ChildOwnership::Strong`
@@ -580,119 +640,58 @@ pub fn classify_all_children(
     let mut deleted_input_blockers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
     for (key, obj) in &prod.objects {
-        if is_namespace_gvr(&key.gvr)
-            || is_noise_gvr(&key.gvr)
-            || matches_child_selector(obj, recovery_evidence)
-        {
-            continue;
-        }
-        if matches_child_selector(obj, extra_selectors) {
-            classifications.insert(key.clone(), ChildOwnership::Strong);
-            if let Some(uid) = obj.uid()
-                && strong_parent_uids.insert(uid.to_string())
-            {
-                queue.push_back(uid.to_string());
-            }
-            continue;
-        }
-        if obj.has_malformed_owner_references() || !footprint.allows_create(&obj.key) {
-            continue;
-        }
-        let has_managed_fields = obj.managers().next().is_some();
-        if footprint.has_confirmed_managers()
-            && has_managed_fields
-            && !obj.managers().any(|m| footprint.is_confirmed_manager(m))
-        {
-            continue;
-        }
-
-        let owner_refs = obj.owner_references();
-        let controller_refs: Vec<_> = owner_refs.iter().filter(|r| r.controller).collect();
-        if controller_refs
-            .iter()
-            .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
-        {
-            continue;
-        }
-
-        if controller_refs
-            .iter()
-            .any(|r| strong_parent_uids.contains(&r.uid))
-        {
-            classifications.insert(key.clone(), ChildOwnership::Strong);
-            if let Some(uid) = obj.uid()
-                && strong_parent_uids.insert(uid.to_string())
-            {
-                queue.push_back(uid.to_string());
-            }
-            continue;
-        }
-
-        let mut live_non_root_refs_set: BTreeSet<String> = BTreeSet::new();
-        for r in &owner_refs {
-            if all_live_uids.contains(&r.uid) && !strong_parent_uids.contains(&r.uid) {
-                live_non_root_refs_set.insert(r.uid.clone());
-            }
-        }
-
-        let owns_via_deleted_input = controller_refs.iter().any(|r| {
-            !all_live_uids.contains(&r.uid)
-                && footprint.input_gvrs.iter().any(|g| {
-                    let scope_ok = footprint
-                        .input_scopes
-                        .get(g)
-                        .is_none_or(|sc| sc.allows_namespace(obj.key.namespace.as_deref()));
-                    scope_ok
-                        && g.api_version() == r.api_version
-                        && kind_matches_resource(&r.kind, &g.resource)
-                })
-        });
-        if owns_via_deleted_input && live_non_root_refs_set.is_empty() {
-            classifications.insert(key.clone(), ChildOwnership::Strong);
-            if let Some(uid) = obj.uid()
-                && strong_parent_uids.insert(uid.to_string())
-            {
-                queue.push_back(uid.to_string());
-            }
-            continue;
-        }
-
-        let idx = candidates.len();
-        let mut live_ctrl_parents: BTreeSet<&str> = BTreeSet::new();
-        for r in &controller_refs {
-            if all_live_uids.contains(&r.uid) {
-                live_ctrl_parents.insert(r.uid.as_str());
-            }
-        }
-        for parent_uid in live_ctrl_parents {
-            ctrl_children_by_parent
-                .entry(parent_uid.to_string())
-                .or_default()
-                .push(idx);
-        }
-
-        let live_non_root_refs: Vec<String> = live_non_root_refs_set.into_iter().collect();
-        let blocking_live_refs = if owns_via_deleted_input {
-            for blocker_uid in &live_non_root_refs {
-                deleted_input_blockers
-                    .entry(blocker_uid.clone())
-                    .or_default()
-                    .push(idx);
-            }
-            live_non_root_refs.len()
-        } else {
-            0
-        };
-
-        candidates.push(Candidate {
-            key,
+        match preclassify_object(
             obj,
-            uid: obj.uid(),
-            has_managed_fields,
-            live_non_root_refs,
-            blocking_live_refs,
-            is_strong: false,
-        });
+            &strong_parent_uids,
+            all_live_uids,
+            footprint,
+            extra_selectors,
+            recovery_evidence,
+        ) {
+            ObjectOwnershipPrecheck::Excluded => continue,
+            ObjectOwnershipPrecheck::StrongImmediate => {
+                classifications.insert(key.clone(), ChildOwnership::Strong);
+                if let Some(uid) = obj.uid()
+                    && strong_parent_uids.insert(uid.to_string())
+                {
+                    queue.push_back(uid.to_string());
+                }
+            }
+            ObjectOwnershipPrecheck::Pending {
+                has_managed_fields,
+                live_ctrl_parents,
+                live_non_root_refs,
+                owns_via_deleted_input,
+            } => {
+                let idx = candidates.len();
+                for parent_uid in live_ctrl_parents {
+                    ctrl_children_by_parent
+                        .entry(parent_uid)
+                        .or_default()
+                        .push(idx);
+                }
+                let blocking_live_refs = if owns_via_deleted_input {
+                    for blocker_uid in &live_non_root_refs {
+                        deleted_input_blockers
+                            .entry(blocker_uid.clone())
+                            .or_default()
+                            .push(idx);
+                    }
+                    live_non_root_refs.len()
+                } else {
+                    0
+                };
+                candidates.push(Candidate {
+                    key,
+                    obj,
+                    uid: obj.uid(),
+                    has_managed_fields,
+                    live_non_root_refs,
+                    blocking_live_refs,
+                    is_strong: false,
+                });
+            }
+        }
     }
 
     while let Some(parent_uid) = queue.pop_front() {
@@ -742,11 +741,7 @@ pub fn classify_all_children(
             {
                 continue;
             }
-            if cand
-                .obj
-                .managers()
-                .all(|m| footprint.explicit_field_managers.contains(m))
-            {
+            if is_explicit_manager_only(cand.obj, cand.has_managed_fields, footprint) {
                 classifications.insert(cand.key.clone(), ChildOwnership::ManagerOnly);
             }
         }

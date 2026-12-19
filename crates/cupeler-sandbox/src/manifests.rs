@@ -758,14 +758,10 @@ fn build_shadow_pod_security_context(
 fn is_unsafe_downward_api_items(
     items: Option<&[k8s_openapi::api::core::v1::DownwardAPIVolumeFile]>,
 ) -> bool {
-    items.unwrap_or(&[]).iter().any(|item| {
-        item.field_ref.as_ref().is_some_and(|fr| {
-            matches!(
-                fr.field_path.as_str(),
-                "metadata.namespace" | "metadata.name" | "metadata.uid" | "spec.serviceAccountName"
-            )
-        })
-    })
+    items
+        .unwrap_or(&[])
+        .iter()
+        .any(|item| item.field_ref.is_some())
 }
 
 fn validate_shadow_volume(vol: &Volume) -> Result<(), SandboxError> {
@@ -817,7 +813,7 @@ fn validate_shadow_volume(vol: &Volume) -> Result<(), SandboxError> {
     };
     if !has_safe_source || sanitized != *vol {
         return Err(SandboxError::InvalidManifest(format!(
-            "allowlisted volume `{}` uses an unsupported, non-optional unstaged Secret/ConfigMap, or sandbox-identity downwardAPI source for a restricted shadow Pod",
+            "allowlisted volume `{}` uses an unsupported, non-optional unstaged Secret/ConfigMap, or fieldRef downwardAPI source for a restricted shadow Pod",
             vol.name
         )));
     }
@@ -2004,6 +2000,51 @@ mod tests {
             },
             Volume {
                 name: "bad-vol".into(),
+                downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
+                    items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                        path: "pod-ip".into(),
+                        field_ref: Some(ObjectFieldSelector {
+                            field_path: "status.podIP".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
+                    items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                        path: "node-name".into(),
+                        field_ref: Some(ObjectFieldSelector {
+                            field_path: "spec.nodeName".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
+                    items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
+                        path: "labels".into(),
+                        field_ref: Some(ObjectFieldSelector {
+                            field_path: "metadata.labels".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
                 projected: Some(ProjectedVolumeSource {
                     sources: Some(vec![VolumeProjection {
                         config_map: Some(k8s_openapi::api::core::v1::ConfigMapProjection {
@@ -2037,7 +2078,7 @@ mod tests {
             );
         }
 
-        // Optional ConfigMap/Secret and non-identity downwardAPI volumes remain accepted.
+        // Optional ConfigMap/Secret and resourceFieldRef downwardAPI volumes remain accepted.
         let safe_volumes = vec![
             Volume {
                 name: "opt-cm".into(),
@@ -2052,11 +2093,14 @@ mod tests {
                 name: "safe-da".into(),
                 downward_api: Some(k8s_openapi::api::core::v1::DownwardAPIVolumeSource {
                     items: Some(vec![k8s_openapi::api::core::v1::DownwardAPIVolumeFile {
-                        path: "labels".into(),
-                        field_ref: Some(ObjectFieldSelector {
-                            field_path: "metadata.labels".into(),
-                            ..Default::default()
-                        }),
+                        path: "mem-limit".into(),
+                        resource_field_ref: Some(
+                            k8s_openapi::api::core::v1::ResourceFieldSelector {
+                                container_name: Some("manager".into()),
+                                resource: "limits.memory".into(),
+                                ..Default::default()
+                            },
+                        ),
                         ..Default::default()
                     }]),
                     ..Default::default()

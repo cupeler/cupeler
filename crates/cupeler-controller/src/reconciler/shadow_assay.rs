@@ -24,7 +24,8 @@ use super::status::{
     preserved_managers_across_restart, shadow_poll_interval_secs,
 };
 use super::target_control::{
-    TargetControlConflict, handle_oscillation, wait_sibling_target_control,
+    BounceCompletion, TargetControlConflict, commit_bounce_completion, handle_oscillation,
+    wait_sibling_target_control,
 };
 use super::{
     MAX_FENCE_PLAN_BYTES, MAX_SNAPSHOT_INVALIDATIONS, PROD_OSCILLATION_CHURN_THRESHOLD,
@@ -592,32 +593,23 @@ fn finish_quiescent_assay(
         None
     };
 
-    let status = ctx
-        .status(CupelPhase::Remediating)
-        .run_seq(data.run_seq)
-        .snapshot_invalidations(0)
-        .observed_field_managers_preserved(preserved_managers)
-        .last_assay(Some(summary))
-        .target_lock(None)
-        .pending_bounce(None)
-        .last_remediation_at(Some(ctx.now))
-        .remediation_generation(Some(ctx.generation))
-        .remediation_attempts(next_attempts)
-        .last_remediation_assay_id(Some(receipt_assay_id))
-        .last_remediation_outcome(Some(cupeler_types::RemediationReceiptOutcome::Completed))
-        .wildcard_rbac(data.footprint.has_wildcard_rbac)
-        .unversioned_crd(data.footprint.has_unversioned_custom_resources)
-        .ready(
-            "False",
-            "WaitingPostRemediationSettle",
-            "bounced target pods; waiting for rollout and post-remediation quiet window",
-        )
-        .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, post_bounce_rv.as_deref(), status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(ReconcileOutcome::RequeueAfterSecs(
-        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-    ))
+    commit_bounce_completion(
+        ctx,
+        BounceCompletion {
+            run_seq: Some(data.run_seq),
+            rv: post_bounce_rv.as_deref(),
+            pending_generation: ctx.generation,
+            assay_id: receipt_assay_id,
+            attempt_number: next_attempts,
+            summary: Some(summary),
+            preserved_managers,
+            has_wildcard_rbac: data.footprint.has_wildcard_rbac,
+            has_unversioned_crd: data.footprint.has_unversioned_custom_resources,
+            message: "bounced target pods; waiting for rollout and post-remediation quiet window",
+        },
+        cluster,
+        sandboxes,
+    )
 }
 
 pub(super) fn invalidate_active_sandbox(
@@ -731,16 +723,7 @@ pub(super) fn handle_quiescent_shadow(
                 .iter()
                 .cloned()
                 .collect();
-            let max_active_seq = sandboxes
-                .active_sandboxes(ctx.ns, ctx.name)
-                .into_iter()
-                .map(|sb| sb.run_seq)
-                .max()
-                .unwrap_or(0);
-            let pass2_run_seq = run_seq
-                .max(ctx.prev_counter)
-                .max(max_active_seq)
-                .saturating_add(1);
+            let pass2_run_seq = run_seq.max(ctx.floor_run_seq).saturating_add(1);
             let pass2_assay_id =
                 build_assay_id(ctx.cupel, ctx.ns, ctx.name, ctx.generation, pass2_run_seq);
             let pass2_ns = sandbox_namespace_name(&pass2_assay_id);
@@ -899,7 +882,7 @@ pub(super) fn poll_active_assay(
     let run_seq = active
         .run_seq
         .max(live_sb.run_seq)
-        .max(ctx.prev_counter)
+        .max(ctx.floor_run_seq)
         .max(1);
     active.run_seq = run_seq;
 

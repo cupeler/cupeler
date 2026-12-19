@@ -407,6 +407,8 @@ pub(super) fn finish_interrupted_abort(
         || ctx.prev_status.map(|s| s.phase) != Some(CupelPhase::Remediating)
         || ctx.prev_last_rem_outcome != Some(RemediationReceiptOutcome::Aborted)
         || ctx.prev_rem_gen != Some(ctx.generation)
+        || ctx.prev_pending_bounce.is_some()
+        || ctx.prev_ready_reason() != Some("AbortingScrub")
     {
         return Ok(None);
     }
@@ -437,10 +439,114 @@ pub(super) fn finish_interrupted_abort(
     )))
 }
 
-/// Reconciles a write-ahead `BounceTargetPods` intent against the target
-/// `Deployment`'s `cupeler.org/restarted-generation` annotation so a crash or
-/// status conflict across the bounce write consumes `maxRemediationAttempts`
-/// exactly once and never bounces a same-name replacement workload.
+pub(super) struct BounceCompletion<'a> {
+    pub(super) run_seq: Option<u64>,
+    pub(super) rv: Option<&'a str>,
+    pub(super) pending_generation: i64,
+    pub(super) assay_id: String,
+    pub(super) attempt_number: u32,
+    pub(super) summary: Option<AssaySummary>,
+    pub(super) preserved_managers: Option<(Vec<String>, String, i64)>,
+    pub(super) has_wildcard_rbac: bool,
+    pub(super) has_unversioned_crd: bool,
+    pub(super) message: &'a str,
+}
+
+/// Shared bounce completion path used after an immediate bounce, a retried
+/// pending bounce, or confirming an already-applied bounce token after a crash
+/// or status write conflict. Explicitly handles obsolete `Cupel` generations so
+/// a confirmed old bounce never consumes a new generation's attempt budget.
+pub(super) fn commit_bounce_completion(
+    ctx: &ReconcileCtx<'_>,
+    completion: BounceCompletion<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    let same_gen = completion.pending_generation == ctx.generation;
+    let phase = if same_gen && ctx.cupel.spec.mode == AssayMode::Remediate {
+        CupelPhase::Remediating
+    } else {
+        CupelPhase::WaitingProdQuiescent
+    };
+    let mut builder = ctx
+        .status(phase)
+        .target_lock(None)
+        .pending_bounce(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers_preserved(completion.preserved_managers)
+        .last_remediation_at(Some(ctx.now))
+        .remediation_generation(same_gen.then_some(ctx.generation))
+        .remediation_attempts(if same_gen {
+            completion.attempt_number
+        } else {
+            0
+        })
+        .last_remediation_assay_id(same_gen.then(|| completion.assay_id.clone()))
+        .last_remediation_outcome(same_gen.then_some(RemediationReceiptOutcome::Completed))
+        .wildcard_rbac(completion.has_wildcard_rbac)
+        .unversioned_crd(completion.has_unversioned_crd)
+        .ready("False", "WaitingPostRemediationSettle", completion.message);
+    if let Some(seq) = completion.run_seq {
+        builder = builder.run_seq(seq);
+    }
+    if let Some(summary) = completion.summary {
+        builder = builder.last_assay(Some(summary));
+    }
+    cluster.update_cupel_status(ctx.ns, ctx.name, completion.rv, builder.build())?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(ReconcileOutcome::RequeueAfterSecs(
+        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+    ))
+}
+
+/// Confirms a write-ahead `BounceTargetPods` intent whose token already landed
+/// on the expected target workload UID (`target_st.uid == pending.target_uid`),
+/// committing the attempt receipt *before* a sibling fence or circuit breaker
+/// can drop `pendingBounce` without counting the bounce.
+pub(super) fn confirm_applied_pending_bounce(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    let Some(pending) = ctx.prev_pending_bounce else {
+        return Ok(None);
+    };
+    if target_st.uid != pending.target_uid
+        || target_st.restarted_generation.as_deref() != Some(pending.assay_id.as_str())
+    {
+        return Ok(None);
+    }
+    let preserved = preserved_managers_across_restart(
+        &ctx.prev_observed_managers,
+        ctx.prev_observed_managers_target_uid.as_deref(),
+        ctx.prev_observed_managers_target_gen,
+        target_st,
+    );
+    commit_bounce_completion(
+        ctx,
+        BounceCompletion {
+            run_seq: None,
+            rv: ctx.rv,
+            pending_generation: pending.generation,
+            assay_id: pending.assay_id.clone(),
+            attempt_number: pending.attempt_number,
+            summary: None,
+            preserved_managers: preserved,
+            has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
+            has_unversioned_crd: ctx.prev_has_unversioned_crd,
+            message: "confirmed target pod bounce; waiting for rollout and post-remediation quiet window",
+        },
+        cluster,
+        sandboxes,
+    )
+    .map(Some)
+}
+
+/// Reconciles an unapplied write-ahead `BounceTargetPods` intent after
+/// confirming no sibling fence or circuit breaker holds the target workload,
+/// cancelling obsolete intents or issuing the bounce against the expected
+/// workload revision.
 pub(super) fn reconcile_pending_bounce(
     ctx: &ReconcileCtx<'_>,
     target_st: &TargetWorkloadStatus,
@@ -451,46 +557,7 @@ pub(super) fn reconcile_pending_bounce(
         return Ok(None);
     };
 
-    if target_st.restarted_generation.as_deref() == Some(pending.assay_id.as_str()) {
-        // The planned bounce already landed on the target Deployment. Commit
-        // the attempt receipt and transition to post-remediation settle.
-        let same_gen = pending.generation == ctx.generation;
-        let phase = if same_gen && ctx.cupel.spec.mode == AssayMode::Remediate {
-            CupelPhase::Remediating
-        } else {
-            CupelPhase::WaitingProdQuiescent
-        };
-        let preserved = preserved_managers_across_restart(
-            &ctx.prev_observed_managers,
-            ctx.prev_observed_managers_target_uid.as_deref(),
-            ctx.prev_observed_managers_target_gen,
-            target_st,
-        );
-        let status = ctx
-            .status(phase)
-            .target_lock(None)
-            .pending_bounce(None)
-            .snapshot_invalidations(0)
-            .observed_field_managers_preserved(preserved)
-            .last_remediation_at(Some(ctx.now))
-            .remediation_generation(same_gen.then_some(ctx.generation))
-            .remediation_attempts(if same_gen { pending.attempt_number } else { 0 })
-            .last_remediation_assay_id(same_gen.then(|| pending.assay_id.clone()))
-            .last_remediation_outcome(same_gen.then_some(RemediationReceiptOutcome::Completed))
-            .ready(
-                "False",
-                "WaitingPostRemediationSettle",
-                "confirmed target pod bounce; waiting for rollout and post-remediation quiet window",
-            )
-            .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
-            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-        )));
-    }
-
-    // Bounce token has NOT landed on the Deployment yet.
+    // Bounce token has NOT landed on the expected Deployment UID yet.
     if ctx.cupel.spec.mode != AssayMode::Remediate || pending.generation != ctx.generation {
         teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
         let status = ctx
@@ -559,28 +626,24 @@ pub(super) fn reconcile_pending_bounce(
                         &post_st,
                     )
                 });
-            let status = ctx
-                .status(CupelPhase::Remediating)
-                .target_lock(None)
-                .pending_bounce(None)
-                .snapshot_invalidations(0)
-                .observed_field_managers_preserved(preserved)
-                .last_remediation_at(Some(ctx.now))
-                .remediation_generation(Some(ctx.generation))
-                .remediation_attempts(pending.attempt_number)
-                .last_remediation_assay_id(Some(pending.assay_id.clone()))
-                .last_remediation_outcome(Some(RemediationReceiptOutcome::Completed))
-                .ready(
-                    "False",
-                    "WaitingPostRemediationSettle",
-                    "bounced target pods; waiting for rollout and post-remediation quiet window",
-                )
-                .build();
-            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-            Ok(Some(ReconcileOutcome::RequeueAfterSecs(
-                ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-            )))
+            commit_bounce_completion(
+                ctx,
+                BounceCompletion {
+                    run_seq: None,
+                    rv: ctx.rv,
+                    pending_generation: ctx.generation,
+                    assay_id: pending.assay_id.clone(),
+                    attempt_number: pending.attempt_number,
+                    summary: None,
+                    preserved_managers: preserved,
+                    has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
+                    has_unversioned_crd: ctx.prev_has_unversioned_crd,
+                    message: "bounced target pods; waiting for rollout and post-remediation quiet window",
+                },
+                cluster,
+                sandboxes,
+            )
+            .map(Some)
         }
         Err(PortError::Conflict(msg)) => wait_sibling_target_control(
             ctx,

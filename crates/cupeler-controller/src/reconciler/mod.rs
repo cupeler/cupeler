@@ -36,9 +36,9 @@ use shadow_assay::{
 pub use status::build_assay_id;
 use status::{ReconcileCtx, next_schedule_deadline, periodic, shadow_poll_interval_secs};
 use target_control::{
-    drive_active_fence, finalize_cupel, finish_interrupted_abort, handle_circuit_breaker,
-    handle_oscillation, lock_matches_spec, reconcile_pending_bounce, release_lock_and_spec_target,
-    release_target_effects,
+    confirm_applied_pending_bounce, drive_active_fence, finalize_cupel, finish_interrupted_abort,
+    handle_circuit_breaker, handle_oscillation, lock_matches_spec, reconcile_pending_bounce,
+    release_lock_and_spec_target, release_target_effects,
 };
 
 /// Finalizer placed on every `Cupel` to guarantee sandbox and fence cleanup.
@@ -122,7 +122,6 @@ fn target_not_found_outcome(
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
     let status = ctx
         .status(CupelPhase::Inconclusive)
@@ -146,6 +145,7 @@ fn target_not_found_outcome(
         )
         .build();
     cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     Ok(periodic(
         ctx.now,
         deadline,
@@ -249,7 +249,13 @@ pub fn reconcile_cupel(
     };
 
     let now = cluster.now_secs();
-    let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now);
+    let max_active_run_seq = sandboxes
+        .active_sandboxes(ns, name)
+        .into_iter()
+        .map(|sb| sb.run_seq)
+        .max()
+        .unwrap_or(0);
+    let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now, max_active_run_seq);
 
     // 1. Finalizer deletion path: guarantee zero leaked sandboxes, fences, or circuit-breakers.
     if cupel.metadata.deletion_timestamp.is_some() {
@@ -267,7 +273,6 @@ pub fn reconcile_cupel(
     // 3. Validate semantic CupelSpec rules using authoritative namespace `ctx.ns`
     //    and release any previously locked target on invalid spec or retarget.
     if let Err(errs) = cupel.spec.validate(Some(ctx.ns)) {
-        teardown_all_sandboxes(sandboxes, ns, name)?;
         let token = format!("invalid-g{}", ctx.generation);
         release_lock_and_spec_target(&ctx, &token, cluster)?;
         let status = ctx
@@ -287,6 +292,7 @@ pub fn reconcile_cupel(
             .ready("False", "InvalidSpec", errs.join("; "))
             .build();
         cluster.update_cupel_status(ns, name, ctx.rv, status)?;
+        teardown_all_sandboxes(sandboxes, ns, name)?;
         return Ok(ReconcileOutcome::AwaitChange);
     }
 
@@ -330,6 +336,13 @@ pub fn reconcile_cupel(
         return Ok(outcome);
     }
 
+    // 5c. Confirm any already-applied BounceTargetPods token on the expected
+    //     target UID *before* a sibling breaker or fence can overwrite status
+    //     and drop `pendingBounce` without accounting for the attempt.
+    if let Some(outcome) = confirm_applied_pending_bounce(&ctx, &target_st, cluster, sandboxes)? {
+        return Ok(outcome);
+    }
+
     // 6. Durable circuit-breaker latch check & generation/mode re-arming.
     if let Some(outcome) = handle_circuit_breaker(&ctx, &target_st, cluster, sandboxes)? {
         return Ok(outcome);
@@ -351,7 +364,6 @@ pub fn reconcile_cupel(
     if has_foreign_fence_plan {
         let holder = sibling_fence_owner.unwrap_or("another owner");
         ctx.lock_verified_absent = true;
-        teardown_all_sandboxes(sandboxes, ns, name)?;
         let status = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
@@ -367,14 +379,15 @@ pub fn reconcile_cupel(
             )
             .build();
         cluster.update_cupel_status(ns, name, ctx.rv, status)?;
+        teardown_all_sandboxes(sandboxes, ns, name)?;
         return Ok(ReconcileOutcome::RequeueAfterSecs(
             cupel.spec.prod_quiet_period_seconds.max(1),
         ));
     }
     ctx.lock_verified_absent = true;
 
-    // 6c. Reconcile any write-ahead pending BounceTargetPods intent before polling
-    //     or invalidating an active assay (since our own bounce bumps target generation).
+    // 6c. Issue or cancel any unapplied write-ahead BounceTargetPods intent now
+    //     that no sibling fence or breaker holds control of the target.
     if let Some(outcome) = reconcile_pending_bounce(&ctx, &target_st, cluster, sandboxes)? {
         return Ok(outcome);
     }
@@ -409,19 +422,13 @@ pub fn reconcile_cupel(
     // 9. Post-remediation rollout readiness + fresh prod quiet period enforcement.
     //    Refresh `last_remediation_at_secs` until rollout AND old-pod termination
     //    complete, and start the full `prodQuietPeriodSeconds` window on the first
-    //    observed complete rollout (entering `WaitingPostRemediationQuiet`) even if
-    //    the rollout finished between polls without observing `WaitingTargetRollout`.
+    //    observed complete rollout (leaving a post-restart settle state) without
+    //    resetting the anchor on later `WaitingProdQuiescent` polls or scheduled
+    //    re-assays. Persist `floor_run_seq` in status BEFORE tearing down any
+    //    unrecorded orphan sandboxes so `assayRunCounter` never regresses on error.
     if !target_st.is_rollout_complete() {
-        let max_active_run_seq = sandboxes
-            .active_sandboxes(ns, name)
-            .into_iter()
-            .map(|sb| sb.run_seq)
-            .max()
-            .unwrap_or(0);
-        teardown_all_sandboxes(sandboxes, ns, name)?;
         let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
-            .run_seq(ctx.prev_counter.max(max_active_run_seq))
             .snapshot_invalidations(ctx.prev_snapshot_invalidations)
             .ready(
                 "False",
@@ -432,15 +439,24 @@ pub fn reconcile_cupel(
             builder = builder.last_remediation_at(Some(now));
         }
         cluster.update_cupel_status(ns, name, ctx.rv, builder.build())?;
+        teardown_all_sandboxes(sandboxes, ns, name)?;
         return Ok(ReconcileOutcome::RequeueAfterSecs(
             cupel.spec.prod_quiet_period_seconds.max(1),
         ));
     }
     if let Some(rem_ts) = ctx.prev_last_rem_at {
-        let effective_rem_ts = if ctx.prev_ready_reason() == Some("WaitingPostRemediationQuiet") {
-            rem_ts
-        } else {
+        let effective_rem_ts = if matches!(
+            ctx.prev_ready_reason(),
+            Some(
+                "WaitingPostRemediationSettle"
+                    | "WaitingTargetRollout"
+                    | "CircuitBreakerRearmed"
+                    | "FenceCancelled"
+            )
+        ) {
             now
+        } else {
+            rem_ts
         };
         let quiet_due = effective_rem_ts.saturating_add(cupel.spec.prod_quiet_period_seconds);
         if now < quiet_due {
@@ -455,6 +471,7 @@ pub fn reconcile_cupel(
                 )
                 .build();
             cluster.update_cupel_status(ns, name, ctx.rv, status)?;
+            teardown_all_sandboxes(sandboxes, ns, name)?;
             return Ok(ReconcileOutcome::RequeueAfterSecs((quiet_due - now).max(1)));
         }
     }
@@ -486,16 +503,8 @@ pub fn reconcile_cupel(
 
     match verdict {
         QuiescenceVerdict::InsufficientSamples | QuiescenceVerdict::Settling { .. } => {
-            let max_active_run_seq = sandboxes
-                .active_sandboxes(ns, name)
-                .into_iter()
-                .map(|sb| sb.run_seq)
-                .max()
-                .unwrap_or(0);
-            teardown_all_sandboxes(sandboxes, ns, name)?;
             let status = ctx
                 .status(CupelPhase::WaitingProdQuiescent)
-                .run_seq(ctx.prev_counter.max(max_active_run_seq))
                 .snapshot_invalidations(ctx.prev_snapshot_invalidations)
                 .wildcard_rbac(footprint.has_wildcard_rbac)
                 .unversioned_crd(footprint.has_unversioned_custom_resources)
@@ -506,6 +515,7 @@ pub fn reconcile_cupel(
                 )
                 .build();
             cluster.update_cupel_status(ns, name, ctx.rv, status)?;
+            teardown_all_sandboxes(sandboxes, ns, name)?;
             Ok(ReconcileOutcome::RequeueAfterSecs(
                 cupel.spec.prod_quiet_period_seconds.max(1),
             ))
@@ -535,11 +545,6 @@ pub fn reconcile_cupel(
                 footprint.confirmed_field_managers.iter().cloned().collect();
 
             let active_sandboxes = sandboxes.active_sandboxes(ns, name);
-            let max_active_run_seq = active_sandboxes
-                .iter()
-                .map(|sb| sb.run_seq)
-                .max()
-                .unwrap_or(0);
             let existing_match = active_sandboxes.into_iter().find(|sb| {
                 sb.started_generation == ctx.generation
                     && sb.snapshot_digest == snapshot_digest
@@ -548,11 +553,11 @@ pub fn reconcile_cupel(
             });
 
             let (assay_id, sandbox_namespace, run_seq) = if let Some(sb) = existing_match {
-                let recovered_seq = sb.run_seq.max(ctx.prev_counter).max(1);
+                let recovered_seq = sb.run_seq.max(ctx.floor_run_seq).max(1);
                 (sb.assay_id, sb.sandbox_namespace, recovered_seq)
             } else {
                 teardown_all_sandboxes(sandboxes, ns, name)?;
-                let run_seq = ctx.prev_counter.max(max_active_run_seq).saturating_add(1);
+                let run_seq = ctx.floor_run_seq.saturating_add(1);
                 let assay_id = build_assay_id(&cupel, ns, name, ctx.generation, run_seq);
                 let sandbox_namespace = sandbox_namespace_name(&assay_id);
                 if let Some(early) = provision_sandbox(

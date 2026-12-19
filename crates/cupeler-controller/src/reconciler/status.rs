@@ -24,6 +24,7 @@ pub(super) struct ReconcileCtx<'a> {
     pub(super) now: u64,
     pub(super) prev_status: Option<&'a CupelStatus>,
     pub(super) prev_counter: u64,
+    pub(super) floor_run_seq: u64,
     pub(super) prev_rem_gen: Option<i64>,
     pub(super) prev_rem_attempts: u32,
     pub(super) prev_last_rem_at: Option<u64>,
@@ -44,9 +45,17 @@ pub(super) struct ReconcileCtx<'a> {
 }
 
 impl<'a> ReconcileCtx<'a> {
-    pub(super) fn from_cupel(cupel: &'a Cupel, ns: &'a str, name: &'a str, now: u64) -> Self {
+    pub(super) fn from_cupel(
+        cupel: &'a Cupel,
+        ns: &'a str,
+        name: &'a str,
+        now: u64,
+        max_active_run_seq: u64,
+    ) -> Self {
         let generation = cupel.metadata.generation.unwrap_or(1);
         let prev_status = cupel.status.as_ref();
+        let prev_counter = prev_status.map_or(0, |s| s.assay_run_counter);
+        let floor_run_seq = prev_counter.max(max_active_run_seq);
         let prev_active_assay = prev_status.and_then(|s| s.active_assay.as_ref());
         let same_gen = prev_status
             .and_then(|s| s.observed_generation)
@@ -76,7 +85,8 @@ impl<'a> ReconcileCtx<'a> {
             pause_annotation: &cupel.spec.remediation.pause_annotation,
             now,
             prev_status,
-            prev_counter: prev_status.map_or(0, |s| s.assay_run_counter),
+            prev_counter,
+            floor_run_seq,
             prev_rem_gen: prev_status.and_then(|s| s.remediation_generation),
             prev_rem_attempts: prev_status.map_or(0, |s| s.remediation_attempts),
             prev_last_rem_at: prev_status.and_then(|s| s.last_remediation_at_secs),
@@ -167,7 +177,7 @@ impl<'a> ReconcileCtx<'a> {
             ctx: self,
             phase,
             observed_generation: None,
-            assay_run_counter: self.prev_counter,
+            assay_run_counter: self.floor_run_seq,
             active_assay: None,
             active_target_lock: default_lock,
             pending_bounce: None,
@@ -322,7 +332,7 @@ impl<'a> StatusBuilder<'a> {
     }
 
     pub(super) fn run_seq(mut self, run_seq: u64) -> Self {
-        self.assay_run_counter = run_seq;
+        self.assay_run_counter = run_seq.max(self.ctx.floor_run_seq);
         self
     }
 

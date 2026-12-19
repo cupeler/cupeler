@@ -40,21 +40,41 @@ fn masked_managed_value<'a>(
     })
 }
 
-fn is_untouched_scratch_synthesized(obj: &StoredObject) -> bool {
-    if obj.key.gvr != GvrSelector::core("v1", "serviceaccounts") {
+/// Returns `true` when `raw` is a `v1` `ServiceAccount` synthesized solely for
+/// scratch `kube-apiserver` Pod admission (`cupeler.org/scratch-synthesized: "true"`)
+/// that has not been touched by any non-reserved field manager.
+#[must_use]
+pub fn is_untouched_scratch_synthesized_sa(raw: &Value) -> bool {
+    let is_sa = raw.get("kind").and_then(Value::as_str) == Some("ServiceAccount")
+        && raw
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .is_none_or(|v| v == "v1");
+    if !is_sa {
         return false;
     }
-    let is_synthesized = obj
-        .raw
+    let is_synthesized = raw
         .get("metadata")
         .and_then(|m| m.get("annotations"))
         .and_then(|a| a.get(cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION))
         .and_then(Value::as_str)
         == Some("true");
-    is_synthesized
-        && !obj
-            .managers()
-            .any(|m| !crate::discovery::is_reserved_system_manager(m))
+    if !is_synthesized {
+        return false;
+    }
+    let has_non_reserved_writer = raw
+        .get("metadata")
+        .and_then(|m| m.get("managedFields"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .get("manager")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mgr| !crate::discovery::is_reserved_system_manager(mgr))
+            })
+        });
+    !has_non_reserved_writer
 }
 
 fn is_observable_child(
@@ -69,10 +89,10 @@ fn is_observable_child(
     seed.stripped_children.contains(key)
         || seed.recovery_evidence_keys.contains(key)
         || (!seed.objects.contains_key(key)
-            && shadow
-                .objects
-                .get(key)
-                .is_some_and(|obj| !is_untouched_scratch_synthesized(obj))
+            && shadow.objects.get(key).is_some_and(|obj| {
+                !(key.gvr == GvrSelector::core("v1", "serviceaccounts")
+                    && is_untouched_scratch_synthesized_sa(&obj.raw))
+            })
             && footprint.allows_create(key))
 }
 

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use cupeler_core::diff::is_untouched_scratch_synthesized_sa;
 use cupeler_core::discovery::is_builtin_storage_group_without_prefix;
 use cupeler_core::hash::DeterministicHasher;
 use cupeler_core::sanitize::SanitizedSeed;
@@ -438,39 +439,6 @@ pub fn seed_kine_sqlite(
         synthesized_service_accounts,
         current_revision,
     })
-}
-
-fn is_untouched_scratch_synthesized_sa(val: &Value) -> bool {
-    let is_sa = val.get("kind").and_then(Value::as_str) == Some("ServiceAccount")
-        && val
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .is_none_or(|v| v == "v1");
-    if !is_sa {
-        return false;
-    }
-    let is_synthesized = val
-        .get("metadata")
-        .and_then(|m| m.get("annotations"))
-        .and_then(|a| a.get(cupeler_types::SCRATCH_SYNTHESIZED_ANNOTATION))
-        .and_then(Value::as_str)
-        == Some("true");
-    if !is_synthesized {
-        return false;
-    }
-    let has_non_reserved_writer = val
-        .get("metadata")
-        .and_then(|m| m.get("managedFields"))
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry
-                    .get("manager")
-                    .and_then(Value::as_str)
-                    .is_some_and(|mgr| !cupeler_core::discovery::is_reserved_system_manager(mgr))
-            })
-        });
-    !has_non_reserved_writer
 }
 
 /// Reads all live non-deleted JSON entries stored in a `kine` SQLite database,
