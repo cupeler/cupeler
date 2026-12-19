@@ -339,7 +339,7 @@ pub fn reconcile_cupel(
         Ok(list) => list,
         Err(err @ SandboxError::MalformedNamespace { max_run_seq, .. }) => {
             let prev_counter = cupel.status.as_ref().map_or(0, |s| s.assay_run_counter);
-            if let Some(seq) = max_run_seq
+            let persisted_counter = if let Some(seq) = max_run_seq
                 && seq > prev_counter
             {
                 let mut status = cupel.status.clone().unwrap_or_default();
@@ -350,16 +350,16 @@ pub fn reconcile_cupel(
                     cupel.metadata.resource_version.as_deref(),
                     status,
                 )?;
-                let report = sandboxes.cleanup_unusable_sandboxes(ns, name)?;
-                if report.deleted == 0 {
-                    return Err(PortError::Sandbox(err));
-                }
-                let _ = sandboxes.active_sandboxes(ns, name)?;
-                return Ok(ReconcileOutcome::RequeueImmediate);
-            }
+                true
+            } else {
+                false
+            };
             let report = sandboxes.cleanup_unusable_sandboxes(ns, name)?;
             if report.deleted == 0 {
                 return Err(PortError::Sandbox(err));
+            }
+            if persisted_counter {
+                return Ok(ReconcileOutcome::RequeueImmediate);
             }
             sandboxes.active_sandboxes(ns, name)?
         }

@@ -13,7 +13,7 @@ use kube::config::Kubeconfig;
 use pem::Pem;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::backend::SandboxError;
 
@@ -378,6 +378,38 @@ pub fn kube_config_from_kubeconfig_yaml(yaml: &str) -> Result<kube::Config, Sand
             "scratch kubeconfig missing client-certificate-data or client-key-data".into(),
         ));
     };
+
+    let client_cert_pem_bytes = BASE64_STANDARD.decode(&client_cert_b64).map_err(|err| {
+        SandboxError::Crypto(format!("invalid base64 client-certificate-data: {err}"))
+    })?;
+    let has_client_cert = pem::parse_many(&client_cert_pem_bytes)
+        .map_err(|err| SandboxError::Crypto(format!("invalid client certificate PEM: {err}")))?
+        .into_iter()
+        .any(|p| p.tag() == "CERTIFICATE" && !p.contents().is_empty());
+    if !has_client_cert {
+        return Err(SandboxError::Crypto(
+            "scratch kubeconfig client-certificate-data contains no non-empty CERTIFICATE block"
+                .into(),
+        ));
+    }
+
+    let client_key_pem_bytes = BASE64_STANDARD
+        .decode(client_key_b64.expose_secret())
+        .map_err(|err| SandboxError::Crypto(format!("invalid base64 client-key-data: {err}")))?;
+    let has_client_key = pem::parse_many(&client_key_pem_bytes)
+        .map_err(|err| SandboxError::Crypto(format!("invalid client key PEM: {err}")))?
+        .into_iter()
+        .any(|p| {
+            matches!(
+                p.tag(),
+                "PRIVATE KEY" | "EC PRIVATE KEY" | "RSA PRIVATE KEY"
+            ) && !p.contents().is_empty()
+        });
+    if !has_client_key {
+        return Err(SandboxError::Crypto(
+            "scratch kubeconfig client-key-data contains no non-empty private key block".into(),
+        ));
+    }
 
     build_mtls_kube_config(server, ca_ders, client_cert_b64, client_key_b64)
 }
@@ -859,5 +891,29 @@ mod tests {
         assert_eq!(far_future[0], 0x18);
         assert!(kube_config_from_kubeconfig_yaml("not: [valid").is_err());
         assert!(kube_config_from_kubeconfig_yaml("clusters: []\nusers: []\n").is_err());
+
+        let pki = ScratchPki::generate("cupeler-assay-invalid", Some("10.96.42.17"), 1_797_700_000)
+            .expect("pki");
+        let ca_b64 = BASE64_STANDARD.encode(pki.ca_cert_pem.as_bytes());
+        let cert_b64 = BASE64_STANDARD.encode(pki.client_cert_pem.as_bytes());
+        let key_b64 = BASE64_STANDARD.encode(pki.client_key_pem.as_bytes());
+        let not_pem_b64 = BASE64_STANDARD.encode(b"not a pem block");
+        for (bad_cert, bad_key) in [
+            ("!!!not-base64!!!", key_b64.as_str()),
+            (not_pem_b64.as_str(), key_b64.as_str()),
+            (cert_b64.as_str(), "!!!not-base64!!!"),
+            (cert_b64.as_str(), not_pem_b64.as_str()),
+        ] {
+            let yaml = format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: scratch\n  cluster:\n    server: https://10.96.42.17:6443\n    certificate-authority-data: {ca_b64}\nusers:\n- name: admin\n  user:\n    client-certificate-data: {bad_cert}\n    client-key-data: {bad_key}\n"
+            );
+            assert!(
+                matches!(
+                    kube_config_from_kubeconfig_yaml(&yaml),
+                    Err(SandboxError::Crypto(_))
+                ),
+                "expected Crypto error for invalid client credentials"
+            );
+        }
     }
 }

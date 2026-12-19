@@ -11307,6 +11307,7 @@ fn incomplete_namespace_persists_run_seq_before_cleanup_even_if_relist_fails() {
         incomplete_present: bool,
         fail_relist_once: bool,
         saw_post_delete_list: bool,
+        list_calls: std::cell::Cell<usize>,
         allocated_seqs: Vec<u64>,
     }
 
@@ -11342,6 +11343,7 @@ fn incomplete_namespace_persists_run_seq_before_cleanup_even_if_relist_fails() {
             _cupel_ns: &str,
             _cupel_name: &str,
         ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+            self.list_calls.set(self.list_calls.get() + 1);
             if self.incomplete_present {
                 return Err(SandboxError::MalformedNamespace {
                     namespace: "cupeler-assay-r4".into(),
@@ -11381,10 +11383,28 @@ fn incomplete_namespace_persists_run_seq_before_cleanup_even_if_relist_fails() {
         incomplete_present: true,
         fail_relist_once: true,
         saw_post_delete_list: false,
+        list_calls: std::cell::Cell::new(0),
         allocated_seqs: Vec::new(),
     };
 
-    // Re-list fails AFTER deletion, yet status.assay_run_counter MUST already be persisted as 4.
+    // Reconcile 1 persists status.assay_run_counter=4, deletes the incomplete namespace,
+    // and requeues immediately without issuing a redundant discarded list.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("requeue"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    assert_eq!(sb.list_calls.get(), 1);
+    assert_eq!(
+        port.get_cupel("minkgw-system", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .assay_run_counter,
+        4
+    );
+
+    // Reconcile 2 (the immediate requeue) fails on re-list, yet counter remains 4.
     assert!(reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).is_err());
     assert_eq!(
         port.get_cupel("minkgw-system", "cpl")
@@ -11396,7 +11416,7 @@ fn incomplete_namespace_persists_run_seq_before_cleanup_even_if_relist_fails() {
         4
     );
 
-    // Retry succeeds and allocates run_seq == 5 (never reusing -r4).
+    // Reconcile 3 succeeds and allocates run_seq == 5 (never reusing -r4).
     sb.fail_relist_once = false;
     reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("retry");
     assert_eq!(sb.allocated_seqs, vec![5]);

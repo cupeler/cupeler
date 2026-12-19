@@ -237,8 +237,9 @@ impl KubeSandboxBackend {
     #[must_use]
     pub fn new(host_client: kube::Client, handle: Handle, config: KubeSandboxConfig) -> Self {
         let factory: ScratchClientFactory = Arc::new(|_sandbox_ns, cfg| {
-            kube::Client::try_from(cfg.clone())
-                .map_err(|err| SandboxError::Api(format!("failed to build scratch client: {err}")))
+            kube::Client::try_from(cfg.clone()).map_err(|err| {
+                SandboxError::Crypto(format!("invalid scratch client configuration: {err}"))
+            })
         });
         let clock: ClockFn = Arc::new(|| {
             SystemTime::now()
@@ -988,9 +989,14 @@ impl KubeSandboxBackend {
             )
         };
 
-        let poll_started_at = (self.clock)();
-        let elapsed_secs = poll_started_at.saturating_sub(meta.started_at_secs);
-        let timed_out = elapsed_secs >= meta.max_settle_timeout_secs;
+        let mut latest_at = (self.clock)();
+        let mut sample_now = || {
+            let now = (self.clock)();
+            latest_at = latest_at.max(now);
+            latest_at
+        };
+        let elapsed_at = |ts: u64| ts.saturating_sub(meta.started_at_secs);
+        let is_timed_out = |ts: u64| elapsed_at(ts) >= meta.max_settle_timeout_secs;
         let pods: Api<Pod> = Api::namespaced(self.host_client.clone(), &sandbox_ns);
 
         // 1. Wait for scratch kine + kube-apiserver Pod readiness and /readyz.
@@ -1015,9 +1021,12 @@ impl KubeSandboxBackend {
             });
         }
         let current_apiserver_instance = PodInstanceIdentity::from_pod(&apiserver_pod);
-        if !is_pod_ready(&apiserver_pod) || !Self::scratch_readyz(&scratch_client).await {
+        let ready = is_pod_ready(&apiserver_pod) && Self::scratch_readyz(&scratch_client).await;
+        let after_readyz_at = sample_now();
+        if !ready {
             self.reset_quiet_baseline(assay_id);
-            if timed_out {
+            let elapsed_secs = elapsed_at(after_readyz_at);
+            if is_timed_out(after_readyz_at) {
                 return Ok(ShadowPollStatus::Failed {
                     reason: format!("scratch-apiserver was not ready within {elapsed_secs}s"),
                 });
@@ -1048,7 +1057,8 @@ impl KubeSandboxBackend {
                 canary.probe_port,
                 &meta.images,
             )?;
-            let (control_pod, blocked_pod) = if timed_out {
+            let canary_timed_out = is_timed_out(sample_now());
+            let (control_pod, blocked_pod) = if canary_timed_out {
                 let ctrl_name = control_manifest.metadata.name.as_deref().unwrap_or("");
                 let blk_name = blocked_manifest.metadata.name.as_deref().unwrap_or("");
                 let ctrl = pods.get_opt(ctrl_name).await.map_err(|err| {
@@ -1060,6 +1070,7 @@ impl KubeSandboxBackend {
                 match (ctrl, blk) {
                     (Some(c), Some(b)) => (c, b),
                     _ => {
+                        let elapsed_secs = elapsed_at(sample_now());
                         return Ok(ShadowPollStatus::Failed {
                             reason: format!(
                                 "egress canary verification did not complete within {elapsed_secs}s"
@@ -1073,20 +1084,25 @@ impl KubeSandboxBackend {
                     Self::ensure_pod_created(&pods, &blocked_manifest).await?.0,
                 )
             };
+            let after_canary_at = sample_now();
+            let canary_elapsed = elapsed_at(after_canary_at);
+            let canary_deadline_hit = is_timed_out(after_canary_at);
             let Some(ctrl_code) = terminated_exit_code(&control_pod) else {
                 if let Some(reason) = fatal_waiting_failure(&control_pod) {
                     return Ok(ShadowPollStatus::Failed {
                         reason: format!("egress canary control failed: {reason}"),
                     });
                 }
-                if timed_out {
+                if canary_deadline_hit {
                     return Ok(ShadowPollStatus::Failed {
                         reason: format!(
-                            "egress canary positive control did not finish within {elapsed_secs}s"
+                            "egress canary positive control did not finish within {canary_elapsed}s"
                         ),
                     });
                 }
-                return Ok(ShadowPollStatus::Settling { elapsed_secs });
+                return Ok(ShadowPollStatus::Settling {
+                    elapsed_secs: canary_elapsed,
+                });
             };
             let Some(blk_code) = terminated_exit_code(&blocked_pod) else {
                 if let Some(reason) = fatal_waiting_failure(&blocked_pod) {
@@ -1094,14 +1110,16 @@ impl KubeSandboxBackend {
                         reason: format!("egress canary blocked pod failed: {reason}"),
                     });
                 }
-                if timed_out {
+                if canary_deadline_hit {
                     return Ok(ShadowPollStatus::Failed {
                         reason: format!(
-                            "egress canary blocked pod did not finish within {elapsed_secs}s"
+                            "egress canary blocked pod did not finish within {canary_elapsed}s"
                         ),
                     });
                 }
-                return Ok(ShadowPollStatus::Settling { elapsed_secs });
+                return Ok(ShadowPollStatus::Settling {
+                    elapsed_secs: canary_elapsed,
+                });
             };
             if ctrl_code != 0 {
                 return Ok(ShadowPollStatus::Failed {
@@ -1123,13 +1141,14 @@ impl KubeSandboxBackend {
         }
 
         // 3. Ensure shadow operator Pod exists and has actually started before sampling frames.
-        let (live_shadow, shadow_created) = if timed_out {
+        let (live_shadow, shadow_created) = if is_timed_out(sample_now()) {
             let shadow_name = meta.shadow_pod.metadata.name.as_deref().unwrap_or("");
             let Some(existing) = pods.get_opt(shadow_name).await.map_err(|err| {
                 SandboxError::Api(format!("get Pod `{shadow_name}` failed: {err}"))
             })?
             else {
                 self.reset_quiet_baseline(assay_id);
+                let elapsed_secs = elapsed_at(sample_now());
                 return Ok(ShadowPollStatus::Failed {
                     reason: format!("shadow-operator Pod was not created within {elapsed_secs}s"),
                 });
@@ -1149,7 +1168,9 @@ impl KubeSandboxBackend {
         }
         if !has_shadow_pod_started(&live_shadow) {
             self.reset_quiet_baseline(assay_id);
-            if timed_out {
+            let after_shadow_at = sample_now();
+            let elapsed_secs = elapsed_at(after_shadow_at);
+            if is_timed_out(after_shadow_at) {
                 return Ok(ShadowPollStatus::Failed {
                     reason: format!("shadow-operator Pod did not start within {elapsed_secs}s"),
                 });
@@ -1159,26 +1180,43 @@ impl KubeSandboxBackend {
         let current_shadow_instance = PodInstanceIdentity::from_pod(&live_shadow);
 
         // 4. List scratch snapshot across observable GVRs; 404 is treated as unavailable, not empty.
-        let scan_started_at = (self.clock)();
-        let scratch_snap =
-            match Self::list_scratch_snapshot(&scratch_client, &meta.observable_gvrs).await? {
-                ScratchSnapshotResult::Ready(snap) => snap,
-                ScratchSnapshotResult::ApisUnavailable(missing) => {
-                    self.reset_quiet_baseline(assay_id);
-                    if timed_out {
-                        return Ok(ShadowPollStatus::Failed {
-                            reason: format_unavailable_gvrs_reason(&missing, elapsed_secs),
-                        });
-                    }
-                    return Ok(ShadowPollStatus::Settling { elapsed_secs });
+        let scan_started_at = sample_now();
+        let scratch_snap = match Self::list_scratch_snapshot(&scratch_client, &meta.observable_gvrs)
+            .await
+        {
+            Ok(ScratchSnapshotResult::Ready(snap)) => snap,
+            Ok(ScratchSnapshotResult::ApisUnavailable(missing)) => {
+                self.reset_quiet_baseline(assay_id);
+                let after_scan_at = sample_now();
+                let elapsed_secs = elapsed_at(after_scan_at);
+                if is_timed_out(after_scan_at) {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format_unavailable_gvrs_reason(&missing, elapsed_secs),
+                    });
                 }
-            };
-        let scan_finished_at = (self.clock)();
+                return Ok(ShadowPollStatus::Settling { elapsed_secs });
+            }
+            Err(err) => {
+                self.reset_quiet_baseline(assay_id);
+                let after_scan_at = sample_now();
+                let elapsed_secs = elapsed_at(after_scan_at);
+                if is_timed_out(after_scan_at) {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!("scratch snapshot unreadable after {elapsed_secs}s: {err}"),
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let scan_finished_at = sample_now();
+        let scan_elapsed = elapsed_at(scan_finished_at);
 
         // Reserve TimedOut strictly for started shadow operators that failed to
         // settle against a healthy scratch control plane serving all required GVRs.
-        if timed_out {
-            return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
+        if is_timed_out(scan_finished_at) {
+            return Ok(ShadowPollStatus::TimedOut {
+                elapsed_secs: scan_elapsed,
+            });
         }
 
         // 5. Replay any missing environment-owned external `.status` fragments with RV precondition.
@@ -1192,27 +1230,49 @@ impl KubeSandboxBackend {
                     .external_status_slice_keys
                     .get(&patch.key.gvr)
                     .unwrap_or(&empty_keys);
-                let _conflicted = Self::patch_scratch_status(
+                match Self::patch_scratch_status(
                     &scratch_client,
                     obj,
                     &patch.status_fragment,
                     slice_keys,
                 )
-                .await?;
-                applied_replay = true;
+                .await
+                {
+                    Ok(_conflicted) => applied_replay = true,
+                    Err(err) => {
+                        self.reset_quiet_baseline(assay_id);
+                        let after_patch_at = sample_now();
+                        let elapsed_secs = elapsed_at(after_patch_at);
+                        if is_timed_out(after_patch_at) {
+                            return Ok(ShadowPollStatus::Failed {
+                                reason: format!(
+                                    "scratch external status replay failed after {elapsed_secs}s: {err}"
+                                ),
+                            });
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
 
         if applied_replay {
-            let mut guard = self
-                .local
-                .lock()
-                .map_err(|_| SandboxError::Io("sandbox state lock poisoned".into()))?;
-            let state = guard
-                .get_mut(assay_id)
-                .ok_or_else(|| SandboxError::NotFound(assay_id.to_string()))?;
-            state.quiet_tracker.reset();
-            state.shadow_instance = Some(current_shadow_instance);
+            {
+                let mut guard = self
+                    .local
+                    .lock()
+                    .map_err(|_| SandboxError::Io("sandbox state lock poisoned".into()))?;
+                let state = guard
+                    .get_mut(assay_id)
+                    .ok_or_else(|| SandboxError::NotFound(assay_id.to_string()))?;
+                state.quiet_tracker.reset();
+                state.shadow_instance = Some(current_shadow_instance);
+            }
+            let after_replay_at = sample_now();
+            let elapsed_secs = elapsed_at(after_replay_at);
+            if is_timed_out(after_replay_at) {
+                return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
+            }
             return Ok(ShadowPollStatus::Settling { elapsed_secs });
         }
 
@@ -1247,7 +1307,9 @@ impl KubeSandboxBackend {
         if matches!(verdict, QuiescenceVerdict::Quiescent { .. }) {
             Ok(ShadowPollStatus::Quiescent(scratch_snap))
         } else {
-            Ok(ShadowPollStatus::Settling { elapsed_secs })
+            Ok(ShadowPollStatus::Settling {
+                elapsed_secs: scan_elapsed,
+            })
         }
     }
 
@@ -1644,11 +1706,13 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct MockScratchState {
         ready: bool,
         objects: BTreeMap<String, Vec<Value>>,
         status_patches: Vec<(String, Value)>,
         not_found_paths: BTreeSet<String>,
+        internal_error_paths: BTreeSet<String>,
     }
 
     fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
@@ -1870,7 +1934,9 @@ mod tests {
                             });
                         }
                         if method == "GET" {
-                            if st.not_found_paths.contains(&path) {
+                            if st.internal_error_paths.contains(&path) {
+                                Some(status_err(500, "InternalError", &path))
+                            } else if st.not_found_paths.contains(&path) {
                                 Some(status_err(404, "NotFound", &path))
                             } else {
                                 let items = st.objects.get(&path).cloned().unwrap_or_default();
@@ -2013,6 +2079,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = {
             let now = Arc::clone(&now);
@@ -2193,6 +2260,7 @@ mod tests {
                 objects: BTreeMap::new(),
                 status_patches: Vec::new(),
                 not_found_paths: BTreeSet::new(),
+                internal_error_paths: BTreeSet::new(),
             }));
             let clock: ClockFn = {
                 let now = Arc::clone(&now);
@@ -2280,6 +2348,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = {
             let now = Arc::clone(&now);
@@ -2442,6 +2511,7 @@ mod tests {
             )]),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let factory = make_scratch_factory(scratch);
         let dummy_cfg = kube::Config::new("https://10.96.42.17:6443".parse().expect("uri"));
@@ -2477,6 +2547,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = Arc::new(|| 1_000);
         let cfg = KubeSandboxConfig {
@@ -2567,6 +2638,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = Arc::new(|| 1_000);
         let backend = KubeSandboxBackend::with_hooks(
@@ -2618,6 +2690,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = Arc::new(|| 1_000);
         let cfg = KubeSandboxConfig {
@@ -2713,6 +2786,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let clock: ClockFn = Arc::new(|| 1_000);
         let cfg = KubeSandboxConfig {
@@ -2813,6 +2887,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::from(["/apis/example.org/v1/widgets".into()]),
+            internal_error_paths: BTreeSet::new(),
         }));
         let now = Arc::new(AtomicU64::new(1_000));
         let clock: ClockFn = {
@@ -2891,6 +2966,53 @@ mod tests {
             backend.poll_sandbox("assay-404").expect("200 quiescent"),
             ShadowPollStatus::Quiescent(_)
         ));
+
+        // Transient HTTP 500 before deadline returns Err(Api) and resets the quiet baseline.
+        scratch
+            .lock()
+            .expect("lock")
+            .internal_error_paths
+            .insert("/apis/example.org/v1/widgets".into());
+        now.store(1_060, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-404"),
+            Err(SandboxError::Api(_))
+        ));
+        scratch
+            .lock()
+            .expect("lock")
+            .internal_error_paths
+            .remove("/apis/example.org/v1/widgets");
+        now.store(1_065, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-404")
+                .expect("fresh baseline after 500"),
+            ShadowPollStatus::Settling { elapsed_secs: 65 }
+        );
+
+        // Persistent HTTP 500 at deadline returns Failed (Inconclusive), not an unbounded retry error.
+        scratch
+            .lock()
+            .expect("lock")
+            .internal_error_paths
+            .insert("/apis/example.org/v1/widgets".into());
+        now.store(1_200, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-404").expect("deadline 500"),
+            ShadowPollStatus::Failed { reason }
+                if reason.contains("example.org/v1/widgets") && reason.contains("unreadable")
+        ));
+
+        // Terminal cleanup deletes the sandbox namespace cleanly.
+        backend.teardown_sandbox("assay-404").expect("teardown");
+        assert!(
+            backend
+                .active_sandboxes("apps", "demo")
+                .expect("active")
+                .is_empty()
+        );
+        assert!(host.lock().expect("lock").namespaces.is_empty());
     }
 
     #[test]
@@ -2913,6 +3035,7 @@ mod tests {
             )]),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let now = Arc::new(AtomicU64::new(1_000));
         let clock: ClockFn = {
@@ -3056,6 +3179,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let backend = KubeSandboxBackend::with_hooks(
             make_host_client(host, rt.handle()),
@@ -3085,6 +3209,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let req_a = sample_request("a", sample_seed());
         let mut req_b = sample_request("b", sample_seed());
@@ -3155,6 +3280,7 @@ mod tests {
             objects: BTreeMap::new(),
             status_patches: Vec::new(),
             not_found_paths: BTreeSet::new(),
+            internal_error_paths: BTreeSet::new(),
         }));
         let cfg = KubeSandboxConfig {
             controller_namespace: "cupeler-system".into(),
@@ -3304,7 +3430,7 @@ mod tests {
             backend
                 .poll_sandbox("assay-latency")
                 .expect("slow baseline"),
-            ShadowPollStatus::Settling { elapsed_secs: 0 }
+            ShadowPollStatus::Settling { elapsed_secs: 12 }
         );
         // Unchanged scan starting at t=1019 has only 7s elapsed since t=1012 (< 15s) -> Settling!
         now.store(1_019, Ordering::SeqCst);
@@ -3320,5 +3446,267 @@ mod tests {
             backend.poll_sandbox("assay-latency").expect("quiescent"),
             ShadowPollStatus::Quiescent(_)
         ));
+    }
+
+    #[test]
+    fn production_client_builder_classifies_malformed_client_cert_as_failed_and_retries_secret_500()
+    {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let scratch = Arc::new(Mutex::new(MockScratchState::default()));
+        let cfg = KubeSandboxConfig {
+            controller_namespace: "cupeler-system".into(),
+            egress_canary: None,
+        };
+        let mut b1 = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            cfg.clone(),
+            make_scratch_factory(scratch),
+            Arc::new(|| 1_000),
+        );
+        let req = sample_request("assay-bad-cert", sample_seed());
+        let ns_name = req.sandbox_namespace.clone();
+        b1.ensure_sandbox(req).expect("ensure");
+
+        // Fresh backend using the production KubeSandboxBackend::new client builder.
+        let b_prod = KubeSandboxBackend::new(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            cfg,
+        );
+
+        // Transient HTTP 500 on host Secret GET remains retryable Err(SandboxError::Api).
+        host.lock().expect("lock").fail_secret_get = true;
+        assert!(matches!(
+            b_prod.poll_sandbox("assay-bad-cert"),
+            Err(SandboxError::Api(_))
+        ));
+
+        // Mutate client-certificate-data to valid PEM wrapping malformed DER bytes so
+        // pki.rs passes structural PEM checks and kube::Client::try_from rejects it.
+        let malformed_cert_b64 = BASE64_STANDARD
+            .encode(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        let mutated_yaml = {
+            let mut h = host.lock().expect("lock");
+            h.fail_secret_get = false;
+            let secret = h
+                .secrets
+                .get_mut(&(ns_name, SCRATCH_KUBECONFIG_SECRET_NAME.into()))
+                .expect("kc secret");
+            let orig_b64 = secret["data"]["kubeconfig"].as_str().expect("kc b64");
+            let orig_bytes = BASE64_STANDARD.decode(orig_b64).expect("decode kc");
+            let orig_yaml = String::from_utf8(orig_bytes).expect("utf8 kc");
+            let mut replaced = false;
+            let updated: String = orig_yaml
+                .lines()
+                .map(|line| {
+                    if let Some(prefix) = line.strip_suffix(line.trim_start())
+                        && line.trim_start().starts_with("client-certificate-data:")
+                    {
+                        replaced = true;
+                        format!("{prefix}client-certificate-data: {malformed_cert_b64}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                replaced,
+                "expected client-certificate-data line in kubeconfig"
+            );
+            secret["data"]["kubeconfig"] = json!(BASE64_STANDARD.encode(updated.as_bytes()));
+            updated
+        };
+        assert!(
+            kube_config_from_kubeconfig_yaml(&mutated_yaml).is_ok(),
+            "test fixture should pass PEM structure check and exercise production Client::try_from"
+        );
+        assert!(matches!(
+            b_prod.poll_sandbox("assay-bad-cert").expect("terminal failed"),
+            ShadowPollStatus::Failed { reason }
+                if reason.contains("unrecoverable")
+                    && reason.contains("invalid scratch client configuration")
+        ));
+    }
+
+    #[test]
+    fn deadline_rechecked_after_slow_readyz_and_snapshot_collection() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let now = Arc::new(AtomicU64::new(1_000));
+        let advance_on_readyz = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let advance_on_services_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let services_list = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let status_patches = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let scratch_factory: ScratchClientFactory = {
+            let now = Arc::clone(&now);
+            let advance_on_readyz = Arc::clone(&advance_on_readyz);
+            let advance_on_services_list = Arc::clone(&advance_on_services_list);
+            let services_list = Arc::clone(&services_list);
+            let status_patches = Arc::clone(&status_patches);
+            Arc::new(move |_ns, _cfg| {
+                let now = Arc::clone(&now);
+                let advance_on_readyz = Arc::clone(&advance_on_readyz);
+                let advance_on_services_list = Arc::clone(&advance_on_services_list);
+                let services_list = Arc::clone(&services_list);
+                let status_patches = Arc::clone(&status_patches);
+                let svc = service_fn(move |req: Request<Body>| {
+                    let now = Arc::clone(&now);
+                    let advance_on_readyz = Arc::clone(&advance_on_readyz);
+                    let advance_on_services_list = Arc::clone(&advance_on_services_list);
+                    let services_list = Arc::clone(&services_list);
+                    let status_patches = Arc::clone(&status_patches);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        if path == "/readyz" {
+                            if advance_on_readyz.swap(false, Ordering::SeqCst) {
+                                now.store(1_183, Ordering::SeqCst);
+                            }
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Body::from(Bytes::from_static(b"ok")))
+                                    .expect("ok"),
+                            );
+                        }
+                        if method == "PATCH" && path.ends_with("/status") {
+                            let body_bytes =
+                                req.into_body().collect().await.expect("collect").to_bytes();
+                            let patch_val: Value =
+                                serde_json::from_slice(&body_bytes).expect("patch json");
+                            status_patches.lock().expect("lock").push((path, patch_val));
+                            return Ok::<_, std::convert::Infallible>(json_response(
+                                StatusCode::OK,
+                                &json!({}),
+                            ));
+                        }
+                        if path == "/api/v1/services" {
+                            if advance_on_services_list.swap(false, Ordering::SeqCst) {
+                                now.store(1_183, Ordering::SeqCst);
+                            }
+                            let items = services_list.lock().expect("lock").clone();
+                            return Ok::<_, std::convert::Infallible>(json_response(
+                                StatusCode::OK,
+                                &json!({"apiVersion": "v1", "kind": "List", "items": items}),
+                            ));
+                        }
+                        Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({"apiVersion": "v1", "kind": "List", "items": []}),
+                        ))
+                    }
+                });
+                Ok(kube::Client::new(svc, "default"))
+            })
+        };
+        let clock: ClockFn = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let mut backend = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            scratch_factory,
+            clock,
+        );
+
+        let mark_ready_and_started = |ns: &str, assay_id: &str, backend: &KubeSandboxBackend| {
+            host.lock()
+                .expect("lock")
+                .pods
+                .get_mut(&(ns.to_string(), SCRATCH_APISERVER_POD_NAME.into()))
+                .expect("api")["status"] = json!({
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}]
+            });
+            let _ = backend.poll_sandbox(assay_id).expect("spawn shadow");
+        };
+
+        // Sub-case A: slow /readyz crossing maxSettleTimeoutSeconds (180s) must return TimedOut, not Quiescent.
+        let req_a = sample_request("assay-slow-readyz", sample_seed());
+        let ns_a = req_a.sandbox_namespace.clone();
+        backend.ensure_sandbox(req_a).expect("ensure a");
+        mark_ready_and_started(&ns_a, "assay-slow-readyz", &backend);
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_a.clone(), "shadow-demo-op".into()))
+            .expect("shadow a")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-a", "restartCount": 0, "state": {"running": {}}}]
+        });
+        now.store(1_167, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-slow-readyz")
+                .expect("baseline at 1167"),
+            ShadowPollStatus::Settling { elapsed_secs: 167 }
+        );
+        now.store(1_179, Ordering::SeqCst);
+        advance_on_readyz.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-slow-readyz")
+                .expect("slow readyz past deadline"),
+            ShadowPollStatus::TimedOut { elapsed_secs: 183 }
+        );
+
+        // Sub-case B: slow LIST crossing deadline must return TimedOut and skip status replay PATCHes.
+        now.store(1_000, Ordering::SeqCst);
+        let req_b = sample_request("assay-slow-list", sample_seed());
+        let ns_b = req_b.sandbox_namespace.clone();
+        backend.ensure_sandbox(req_b).expect("ensure b");
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_b.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+            .expect("api b")["status"] = json!({
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+        let _ = backend.poll_sandbox("assay-slow-list").expect("spawn b");
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_b, "shadow-demo-op".into()))
+            .expect("shadow b")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-b", "restartCount": 0, "state": {"running": {}}}]
+        });
+        services_list.lock().expect("lock").push(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "web", "namespace": "apps", "resourceVersion": "1"}
+        }));
+        now.store(1_179, Ordering::SeqCst);
+        advance_on_services_list.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-slow-list")
+                .expect("slow list past deadline"),
+            ShadowPollStatus::TimedOut { elapsed_secs: 183 }
+        );
+        assert!(
+            status_patches.lock().expect("lock").is_empty(),
+            "status replay PATCH must not run after snapshot scan crosses deadline"
+        );
     }
 }
