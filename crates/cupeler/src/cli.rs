@@ -423,45 +423,58 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
         }
         Command::Validate { file } => {
             let content = fs::read_to_string(&file).map_err(|e| CliError::Io(e.to_string()))?;
-            let mut docs = Vec::new();
+            let mut lines = Vec::new();
+            let mut non_empty_count = 0usize;
+            let mut first_err: Option<(usize, CliError)> = None;
             for doc in serde_yaml_ng::Deserializer::from_str(&content) {
+                if first_err.is_some() {
+                    // Already failed on an earlier document; peek just far enough to
+                    // tell single-document files apart from multi-document bundles.
+                    let is_null = serde_yaml_ng::Value::deserialize(doc).is_ok_and(|v| v.is_null());
+                    if !is_null {
+                        non_empty_count += 1;
+                        break;
+                    }
+                    continue;
+                }
                 let raw = serde_yaml_ng::Value::deserialize(doc)
                     .map_err(|e| CliError::Validation(e.to_string()))?;
                 if raw.is_null() {
                     continue;
                 }
-                docs.push(raw);
+                non_empty_count += 1;
+                match validate_cupel_document(raw) {
+                    Ok(cupel) => {
+                        let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
+                        lines.push(format!(
+                            "valid Cupel {name} targeting {}/{}",
+                            cupel.spec.target_ref.kind, cupel.spec.target_ref.name
+                        ));
+                    }
+                    Err(err) => {
+                        first_err = Some((non_empty_count, err));
+                    }
+                }
             }
-            if docs.is_empty() {
+            if let Some((idx, err)) = first_err {
+                return Err(if non_empty_count == 1 {
+                    err
+                } else {
+                    match err {
+                        CliError::Validation(msg) => {
+                            CliError::Validation(format!("document {idx}: {msg}"))
+                        }
+                        other => other,
+                    }
+                });
+            }
+            if lines.is_empty() {
                 return Err(CliError::Validation(
                     "Cupel manifest must contain at least one YAML document".into(),
                 ));
             }
-            let doc_count = docs.len();
-            let mut validated = Vec::with_capacity(doc_count);
-            for (idx, raw) in docs.into_iter().enumerate() {
-                let cupel = validate_cupel_document(raw).map_err(|err| {
-                    if doc_count == 1 {
-                        err
-                    } else {
-                        match err {
-                            CliError::Validation(msg) => {
-                                CliError::Validation(format!("document {}: {msg}", idx + 1))
-                            }
-                            other => other,
-                        }
-                    }
-                })?;
-                validated.push(cupel);
-            }
-            for cupel in validated {
-                let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
-                writeln!(
-                    out,
-                    "valid Cupel {name} targeting {}/{}",
-                    cupel.spec.target_ref.kind, cupel.spec.target_ref.name
-                )
-                .map_err(|e| CliError::Io(e.to_string()))?;
+            for line in lines {
+                writeln!(out, "{line}").map_err(|e| CliError::Io(e.to_string()))?;
             }
             Ok(())
         }

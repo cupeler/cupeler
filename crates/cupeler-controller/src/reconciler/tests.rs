@@ -8081,190 +8081,7 @@ fn finish_interrupted_abort_does_not_misfire_on_later_bounce_on_same_generation(
     // Advance past schedule deadline; Assay 2 writes BouncingTarget (pendingBounce) then
     // bounces pods, and we simulate the post-bounce status write conflicting.
     cluster.inner.now_secs += 300;
-    struct FailSecondStatusCluster {
-        inner: InMemoryCluster,
-        status_writes: usize,
-        fail_on_write: usize,
-    }
-    impl ClusterPort for FailSecondStatusCluster {
-        fn now_secs(&self) -> u64 {
-            self.inner.now_secs()
-        }
-        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
-            self.inner.get_cupel(ns, name)
-        }
-        fn patch_cupel_finalizers(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            finalizers: Vec<String>,
-        ) -> Result<Cupel, PortError> {
-            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
-        }
-        fn update_cupel_status(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            status: CupelStatus,
-        ) -> Result<Cupel, PortError> {
-            self.status_writes += 1;
-            if self.status_writes == self.fail_on_write {
-                return Err(PortError::Conflict(
-                    "simulated post-bounce status conflict".into(),
-                ));
-            }
-            self.inner.update_cupel_status(ns, name, rv, status)
-        }
-        fn inspect_target(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<ControllerTargetInfo, PortError> {
-            self.inner.inspect_target(ns, target_ref)
-        }
-        fn target_workload_status(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<TargetWorkloadStatus, PortError> {
-            self.inner.target_workload_status(ns, target_ref)
-        }
-        fn observation_frames(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-            footprint: &DiscoveredFootprint,
-            since_ts: Option<u64>,
-        ) -> Result<Vec<cupeler_core::quiescence::ObservationFrame>, PortError> {
-            self.inner
-                .observation_frames(ns, target_ref, footprint, since_ts)
-        }
-        fn snapshot_cluster(
-            &self,
-            footprint: &DiscoveredFootprint,
-            target_ns: &str,
-        ) -> Result<ClusterSnapshot, PortError> {
-            self.inner.snapshot_cluster(footprint, target_ns)
-        }
-        fn apply_target_fence(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            fence_plan_json: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner.apply_target_fence(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                fenced_by,
-                fence_plan_json,
-            )
-        }
-        fn mark_target_scrub_completed(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            fenced_by: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner
-                .mark_target_scrub_completed(ns, target_ref, fenced_by)
-        }
-        fn unfence_and_restart_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.unfence_and_restart_target(
-                ns,
-                target_ref,
-                pause_annotation,
-                fenced_by,
-                restart_token,
-            )
-        }
-        fn bounce_target_pods(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner
-                .bounce_target_pods(ns, target_ref, expected, restart_token)
-        }
-        fn circuit_break_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            owner: &str,
-            generation: i64,
-            allow_scale_zero: bool,
-        ) -> Result<(), PortError> {
-            self.inner.circuit_break_target(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                owner,
-                generation,
-                allow_scale_zero,
-            )
-        }
-        fn clear_circuit_breaker(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            expected_owner: &str,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.clear_circuit_breaker(
-                ns,
-                target_ref,
-                pause_annotation,
-                expected_owner,
-                restart_token,
-            )
-        }
-        fn delete_object(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .delete_object(target_ns, target_ref, key, preconditions)
-        }
-        fn strip_object_status(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            rules: &[StatusStripRule],
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, preconditions)
-        }
-    }
-
-    let mut wrapped = FailSecondStatusCluster {
-        inner: cluster.inner,
-        status_writes: 0,
-        fail_on_write: 2, // write 1 = BouncingTarget, write 2 = post-bounce receipt
-    };
+    let mut wrapped = FailOnStatusWriteCluster::new(cluster.inner, 2);
     assert!(
         reconcile_cupel("minkgw-system", "cpl", &mut wrapped, &mut sb).is_err(),
         "post-bounce status write must fail after bounce landed"
@@ -8305,6 +8122,196 @@ fn finish_interrupted_abort_does_not_misfire_on_later_bounce_on_same_generation(
     );
 }
 
+/// Forwarding [`ClusterPort`] test fixture that injects a single transient
+/// `PortError::Conflict` on the `fail_on_write`-th `update_cupel_status` call.
+struct FailOnStatusWriteCluster {
+    inner: InMemoryCluster,
+    status_writes: usize,
+    fail_on_write: usize,
+}
+
+impl FailOnStatusWriteCluster {
+    fn new(inner: InMemoryCluster, fail_on_write: usize) -> Self {
+        Self {
+            inner,
+            status_writes: 0,
+            fail_on_write,
+        }
+    }
+}
+
+impl ClusterPort for FailOnStatusWriteCluster {
+    fn now_secs(&self) -> u64 {
+        self.inner.now_secs()
+    }
+    fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+        self.inner.get_cupel(ns, name)
+    }
+    fn patch_cupel_finalizers(
+        &mut self,
+        ns: &str,
+        name: &str,
+        rv: Option<&str>,
+        finalizers: Vec<String>,
+    ) -> Result<Cupel, PortError> {
+        self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
+    }
+    fn update_cupel_status(
+        &mut self,
+        ns: &str,
+        name: &str,
+        rv: Option<&str>,
+        status: CupelStatus,
+    ) -> Result<Cupel, PortError> {
+        self.status_writes += 1;
+        if self.status_writes == self.fail_on_write {
+            return Err(PortError::Conflict("simulated status conflict".into()));
+        }
+        self.inner.update_cupel_status(ns, name, rv, status)
+    }
+    fn inspect_target(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<ControllerTargetInfo, PortError> {
+        self.inner.inspect_target(ns, target_ref)
+    }
+    fn target_workload_status(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<TargetWorkloadStatus, PortError> {
+        self.inner.target_workload_status(ns, target_ref)
+    }
+    fn observation_frames(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+    ) -> Result<Vec<cupeler_core::quiescence::ObservationFrame>, PortError> {
+        self.inner
+            .observation_frames(ns, target_ref, footprint, since_ts)
+    }
+    fn snapshot_cluster(
+        &self,
+        footprint: &DiscoveredFootprint,
+        target_ns: &str,
+    ) -> Result<ClusterSnapshot, PortError> {
+        self.inner.snapshot_cluster(footprint, target_ns)
+    }
+    fn apply_target_fence(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        fence_plan_json: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.inner.apply_target_fence(
+            ns,
+            target_ref,
+            expected,
+            pause_annotation,
+            fenced_by,
+            fence_plan_json,
+        )
+    }
+    fn mark_target_scrub_completed(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        fenced_by: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.inner
+            .mark_target_scrub_completed(ns, target_ref, fenced_by)
+    }
+    fn unfence_and_restart_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.inner.unfence_and_restart_target(
+            ns,
+            target_ref,
+            pause_annotation,
+            fenced_by,
+            restart_token,
+        )
+    }
+    fn bounce_target_pods(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.inner
+            .bounce_target_pods(ns, target_ref, expected, restart_token)
+    }
+    fn circuit_break_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        pause_annotation: &str,
+        owner: &str,
+        generation: i64,
+        allow_scale_zero: bool,
+    ) -> Result<(), PortError> {
+        self.inner.circuit_break_target(
+            ns,
+            target_ref,
+            expected,
+            pause_annotation,
+            owner,
+            generation,
+            allow_scale_zero,
+        )
+    }
+    fn clear_circuit_breaker(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        expected_owner: &str,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.inner.clear_circuit_breaker(
+            ns,
+            target_ref,
+            pause_annotation,
+            expected_owner,
+            restart_token,
+        )
+    }
+    fn delete_object(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.inner
+            .delete_object(target_ns, target_ref, key, preconditions)
+    }
+    fn strip_object_status(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        key: &ObjectKey,
+        rules: &[StatusStripRule],
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.inner
+            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+    }
+}
+
 #[test]
 fn sibling_fence_after_applied_bounce_conflict_preserves_attempt_and_uid_check_guards_replacement()
 {
@@ -8340,183 +8347,7 @@ fn sibling_fence_after_applied_bounce_conflict_preserves_attempt_and_uid_check_g
 
     // Simulate post-bounce status write conflict (write 1 = BouncingTarget succeeds,
     // bounce_target_pods lands on Deployment gen 1 -> 2, write 2 conflicts).
-    struct FailPostBounceOnce {
-        inner: InMemoryCluster,
-        writes: usize,
-    }
-    impl ClusterPort for FailPostBounceOnce {
-        fn now_secs(&self) -> u64 {
-            self.inner.now_secs()
-        }
-        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
-            self.inner.get_cupel(ns, name)
-        }
-        fn patch_cupel_finalizers(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            finalizers: Vec<String>,
-        ) -> Result<Cupel, PortError> {
-            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
-        }
-        fn update_cupel_status(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            status: CupelStatus,
-        ) -> Result<Cupel, PortError> {
-            self.writes += 1;
-            if self.writes == 2 {
-                return Err(PortError::Conflict("post-bounce status conflict".into()));
-            }
-            self.inner.update_cupel_status(ns, name, rv, status)
-        }
-        fn inspect_target(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<ControllerTargetInfo, PortError> {
-            self.inner.inspect_target(ns, target_ref)
-        }
-        fn target_workload_status(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<TargetWorkloadStatus, PortError> {
-            self.inner.target_workload_status(ns, target_ref)
-        }
-        fn observation_frames(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-            footprint: &DiscoveredFootprint,
-            since_ts: Option<u64>,
-        ) -> Result<Vec<cupeler_core::quiescence::ObservationFrame>, PortError> {
-            self.inner
-                .observation_frames(ns, target_ref, footprint, since_ts)
-        }
-        fn snapshot_cluster(
-            &self,
-            footprint: &DiscoveredFootprint,
-            target_ns: &str,
-        ) -> Result<ClusterSnapshot, PortError> {
-            self.inner.snapshot_cluster(footprint, target_ns)
-        }
-        fn apply_target_fence(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            fence_plan_json: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner.apply_target_fence(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                fenced_by,
-                fence_plan_json,
-            )
-        }
-        fn mark_target_scrub_completed(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            fenced_by: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner
-                .mark_target_scrub_completed(ns, target_ref, fenced_by)
-        }
-        fn unfence_and_restart_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.unfence_and_restart_target(
-                ns,
-                target_ref,
-                pause_annotation,
-                fenced_by,
-                restart_token,
-            )
-        }
-        fn bounce_target_pods(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner
-                .bounce_target_pods(ns, target_ref, expected, restart_token)
-        }
-        fn circuit_break_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            owner: &str,
-            generation: i64,
-            allow_scale_zero: bool,
-        ) -> Result<(), PortError> {
-            self.inner.circuit_break_target(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                owner,
-                generation,
-                allow_scale_zero,
-            )
-        }
-        fn clear_circuit_breaker(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            expected_owner: &str,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.clear_circuit_breaker(
-                ns,
-                target_ref,
-                pause_annotation,
-                expected_owner,
-                restart_token,
-            )
-        }
-        fn delete_object(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .delete_object(target_ns, target_ref, key, preconditions)
-        }
-        fn strip_object_status(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            rules: &[StatusStripRule],
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, preconditions)
-        }
-    }
-
-    let mut wrapped = FailPostBounceOnce { inner, writes: 0 };
+    let mut wrapped = FailOnStatusWriteCluster::new(inner, 2);
     assert!(reconcile_cupel("minkgw-system", "cpl", &mut wrapped, &mut sb).is_err());
     let mut cluster = wrapped.inner;
 
@@ -8622,6 +8453,8 @@ fn sibling_fence_after_applied_bounce_conflict_preserves_attempt_and_uid_check_g
     cpl.status = Some(CupelStatus {
         phase: CupelPhase::Remediating,
         assay_run_counter: 1,
+        remediation_generation: Some(1),
+        remediation_attempts: 1,
         pending_bounce: Some(cupeler_types::PendingBounceStatus {
             assay_id: "copied-token-r1".into(),
             generation: 1,
@@ -8655,10 +8488,117 @@ fn sibling_fence_after_applied_bounce_conflict_preserves_attempt_and_uid_check_g
         .expect("st");
     assert_eq!(
         st_repl.remediation_attempts, 0,
-        "mismatched workload UID must never credit a copied bounce token"
+        "mismatched workload UID must refund reserved bounce and never credit a copied token"
     );
     assert_eq!(st_repl.conditions[0].reason, "WaitingSiblingTargetControl");
     assert!(st_repl.pending_bounce.is_none());
+}
+
+#[test]
+fn sibling_fence_finishing_before_bounce_recovery_keeps_budget_at_generation_four() {
+    let svc_gvr = GvrSelector::core("v1", "services");
+    let svc_key = ObjectKey::namespaced(svc_gvr, "infra", "gw-svc");
+
+    let mut inner = setup_cluster(AssayMode::Remediate);
+    inner.now_secs = 1_000;
+    inner
+        .cupels
+        .get_mut(&("minkgw-system".into(), "cpl".into()))
+        .expect("cpl")
+        .spec
+        .remediation
+        .max_remediation_attempts = 1;
+
+    let mut shadow_missing = ClusterSnapshot::default();
+    shadow_missing.insert(StoredObject::new(
+        svc_key,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "gw-svc", "namespace": "infra"},
+            "spec": {"type": "ClusterIP"}
+        }),
+    ));
+    let mut sb = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(shadow_missing)),
+        ..Default::default()
+    };
+
+    reconcile_cupel("minkgw-system", "cpl", &mut inner, &mut sb).expect("fin");
+
+    // Cupel A writes BouncingTarget (reserving attempt 1), bounces Deployment gen 1 -> 2,
+    // and hits a status-write conflict on the post-bounce commit.
+    let mut wrapped = FailOnStatusWriteCluster::new(inner, 2);
+    assert!(reconcile_cupel("minkgw-system", "cpl", &mut wrapped, &mut sb).is_err());
+    let mut cluster = wrapped.inner;
+
+    // Sibling B fences (gen 2 -> 3) AND unfences (gen 3 -> 4, overwriting Cupel A's
+    // RESTARTED_GEN_ANNOTATION) completely BEFORE Cupel A polls again.
+    let target_ref = sample_cupel(AssayMode::Remediate).spec.target_ref;
+    let w_pre_fence = cluster
+        .target_workload_status("minkgw-system", &target_ref)
+        .expect("w");
+    assert_eq!(w_pre_fence.generation, 2);
+    cluster
+        .apply_target_fence(
+            "minkgw-system",
+            &target_ref,
+            &TargetExpectedRevision::from_status(&w_pre_fence),
+            DEFAULT_PAUSE_ANNOTATION,
+            Some("minkgw-system/sibling"),
+            Some("{\"assayId\":\"sib-1\",\"generation\":1,\"fencedAtSecs\":1000,\"actions\":[]}"),
+        )
+        .expect("sibling fence");
+    cluster
+        .unfence_and_restart_target(
+            "minkgw-system",
+            &target_ref,
+            DEFAULT_PAUSE_ANNOTATION,
+            Some("minkgw-system/sibling"),
+            "sibling-resume-1",
+        )
+        .expect("sibling unfence");
+    assert_eq!(
+        cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation,
+        4
+    );
+
+    // Cupel A recovers: same Deployment UID, generation advanced past pending.target_generation
+    // with sibling's token. Must clear pendingBounce while KEEPING attempt 1 reserved.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("deferred recovery"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    let st_wait = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_wait.conditions[0].reason, "WaitingSiblingTargetControl");
+    assert!(st_wait.pending_bounce.is_none());
+    assert_eq!(st_wait.remediation_attempts, 1);
+
+    // 30s later, Cupel A reassesses: drift still present, but maxRemediationAttempts = 1
+    // is already exhausted -> must report Diverged WITHOUT bouncing to generation 5!
+    cluster.now_secs += 30;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("reassess"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    assert_eq!(
+        cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation,
+        4,
+        "Deployment must stay at generation 4 instead of bouncing past maxRemediationAttempts"
+    );
+    let st_final = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_final.phase, CupelPhase::Diverged);
+    assert_eq!(st_final.remediation_attempts, 1);
 }
 
 #[test]
@@ -8697,186 +8637,7 @@ fn orphan_sandbox_status_before_teardown_preserves_monotonic_run_seq_and_quiet_w
 
     // Inject a transient status-write conflict on WaitingTargetRollout: the orphan
     // sandbox MUST NOT be torn down before status persists `assay_run_counter = 1`.
-    struct FailFirstStatusCluster {
-        inner: InMemoryCluster,
-        fail_next_status: bool,
-    }
-    impl ClusterPort for FailFirstStatusCluster {
-        fn now_secs(&self) -> u64 {
-            self.inner.now_secs()
-        }
-        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
-            self.inner.get_cupel(ns, name)
-        }
-        fn patch_cupel_finalizers(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            finalizers: Vec<String>,
-        ) -> Result<Cupel, PortError> {
-            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
-        }
-        fn update_cupel_status(
-            &mut self,
-            ns: &str,
-            name: &str,
-            rv: Option<&str>,
-            status: CupelStatus,
-        ) -> Result<Cupel, PortError> {
-            if self.fail_next_status {
-                self.fail_next_status = false;
-                return Err(PortError::Conflict("simulated status conflict".into()));
-            }
-            self.inner.update_cupel_status(ns, name, rv, status)
-        }
-        fn inspect_target(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<ControllerTargetInfo, PortError> {
-            self.inner.inspect_target(ns, target_ref)
-        }
-        fn target_workload_status(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-        ) -> Result<TargetWorkloadStatus, PortError> {
-            self.inner.target_workload_status(ns, target_ref)
-        }
-        fn observation_frames(
-            &self,
-            ns: &str,
-            target_ref: &TargetRef,
-            footprint: &DiscoveredFootprint,
-            since_ts: Option<u64>,
-        ) -> Result<Vec<cupeler_core::quiescence::ObservationFrame>, PortError> {
-            self.inner
-                .observation_frames(ns, target_ref, footprint, since_ts)
-        }
-        fn snapshot_cluster(
-            &self,
-            footprint: &DiscoveredFootprint,
-            target_ns: &str,
-        ) -> Result<ClusterSnapshot, PortError> {
-            self.inner.snapshot_cluster(footprint, target_ns)
-        }
-        fn apply_target_fence(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            fence_plan_json: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner.apply_target_fence(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                fenced_by,
-                fence_plan_json,
-            )
-        }
-        fn mark_target_scrub_completed(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            fenced_by: Option<&str>,
-        ) -> Result<(), PortError> {
-            self.inner
-                .mark_target_scrub_completed(ns, target_ref, fenced_by)
-        }
-        fn unfence_and_restart_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            fenced_by: Option<&str>,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.unfence_and_restart_target(
-                ns,
-                target_ref,
-                pause_annotation,
-                fenced_by,
-                restart_token,
-            )
-        }
-        fn bounce_target_pods(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner
-                .bounce_target_pods(ns, target_ref, expected, restart_token)
-        }
-        fn circuit_break_target(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            expected: &TargetExpectedRevision,
-            pause_annotation: &str,
-            owner: &str,
-            generation: i64,
-            allow_scale_zero: bool,
-        ) -> Result<(), PortError> {
-            self.inner.circuit_break_target(
-                ns,
-                target_ref,
-                expected,
-                pause_annotation,
-                owner,
-                generation,
-                allow_scale_zero,
-            )
-        }
-        fn clear_circuit_breaker(
-            &mut self,
-            ns: &str,
-            target_ref: &TargetRef,
-            pause_annotation: &str,
-            expected_owner: &str,
-            restart_token: &str,
-        ) -> Result<(), PortError> {
-            self.inner.clear_circuit_breaker(
-                ns,
-                target_ref,
-                pause_annotation,
-                expected_owner,
-                restart_token,
-            )
-        }
-        fn delete_object(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .delete_object(target_ns, target_ref, key, preconditions)
-        }
-        fn strip_object_status(
-            &mut self,
-            target_ns: &str,
-            target_ref: &TargetRef,
-            key: &ObjectKey,
-            rules: &[StatusStripRule],
-            preconditions: &ObjectPreconditions,
-        ) -> Result<(), PortError> {
-            self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, preconditions)
-        }
-    }
-
-    let mut cluster = FailFirstStatusCluster {
-        inner: base_cluster,
-        fail_next_status: true,
-    };
+    let mut cluster = FailOnStatusWriteCluster::new(base_cluster, 1);
     assert!(matches!(
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb),
         Err(PortError::Conflict(_))

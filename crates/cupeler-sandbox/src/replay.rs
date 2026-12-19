@@ -5,7 +5,7 @@
 //! the matching environment-owned `.status` fragment captured from prod so
 //! status-dependent reconcilers can finish converging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cupeler_core::canonical::{canonicalize_status, canonicalize_status_in_conditions};
 use cupeler_core::snapshot::ClusterSnapshot;
@@ -21,56 +21,112 @@ pub struct StatusReplayPatch {
     pub status_fragment: Value,
 }
 
-fn list_map_key_match(field: Option<&str>, existing: &Value, item: &Value) -> bool {
+fn lookup_configured_slice_keys<'a>(
+    slice_keys: &'a BTreeMap<Vec<String>, BTreeSet<String>>,
+    path: &[&str],
+) -> Option<&'a BTreeSet<String>> {
+    slice_keys
+        .iter()
+        .find(|(k, fields)| {
+            !fields.is_empty()
+                && k.len() == path.len()
+                && k.iter().zip(path.iter()).all(|(a, b)| a.as_str() == *b)
+        })
+        .map(|(_, fields)| fields)
+}
+
+fn configured_slice_key_match(
+    configured_keys: &BTreeSet<String>,
+    eo: &Map<String, Value>,
+    io: &Map<String, Value>,
+) -> bool {
+    if !configured_keys
+        .iter()
+        .all(|k| eo.get(k).is_some() && eo.get(k) == io.get(k))
+    {
+        return false;
+    }
+    // Preserve distinct sub-entries under the same owner (for example multiple
+    // parentRefs or multiple check/condition types per controllerName).
+    for secondary in ["parentRef", "type", "name"] {
+        if configured_keys.contains(secondary) {
+            continue;
+        }
+        if (eo.contains_key(secondary) || io.contains_key(secondary))
+            && eo.get(secondary) != io.get(secondary)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn configured_keys_unique_in_slice(configured_keys: &BTreeSet<String>, items: &[Value]) -> bool {
+    for (idx, a) in items.iter().enumerate() {
+        let Some(ao) = a.as_object() else {
+            continue;
+        };
+        for b in &items[idx + 1..] {
+            let Some(bo) = b.as_object() else {
+                continue;
+            };
+            if configured_slice_key_match(configured_keys, ao, bo) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn well_known_list_map_key_match(field: Option<&str>, existing: &Value, item: &Value) -> bool {
     let (Some(eo), Some(io)) = (existing.as_object(), item.as_object()) else {
         return false;
     };
-    if field == Some("conditions")
-        || (eo.contains_key("type")
-            && io.contains_key("type")
-            && eo.contains_key("status")
-            && io.contains_key("status"))
-    {
-        return eo.get("type").is_some() && eo.get("type") == io.get("type");
-    }
-    if field == Some("parents")
-        || (eo.contains_key("controllerName") && io.contains_key("controllerName"))
-    {
-        if eo.get("controllerName") != io.get("controllerName") {
-            return false;
+    match field {
+        Some("conditions") => {
+            if (eo.contains_key("controllerName") || io.contains_key("controllerName"))
+                && eo.get("controllerName") != io.get("controllerName")
+            {
+                return false;
+            }
+            eo.get("type").is_some() && eo.get("type") == io.get("type")
         }
-        return match (eo.get("parentRef"), io.get("parentRef")) {
-            (Some(ep), Some(ip)) => ep == ip,
-            (None, None) => true,
-            _ => false,
-        };
-    }
-    if let (Some(et), Some(it)) = (eo.get("type"), io.get("type")) {
-        if let (Some(ev), Some(iv)) = (eo.get("value"), io.get("value")) {
-            return et == it && ev == iv;
+        Some("parents") => {
+            eo.get("controllerName").is_some()
+                && eo.get("controllerName") == io.get("controllerName")
+                && eo.get("parentRef") == io.get("parentRef")
         }
-        if let (Some(ea), Some(ia)) = (eo.get("address"), io.get("address")) {
-            return et == it && ea == ia;
+        Some("addresses") => {
+            let Some(et) = eo.get("type") else {
+                return false;
+            };
+            let Some(it) = io.get("type") else {
+                return false;
+            };
+            if et != it {
+                return false;
+            }
+            if let (Some(ev), Some(iv)) = (eo.get("value"), io.get("value")) {
+                return ev == iv;
+            }
+            if let (Some(ea), Some(ia)) = (eo.get("address"), io.get("address")) {
+                return ea == ia;
+            }
+            false
         }
-        if !eo.contains_key("value")
-            && !io.contains_key("value")
-            && !eo.contains_key("address")
-            && !io.contains_key("address")
-        {
-            return et == it;
+        Some("ingress") => {
+            if eo.contains_key("ip") || io.contains_key("ip") {
+                return eo.get("ip").is_some() && eo.get("ip") == io.get("ip");
+            }
+            if eo.contains_key("hostname") || io.contains_key("hostname") {
+                return eo.get("hostname").is_some() && eo.get("hostname") == io.get("hostname");
+            }
+            false
         }
-        return false;
+        // Unknown/custom list without configured slice identity: avoid overwriting
+        // entries on a guessed key so separate owners' entries are never clobbered.
+        _ => false,
     }
-    if let (Some(en), Some(in_)) = (eo.get("name"), io.get("name")) {
-        return en == in_;
-    }
-    if let (Some(eip), Some(iip)) = (eo.get("ip"), io.get("ip")) {
-        return eip == iip;
-    }
-    if let (Some(eh), Some(ih)) = (eo.get("hostname"), io.get("hostname")) {
-        return eh == ih;
-    }
-    false
 }
 
 fn contains_fragment_canon(existing: &Value, fragment: &Value) -> bool {
@@ -98,22 +154,43 @@ fn contains_fragment_in_field(existing: &Value, fragment: &Value, field: Option<
     contains_fragment_canon(&e_canon, &f_canon)
 }
 
-fn deep_merge_field(dst: &mut Value, src: &Value, field: Option<&str>) {
+fn deep_merge_field<'a>(
+    dst: &mut Value,
+    src: &'a Value,
+    path: &mut Vec<&'a str>,
+    slice_keys: &BTreeMap<Vec<String>, BTreeSet<String>>,
+) {
     match (dst, src) {
         (Value::Object(d), Value::Object(s)) => {
             for (k, v) in s {
+                path.push(k.as_str());
                 deep_merge_field(
                     d.entry(k.clone()).or_insert(Value::Null),
                     v,
-                    Some(k.as_str()),
+                    path,
+                    slice_keys,
                 );
+                path.pop();
             }
         }
         (Value::Array(d), Value::Array(s)) => {
+            let field = path.last().copied();
+            let configured = lookup_configured_slice_keys(slice_keys, path)
+                .filter(|keys| configured_keys_unique_in_slice(keys, s));
             for item in s {
-                if let Some(existing) = d.iter_mut().find(|ex| list_map_key_match(field, ex, item))
-                {
-                    deep_merge_field(existing, item, None);
+                let matched = if let Some(keys) = configured {
+                    d.iter_mut().find(|ex| {
+                        let (Some(eo), Some(io)) = (ex.as_object(), item.as_object()) else {
+                            return false;
+                        };
+                        configured_slice_key_match(keys, eo, io)
+                    })
+                } else {
+                    d.iter_mut()
+                        .find(|ex| well_known_list_map_key_match(field, ex, item))
+                };
+                if let Some(existing) = matched {
+                    deep_merge_field(existing, item, path, slice_keys);
                 } else if !d
                     .iter()
                     .any(|existing| contains_fragment_in_field(existing, item, field))
@@ -126,15 +203,28 @@ fn deep_merge_field(dst: &mut Value, src: &Value, field: Option<&str>) {
     }
 }
 
-/// Deep-merges `fragment` into `target["status"]`.
-pub fn apply_status_replay(target: &mut Value, fragment: &Value) {
+/// Deep-merges `fragment` into `target["status"]`, using `slice_keys` (configured
+/// `SharedSliceByField` identity fields keyed by status-relative slice path) to
+/// match shared-slice entries without overwriting separate owners.
+pub fn apply_status_replay_with_slice_keys(
+    target: &mut Value,
+    fragment: &Value,
+    slice_keys: &BTreeMap<Vec<String>, BTreeSet<String>>,
+) {
     let Some(obj) = target.as_object_mut() else {
         return;
     };
     let status = obj
         .entry("status".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    deep_merge_field(status, fragment, None);
+    let mut path = Vec::new();
+    deep_merge_field(status, fragment, &mut path, slice_keys);
+}
+
+/// Deep-merges `fragment` into `target["status"]`.
+pub fn apply_status_replay(target: &mut Value, fragment: &Value) {
+    let empty = BTreeMap::new();
+    apply_status_replay_with_slice_keys(target, fragment, &empty);
 }
 
 /// Computes `/status` replay patches for scratch objects whose saved
@@ -309,5 +399,129 @@ mod tests {
             compute_status_replays(&scratch, &replay_map).is_empty(),
             "condition timestamp drift must not trigger repeated status replay patches"
         );
+    }
+
+    #[test]
+    fn custom_shared_status_slice_preserves_separate_owners_and_converges_without_second_patch() {
+        let cr_key = ObjectKey::namespaced(
+            GvrSelector::new("example.io", "v1", "widgets"),
+            "apps",
+            "w1",
+        );
+        let replay_map = BTreeMap::from([(
+            cr_key.clone(),
+            json!({
+                "checks": [
+                    {"controllerName": "b", "type": "Ready", "status": "True"},
+                    {"controllerName": "c", "type": "Ready", "status": "True"}
+                ]
+            }),
+        )]);
+
+        // Case 1: Standalone apply_status_replay (no configured slice identity) must NOT
+        // treat custom `status.checks` as a type-only conditions list and clobber a/b.
+        let mut scratch = ClusterSnapshot::default();
+        scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [{"controllerName": "a", "type": "Ready", "status": "True"}]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&scratch, &replay_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay(&mut obj.raw, &patches[0].status_fragment);
+        scratch.insert(obj);
+
+        let checks = scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        let owners: BTreeSet<&str> = checks
+            .iter()
+            .filter_map(|e| e.get("controllerName").and_then(Value::as_str))
+            .collect();
+        assert_eq!(owners, BTreeSet::from(["a", "b", "c"]));
+        assert_eq!(checks.len(), 3);
+        assert!(
+            compute_status_replays(&scratch, &replay_map).is_empty(),
+            "all replayed owners must survive so no second patch is emitted"
+        );
+
+        // Case 2: Configured SharedSliceByField identity key upserts matching owner `b`
+        // in place (False -> True) while retaining `a` and `c` and emitting no second patch.
+        let slice_keys = BTreeMap::from([(
+            vec!["checks".to_string()],
+            BTreeSet::from(["controllerName".to_string()]),
+        )]);
+        let mut configured_scratch = ClusterSnapshot::default();
+        configured_scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [
+                        {"controllerName": "a", "type": "Ready", "status": "True"},
+                        {"controllerName": "b", "type": "Ready", "status": "False"}
+                    ]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&configured_scratch, &replay_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = configured_scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay_with_slice_keys(&mut obj.raw, &patches[0].status_fragment, &slice_keys);
+        configured_scratch.insert(obj);
+
+        let checks = configured_scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        assert_eq!(checks.len(), 3);
+        let b_entry = checks
+            .iter()
+            .find(|e| e["controllerName"] == "b")
+            .expect("b entry");
+        assert_eq!(b_entry["status"], "True");
+        assert!(compute_status_replays(&configured_scratch, &replay_map).is_empty());
+
+        // Case 3: One-to-many items sharing the same owner key without secondary type/name
+        // must not overwrite each other when replayed together.
+        let multi_map = BTreeMap::from([(
+            cr_key.clone(),
+            json!({
+                "checks": [
+                    {"controllerName": "b", "probe": "dns", "ok": true},
+                    {"controllerName": "b", "probe": "tls", "ok": true}
+                ]
+            }),
+        )]);
+        let mut multi_scratch = ClusterSnapshot::default();
+        multi_scratch.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps"},
+                "status": {
+                    "checks": [{"controllerName": "a", "probe": "dns", "ok": true}]
+                }
+            }),
+        ));
+        let patches = compute_status_replays(&multi_scratch, &multi_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = multi_scratch.get(&cr_key).expect("cr").clone();
+        apply_status_replay_with_slice_keys(&mut obj.raw, &patches[0].status_fragment, &slice_keys);
+        multi_scratch.insert(obj);
+        let checks = multi_scratch.get(&cr_key).expect("cr").raw["status"]["checks"]
+            .as_array()
+            .expect("checks");
+        assert_eq!(checks.len(), 3);
+        assert!(compute_status_replays(&multi_scratch, &multi_map).is_empty());
     }
 }

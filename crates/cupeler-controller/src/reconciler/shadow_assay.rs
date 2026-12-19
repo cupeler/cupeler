@@ -469,6 +469,7 @@ fn finish_quiescent_assay(
                         rv: updated.metadata.resource_version.as_deref(),
                         has_wildcard_rbac: data.footprint.has_wildcard_rbac,
                         has_unversioned_crd: data.footprint.has_unversioned_custom_resources,
+                        remediation_attempts_override: None,
                         detail: msg,
                     },
                     cluster,
@@ -515,7 +516,7 @@ fn finish_quiescent_assay(
             .pending_bounce(Some(pending))
             .last_remediation_at(None)
             .remediation_generation(Some(ctx.generation))
-            .remediation_attempts(attempts_for_gen)
+            .remediation_attempts(next_attempts)
             .wildcard_rbac(data.footprint.has_wildcard_rbac)
             .unversioned_crd(data.footprint.has_unversioned_custom_resources)
             .ready(
@@ -538,6 +539,7 @@ fn finish_quiescent_assay(
                 let mut conflict_summary = summary;
                 conflict_summary.message =
                     Some(format!("target workload changed before pod bounce: {msg}"));
+                let refunded_gen = (attempts_for_gen > 0).then_some(ctx.generation);
                 return wait_sibling_target_control(
                     ctx,
                     TargetControlConflict {
@@ -546,6 +548,7 @@ fn finish_quiescent_assay(
                         rv: post_bounce_rv.as_deref(),
                         has_wildcard_rbac: data.footprint.has_wildcard_rbac,
                         has_unversioned_crd: data.footprint.has_unversioned_custom_resources,
+                        remediation_attempts_override: Some((refunded_gen, attempts_for_gen)),
                         detail: msg,
                     },
                     cluster,

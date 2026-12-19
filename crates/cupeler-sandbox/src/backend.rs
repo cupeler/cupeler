@@ -222,14 +222,24 @@ impl InMemorySandboxBackend {
 fn apply_external_replays(
     snapshot: &mut ClusterSnapshot,
     replay_map: &BTreeMap<cupeler_types::ObjectKey, Value>,
+    slice_keys_map: &BTreeMap<
+        cupeler_types::ObjectKey,
+        BTreeMap<Vec<String>, std::collections::BTreeSet<String>>,
+    >,
 ) {
     if replay_map.is_empty() {
         return;
     }
     let patches = crate::replay::compute_status_replays(snapshot, replay_map);
+    let empty_keys = BTreeMap::new();
     for patch in patches {
         if let Some(obj) = snapshot.objects.get_mut(&patch.key) {
-            crate::replay::apply_status_replay(&mut obj.raw, &patch.status_fragment);
+            let slice_keys = slice_keys_map.get(&patch.key).unwrap_or(&empty_keys);
+            crate::replay::apply_status_replay_with_slice_keys(
+                &mut obj.raw,
+                &patch.status_fragment,
+                slice_keys,
+            );
         }
     }
 }
@@ -264,7 +274,11 @@ impl SandboxBackend for InMemorySandboxBackend {
         if self.replay_external_status
             && let ShadowPollStatus::Quiescent(ref mut snap) = target_status
         {
-            apply_external_replays(snap, &boot_seed.external_status_replay_map);
+            apply_external_replays(
+                snap,
+                &boot_seed.external_status_replay_map,
+                &boot_seed.external_status_slice_keys,
+            );
         }
         self.total_provisioned = self.total_provisioned.saturating_add(1);
         self.entries.insert(

@@ -33,6 +33,10 @@ pub struct SanitizedSeed {
     pub recovery_evidence_keys: BTreeSet<ObjectKey>,
     /// Environment-owned `.status` fragments captured from prod before stripping.
     pub external_status_replay_map: BTreeMap<ObjectKey, Value>,
+    /// Configured `SharedSliceByField` identity field names per status-relative
+    /// slice path for objects in `external_status_replay_map` (e.g., `["checks"] -> {"controllerName"}`),
+    /// so status replay preserves separate owners and upserts only matching identities.
+    pub external_status_slice_keys: BTreeMap<ObjectKey, BTreeMap<Vec<String>, BTreeSet<String>>>,
     /// Non-status JSON field paths owned by the target operator on surviving
     /// co-managed objects (stripped before seeding so clean-start reproduction
     /// can be verified without misclassifying built-in controller objects as children).
@@ -88,6 +92,22 @@ impl SanitizedSeed {
             hasher.write_object_key(key);
             let canon = canonicalize_status(status, &[]);
             hasher.write_json(&canon);
+        }
+
+        hasher.write_usize(self.external_status_slice_keys.len());
+        for (key, slices) in &self.external_status_slice_keys {
+            hasher.write_object_key(key);
+            hasher.write_usize(slices.len());
+            for (path, fields) in slices {
+                hasher.write_usize(path.len());
+                for seg in path {
+                    hasher.write_str(seg);
+                }
+                hasher.write_usize(fields.len());
+                for field in fields {
+                    hasher.write_str(field);
+                }
+            }
         }
 
         hash_key_set(&mut hasher, &self.stripped_children);
@@ -493,6 +513,29 @@ pub fn sanitize_snapshot(
     let status_ownership = StatusOwnership::new(spec, footprint);
     let external_status_replay_map =
         capture_external_status(prod, spec, &status_ownership, footprint);
+    let mut external_status_slice_keys: BTreeMap<
+        ObjectKey,
+        BTreeMap<Vec<String>, BTreeSet<String>>,
+    > = BTreeMap::new();
+    for key in external_status_replay_map.keys() {
+        let mut slices: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+        for rule in &spec.status_strip {
+            if rule.gvr == key.gvr
+                && rule.kind == StatusStripKind::SharedSliceByField
+                && rule.slice_path.first().map(String::as_str) == Some("status")
+                && rule.slice_path.len() >= 2
+                && let Some(field) = rule.field.as_deref().filter(|f| !f.trim().is_empty())
+            {
+                slices
+                    .entry(rule.slice_path[1..].to_vec())
+                    .or_default()
+                    .insert(field.to_string());
+            }
+        }
+        if !slices.is_empty() {
+            external_status_slice_keys.insert(key.clone(), slices);
+        }
+    }
     let (all_input_uids, root_input_uids) = collect_input_uid_sets(
         prod,
         footprint,
@@ -511,6 +554,7 @@ pub fn sanitize_snapshot(
 
     let mut seed = SanitizedSeed {
         external_status_replay_map,
+        external_status_slice_keys,
         ..SanitizedSeed::default()
     };
 

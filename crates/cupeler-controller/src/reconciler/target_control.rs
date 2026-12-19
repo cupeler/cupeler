@@ -142,6 +142,7 @@ pub(super) struct TargetControlConflict<'a> {
     pub(super) rv: Option<&'a str>,
     pub(super) has_wildcard_rbac: bool,
     pub(super) has_unversioned_crd: bool,
+    pub(super) remediation_attempts_override: Option<(Option<i64>, u32)>,
     pub(super) detail: String,
 }
 
@@ -171,6 +172,11 @@ pub(super) fn wait_sibling_target_control(
         );
     if let Some(run_seq) = conflict.run_seq {
         builder = builder.run_seq(run_seq);
+    }
+    if let Some((rem_gen, rem_attempts)) = conflict.remediation_attempts_override {
+        builder = builder
+            .remediation_generation(rem_gen)
+            .remediation_attempts(rem_attempts);
     }
     commit_and_teardown(
         ctx,
@@ -554,7 +560,7 @@ pub(super) fn reconcile_pending_bounce(
 
     // Bounce token has NOT landed on the expected Deployment UID yet.
     if ctx.cupel.spec.mode != AssayMode::Remediate || pending.generation != ctx.generation {
-        let status = ctx
+        let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .target_lock(None)
             .pending_bounce(None)
@@ -563,12 +569,25 @@ pub(super) fn reconcile_pending_bounce(
                 "False",
                 "BounceCancelled",
                 "cancelled obsolete pending pod bounce after Cupel mode or generation change",
-            )
-            .build();
+            );
+        if pending.generation != ctx.generation {
+            builder = builder.remediation_generation(None).remediation_attempts(0);
+        } else if target_st.uid != pending.target_uid
+            || target_st.generation == pending.target_generation
+        {
+            let refunded = pending.attempt_number.saturating_sub(1);
+            builder = builder
+                .remediation_generation((refunded > 0).then_some(ctx.generation))
+                .remediation_attempts(refunded);
+        } else {
+            builder = builder
+                .remediation_generation(Some(ctx.generation))
+                .remediation_attempts(ctx.prev_rem_attempts.max(pending.attempt_number));
+        }
         return commit_and_teardown(
             ctx,
             ctx.rv,
-            status,
+            builder.build(),
             ReconcileOutcome::RequeueImmediate,
             cluster,
             sandboxes,
@@ -592,6 +611,35 @@ pub(super) fn reconcile_pending_bounce(
         || target_st.generation != pending.target_generation
         || !target_st.is_rollout_progressed()
     {
+        // - Replacement Deployment UID (`uid != pending.target_uid`) or unchanged
+        //   generation (`generation == pending.target_generation`): provably did NOT
+        //   bounce this workload instance -> refund the reserved attempt.
+        // - Same Deployment UID with a changed generation and overwritten token:
+        //   ambiguous (our bounce may have landed before a sibling fenced/unfenced
+        //   and replaced the restart token) -> keep the attempt reserved so
+        //   `maxRemediationAttempts` is never exceeded.
+        let (rem_override, detail) = if target_st.uid != pending.target_uid {
+            let refunded = pending.attempt_number.saturating_sub(1);
+            (
+                Some(((refunded > 0).then_some(ctx.generation), refunded)),
+                "target workload UID changed before pending bounce applied".to_string(),
+            )
+        } else if target_st.generation != pending.target_generation {
+            (
+                Some((
+                    Some(ctx.generation),
+                    ctx.prev_rem_attempts.max(pending.attempt_number),
+                )),
+                "target workload generation advanced with a different restart token before pending bounce confirmation; keeping attempt reserved".to_string(),
+            )
+        } else {
+            let refunded = pending.attempt_number.saturating_sub(1);
+            (
+                Some(((refunded > 0).then_some(ctx.generation), refunded)),
+                "target workload rollout still progressing before pending bounce applied"
+                    .to_string(),
+            )
+        };
         return wait_sibling_target_control(
             ctx,
             TargetControlConflict {
@@ -600,7 +648,8 @@ pub(super) fn reconcile_pending_bounce(
                 rv: ctx.rv,
                 has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
                 has_unversioned_crd: ctx.prev_has_unversioned_crd,
-                detail: "target workload UID, generation, or rollout changed before pending bounce applied".into(),
+                remediation_attempts_override: rem_override,
+                detail,
             },
             cluster,
             sandboxes,
@@ -646,20 +695,27 @@ pub(super) fn reconcile_pending_bounce(
             )
             .map(Some)
         }
-        Err(PortError::Conflict(msg)) => wait_sibling_target_control(
-            ctx,
-            TargetControlConflict {
-                run_seq: None,
-                summary,
-                rv: ctx.rv,
-                has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
-                has_unversioned_crd: ctx.prev_has_unversioned_crd,
-                detail: msg,
-            },
-            cluster,
-            sandboxes,
-        )
-        .map(Some),
+        Err(PortError::Conflict(msg)) => {
+            let refunded = pending.attempt_number.saturating_sub(1);
+            wait_sibling_target_control(
+                ctx,
+                TargetControlConflict {
+                    run_seq: None,
+                    summary,
+                    rv: ctx.rv,
+                    has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
+                    has_unversioned_crd: ctx.prev_has_unversioned_crd,
+                    remediation_attempts_override: Some((
+                        (refunded > 0).then_some(ctx.generation),
+                        refunded,
+                    )),
+                    detail: msg,
+                },
+                cluster,
+                sandboxes,
+            )
+            .map(Some)
+        }
         Err(err) => Err(err),
     }
 }
@@ -1050,6 +1106,7 @@ pub(super) fn handle_oscillation(
                                 rv: next_rv.as_deref(),
                                 has_wildcard_rbac,
                                 has_unversioned_crd,
+                                remediation_attempts_override: None,
                                 detail: msg,
                             },
                             cluster,
