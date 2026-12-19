@@ -36,8 +36,9 @@ use shadow_assay::{
 pub use status::build_assay_id;
 use status::{ReconcileCtx, next_schedule_deadline, periodic, shadow_poll_interval_secs};
 use target_control::{
-    drive_active_fence, finalize_cupel, handle_circuit_breaker, handle_oscillation,
-    lock_matches_spec, release_lock_and_spec_target, release_target_effects,
+    drive_active_fence, finalize_cupel, finish_interrupted_abort, handle_circuit_breaker,
+    handle_oscillation, lock_matches_spec, reconcile_pending_bounce, release_lock_and_spec_target,
+    release_target_effects,
 };
 
 /// Finalizer placed on every `Cupel` to guarantee sandbox and fence cleanup.
@@ -135,6 +136,7 @@ fn target_not_found_outcome(
         .remediation_generation(None)
         .remediation_attempts(0)
         .last_remediation_assay_id(None)
+        .last_remediation_outcome(None)
         .wildcard_rbac(false)
         .unversioned_crd(false)
         .ready(
@@ -179,6 +181,7 @@ fn inspect_and_discover(
             .remediation_generation(None)
             .remediation_attempts(0)
             .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
             .wildcard_rbac(false)
             .unversioned_crd(false)
             .ready("False", "UnauthorizedDiscoveryPolicy", errs.join("; "))
@@ -211,6 +214,7 @@ fn inspect_and_discover(
             .remediation_generation(None)
             .remediation_attempts(0)
             .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
             .wildcard_rbac(footprint.has_wildcard_rbac)
             .unversioned_crd(footprint.has_unversioned_custom_resources)
             .ready(
@@ -277,6 +281,7 @@ pub fn reconcile_cupel(
             .remediation_generation(None)
             .remediation_attempts(0)
             .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
             .wildcard_rbac(false)
             .unversioned_crd(false)
             .ready("False", "InvalidSpec", errs.join("; "))
@@ -317,6 +322,11 @@ pub fn reconcile_cupel(
 
     // 5. Drive own active fence before handling any external breaker latch.
     if let Some(outcome) = drive_active_fence(&ctx, &target_st, cluster, sandboxes)? {
+        return Ok(outcome);
+    }
+
+    // 5b. Finalize an aborted scrub whose target unfence already landed before a restart/conflict.
+    if let Some(outcome) = finish_interrupted_abort(&ctx, cluster, sandboxes)? {
         return Ok(outcome);
     }
 
@@ -363,6 +373,12 @@ pub fn reconcile_cupel(
     }
     ctx.lock_verified_absent = true;
 
+    // 6c. Reconcile any write-ahead pending BounceTargetPods intent before polling
+    //     or invalidating an active assay (since our own bounce bumps target generation).
+    if let Some(outcome) = reconcile_pending_bounce(&ctx, &target_st, cluster, sandboxes)? {
+        return Ok(outcome);
+    }
+
     // 7. Terminal state idempotency while waiting for periodic re-assay deadline.
     let active_sandboxes = sandboxes.active_sandboxes(ns, name);
     if !target_changed
@@ -392,8 +408,9 @@ pub fn reconcile_cupel(
 
     // 9. Post-remediation rollout readiness + fresh prod quiet period enforcement.
     //    Refresh `last_remediation_at_secs` until rollout AND old-pod termination
-    //    complete so `prodQuietPeriodSeconds` is never consumed while pods are still
-    //    pulling images, starting, or draining old leader-Lease holders.
+    //    complete, and start the full `prodQuietPeriodSeconds` window on the first
+    //    observed complete rollout (entering `WaitingPostRemediationQuiet`) even if
+    //    the rollout finished between polls without observing `WaitingTargetRollout`.
     if !target_st.is_rollout_complete() {
         let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
@@ -412,12 +429,10 @@ pub fn reconcile_cupel(
         ));
     }
     if let Some(rem_ts) = ctx.prev_last_rem_at {
-        // When transitioning out of WaitingTargetRollout, start the full post-remediation
-        // quiet window from the moment rollout completion is first observed.
-        let effective_rem_ts = if ctx.prev_ready_reason() == Some("WaitingTargetRollout") {
-            now
-        } else {
+        let effective_rem_ts = if ctx.prev_ready_reason() == Some("WaitingPostRemediationQuiet") {
             rem_ts
+        } else {
+            now
         };
         let quiet_due = effective_rem_ts.saturating_add(cupel.spec.prod_quiet_period_seconds);
         if now < quiet_due {

@@ -103,15 +103,10 @@ impl ControllerTargetInfo {
     }
 
     /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
-    /// deleting `key`.
+    /// named `DELETE` of `key` (requiring `"delete"`, not `"deletecollection"`).
     #[must_use]
     pub fn can_delete_object(&self, key: &cupeler_types::ObjectKey) -> bool {
-        self.allows_gvr(
-            &key.gvr,
-            key.namespace.as_deref(),
-            &["delete", "deletecollection"],
-            None,
-        )
+        self.allows_gvr(&key.gvr, key.namespace.as_deref(), &["delete"], None)
     }
 
     /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
@@ -143,7 +138,7 @@ pub fn validate_discovery_rbac(
     let mut errors = Vec::new();
     let read_verbs = ["get", "list", "watch"];
     let write_verbs = ["create", "update", "patch", "delete", "deletecollection"];
-    let delete_verbs = ["delete", "deletecollection"];
+    let delete_verbs = ["delete"];
     let status_write_verbs = ["update", "patch"];
 
     for gvr in &spec.discovery.extra_input_gvrs {
@@ -1425,5 +1420,46 @@ mod tests {
         let errs = validate_discovery_rbac(&target, &bad_spec, "apps")
             .expect_err("unauthorized statusStrip must be rejected");
         assert!(errs.iter().any(|e| e.contains("statusStrip")));
+    }
+
+    #[test]
+    fn deletecollection_does_not_authorize_named_delete_or_remediate_selector() {
+        let svc_gvr = GvrSelector::core("v1", "services");
+        let svc_key = ObjectKey::namespaced(svc_gvr.clone(), "apps", "leaked");
+        let target = ControllerTargetInfo {
+            deployment_name: "op".into(),
+            namespace: "apps".into(),
+            service_account: "op-sa".into(),
+            rbac_rules: vec![RbacRule {
+                api_groups: vec!["".into()],
+                resources: vec!["services".into()],
+                verbs: vec![
+                    "get".into(),
+                    "list".into(),
+                    "watch".into(),
+                    "create".into(),
+                    "deletecollection".into(),
+                ],
+                namespace: Some("apps".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Named DELETE requires `delete`, never `deletecollection`.
+        assert!(!target.can_delete_object(&svc_key));
+
+        let mut spec = test_spec(DiscoveryPolicy {
+            extra_child_selectors: vec![ChildSelector {
+                gvr: svc_gvr,
+                namespace: Some("apps".into()),
+                match_labels: BTreeMap::new(),
+            }],
+            ..DiscoveryPolicy::default()
+        });
+        spec.mode = AssayMode::Remediate;
+        let errs = validate_discovery_rbac(&target, &spec, "apps")
+            .expect_err("deletecollection alone must fail Remediate selector validation");
+        assert!(errs.iter().any(|e| e.contains("extraChildSelector")));
     }
 }

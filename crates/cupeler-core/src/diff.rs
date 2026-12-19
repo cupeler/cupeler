@@ -148,22 +148,6 @@ pub fn diff_observables_with_shadow_writes(
                 mismatched_status_rules: Vec::new(),
             }),
             (Some(p), Some(s)) => {
-                if seed.recovery_evidence_keys.contains(key)
-                    && let Some(seed_shell) = seed.objects.get(key)
-                    && crate::canonical::canonicalize_value(&s.raw, true)
-                        == crate::canonical::canonicalize_value(&seed_shell.raw, true)
-                    && !s
-                        .managers()
-                        .any(|m| !crate::discovery::is_reserved_system_manager(m))
-                {
-                    divergences.push(ResourceDivergence {
-                        key: key.clone(),
-                        kind: DivergenceKind::MissingInShadow,
-                        detail: "recovery-evidence object exists in prod but was not reconciled by fresh controller".into(),
-                        mismatched_status_rules: Vec::new(),
-                    });
-                    continue;
-                }
                 let p_canon = canonicalize_child_object_with_parsed_rules(
                     p,
                     &empty_uid_map,
@@ -177,12 +161,29 @@ pub fn diff_observables_with_shadow_writes(
                     target_mgrs,
                 );
                 if p_canon != s_canon {
-                    divergences.push(ResourceDivergence {
-                        key: key.clone(),
-                        kind: DivergenceKind::SpecMismatch,
-                        detail: "provisioned child object differs between prod and shadow".into(),
-                        mismatched_status_rules: Vec::new(),
-                    });
+                    if seed.recovery_evidence_keys.contains(key)
+                        && let Some(seed_shell) = seed.objects.get(key)
+                        && crate::canonical::canonicalize_value(&s.raw, true)
+                            == crate::canonical::canonicalize_value(&seed_shell.raw, true)
+                        && !s
+                            .managers()
+                            .any(|m| !crate::discovery::is_reserved_system_manager(m))
+                    {
+                        divergences.push(ResourceDivergence {
+                            key: key.clone(),
+                            kind: DivergenceKind::MissingInShadow,
+                            detail: "recovery-evidence object exists in prod but was not reconciled by fresh controller".into(),
+                            mismatched_status_rules: Vec::new(),
+                        });
+                    } else {
+                        divergences.push(ResourceDivergence {
+                            key: key.clone(),
+                            kind: DivergenceKind::SpecMismatch,
+                            detail: "provisioned child object differs between prod and shadow"
+                                .into(),
+                            mismatched_status_rules: Vec::new(),
+                        });
+                    }
                 }
             }
             (None, None) => {}
@@ -1972,5 +1973,109 @@ mod tests {
                 .any(|d| d.key == rec_key && d.kind == DivergenceKind::MissingInShadow),
             "untouched recoveryEvidence shell must report MissingInShadow, got {divs:?}"
         );
+    }
+
+    #[test]
+    fn recovery_evidence_metadata_only_marker_converges_and_untouched_payload_shell_stays_report_only()
+     {
+        use crate::remediate::plan_divergence_remediation;
+
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let marker_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "migration-marker");
+        let payload_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "ca-recovery");
+
+        let mut spec = base_spec();
+        spec.mode = cupeler_types::AssayMode::Remediate;
+        spec.discovery.recovery_evidence = vec![cupeler_types::ChildSelector {
+            gvr: cm_gvr.clone(),
+            match_labels: BTreeMap::from([("cupeler.org/recovery".into(), "true".into())]),
+            namespace: None,
+        }];
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([cm_gvr.clone()]),
+            output_gvrs: BTreeSet::from([cm_gvr]),
+            ..DiscoveredFootprint::default()
+        };
+
+        // Case A: Label-selected, metadata-only ConfigMap used as existence marker.
+        // Cold start reads it and leaves it untouched (zero managedFields writes).
+        let mut prod_marker = ClusterSnapshot::default();
+        prod_marker.insert(StoredObject::new(
+            marker_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "migration-marker",
+                    "namespace": "apps",
+                    "uid": "cm-marker-1",
+                    "resourceVersion": "42",
+                    "labels": {"cupeler.org/recovery": "true"}
+                }
+            }),
+        ));
+        let seed_marker =
+            crate::sanitize::sanitize_snapshot(&prod_marker, &footprint, &spec, "apps");
+        let mut shadow_marker = ClusterSnapshot::default();
+        shadow_marker.insert(seed_marker.objects[&marker_key].clone());
+
+        let marker_divs = diff_observables(
+            &prod_marker,
+            &shadow_marker,
+            &seed_marker,
+            &footprint,
+            &spec,
+        );
+        assert!(
+            marker_divs.is_empty(),
+            "unchanged metadata-only recovery marker must converge without divergence, got {marker_divs:?}"
+        );
+        let marker_plan =
+            plan_divergence_remediation(&marker_divs, &seed_marker, &prod_marker, &spec);
+        assert_eq!(
+            marker_plan.recommended_action,
+            cupeler_types::RemediationActionKind::None
+        );
+        assert!(marker_plan.executable_steps.is_empty());
+
+        // Case B: Payload-bearing recoveryEvidence object untouched by shadow still reports
+        // MissingInShadow in Audit/diff, but Remediate keeps it report-only (never deletes).
+        let mut prod_payload = ClusterSnapshot::default();
+        prod_payload.insert(StoredObject::new(
+            payload_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "ca-recovery",
+                    "namespace": "apps",
+                    "uid": "cm-payload-1",
+                    "labels": {"cupeler.org/recovery": "true"}
+                },
+                "data": {"cert": "pem-data"}
+            }),
+        ));
+        let seed_payload =
+            crate::sanitize::sanitize_snapshot(&prod_payload, &footprint, &spec, "apps");
+        let mut shadow_payload = ClusterSnapshot::default();
+        shadow_payload.insert(seed_payload.objects[&payload_key].clone());
+
+        let payload_divs = diff_observables(
+            &prod_payload,
+            &shadow_payload,
+            &seed_payload,
+            &footprint,
+            &spec,
+        );
+        assert_eq!(payload_divs.len(), 1);
+        assert_eq!(payload_divs[0].key, payload_key);
+        assert_eq!(payload_divs[0].kind, DivergenceKind::MissingInShadow);
+        let payload_plan =
+            plan_divergence_remediation(&payload_divs, &seed_payload, &prod_payload, &spec);
+        assert_eq!(
+            payload_plan.recommended_action,
+            cupeler_types::RemediationActionKind::None
+        );
+        assert!(payload_plan.executable_steps.is_empty());
     }
 }

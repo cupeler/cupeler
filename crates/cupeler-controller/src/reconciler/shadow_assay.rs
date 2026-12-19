@@ -259,6 +259,7 @@ fn finish_quiescent_assay(
             .remediation_generation(None)
             .remediation_attempts(0)
             .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
             .wildcard_rbac(data.footprint.has_wildcard_rbac)
             .unversioned_crd(data.footprint.has_unversioned_custom_resources)
             .ready(
@@ -488,44 +489,10 @@ fn finish_quiescent_assay(
         }
     }
 
-    for step in &plan.executable_steps {
-        if let RemediationStep::BounceTargetPods = step {
-            match cluster.bounce_target_pods(
-                ctx.target_ns,
-                &ctx.cupel.spec.target_ref,
-                &expected_rev,
-                &data.assay_id,
-            ) {
-                Ok(()) => {}
-                Err(PortError::Conflict(msg)) => {
-                    let summary = AssaySummary::new(
-                        data.assay_id,
-                        ctx.generation,
-                        AssayVerdict::Diverged,
-                        plan.drift_class,
-                        Some(plan.recommended_action),
-                        divergences,
-                        Some(format!("target workload changed before pod bounce: {msg}")),
-                    );
-                    return wait_sibling_target_control(
-                        ctx,
-                        TargetControlConflict {
-                            run_seq: Some(data.run_seq),
-                            summary,
-                            rv: ctx.rv,
-                            has_wildcard_rbac: data.footprint.has_wildcard_rbac,
-                            has_unversioned_crd: data.footprint.has_unversioned_custom_resources,
-                            detail: msg,
-                        },
-                        cluster,
-                        sandboxes,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
+    let has_bounce = plan
+        .executable_steps
+        .iter()
+        .any(|step| matches!(step, RemediationStep::BounceTargetPods));
     let next_attempts = attempts_for_gen.saturating_add(1);
     let receipt_assay_id = data.assay_id.clone();
     let summary = AssaySummary::new(
@@ -537,6 +504,67 @@ fn finish_quiescent_assay(
         divergences,
         Some("remediated divergence; preparing verification assay".into()),
     );
+
+    let mut post_bounce_rv = ctx.cupel.metadata.resource_version.clone();
+    if has_bounce {
+        let pending = cupeler_types::PendingBounceStatus {
+            assay_id: receipt_assay_id.clone(),
+            generation: ctx.generation,
+            target_uid: data.target_st.uid.clone(),
+            target_generation: data.target_st.generation,
+            attempt_number: next_attempts,
+        };
+        let pre_bounce_status = ctx
+            .status(CupelPhase::Remediating)
+            .run_seq(data.run_seq)
+            .snapshot_invalidations(0)
+            .observed_field_managers(data.observed_managers)
+            .last_assay(Some(summary.clone()))
+            .target_lock(None)
+            .pending_bounce(Some(pending))
+            .last_remediation_at(None)
+            .remediation_generation(Some(ctx.generation))
+            .remediation_attempts(attempts_for_gen)
+            .wildcard_rbac(data.footprint.has_wildcard_rbac)
+            .unversioned_crd(data.footprint.has_unversioned_custom_resources)
+            .ready(
+                "False",
+                "BouncingTarget",
+                "persisting pending bounce intent before restarting target pods",
+            )
+            .build();
+        let updated = cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, pre_bounce_status)?;
+        post_bounce_rv = updated.metadata.resource_version;
+
+        match cluster.bounce_target_pods(
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            &expected_rev,
+            &receipt_assay_id,
+        ) {
+            Ok(()) => {}
+            Err(PortError::Conflict(msg)) => {
+                let mut conflict_summary = summary;
+                conflict_summary.message =
+                    Some(format!("target workload changed before pod bounce: {msg}"));
+                return wait_sibling_target_control(
+                    ctx,
+                    TargetControlConflict {
+                        run_seq: Some(data.run_seq),
+                        summary: conflict_summary,
+                        rv: post_bounce_rv.as_deref(),
+                        has_wildcard_rbac: data.footprint.has_wildcard_rbac,
+                        has_unversioned_crd: data.footprint.has_unversioned_custom_resources,
+                        detail: msg,
+                    },
+                    cluster,
+                    sandboxes,
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     let status = ctx
         .status(CupelPhase::Remediating)
         .run_seq(data.run_seq)
@@ -544,10 +572,12 @@ fn finish_quiescent_assay(
         .observed_field_managers(Vec::new())
         .last_assay(Some(summary))
         .target_lock(None)
+        .pending_bounce(None)
         .last_remediation_at(Some(ctx.now))
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(next_attempts)
         .last_remediation_assay_id(Some(receipt_assay_id))
+        .last_remediation_outcome(Some(cupeler_types::RemediationReceiptOutcome::Completed))
         .wildcard_rbac(data.footprint.has_wildcard_rbac)
         .unversioned_crd(data.footprint.has_unversioned_custom_resources)
         .ready(
@@ -556,7 +586,7 @@ fn finish_quiescent_assay(
             "bounced target pods; waiting for rollout and post-remediation quiet window",
         )
         .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    cluster.update_cupel_status(ctx.ns, ctx.name, post_bounce_rv.as_deref(), status)?;
     teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     Ok(ReconcileOutcome::RequeueAfterSecs(
         ctx.cupel.spec.prod_quiet_period_seconds.max(1),

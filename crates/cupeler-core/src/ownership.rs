@@ -549,6 +549,10 @@ pub fn classify_child_ownership(
 /// resolution across multi-hop operator hierarchies (`RootCR -> Child1 -> Child2`)
 /// while unconditionally excluding built-in subcontroller edges, namespaces,
 /// noise resources, and `recovery_evidence` objects.
+///
+/// Builds a reverse ownership index in a single pass and propagates strong
+/// parent UIDs via a FIFO queue (`O(N + E)` even on reverse-sorted chains or
+/// owner-reference cycles).
 #[must_use]
 pub fn classify_all_children(
     prod: &ClusterSnapshot,
@@ -558,57 +562,193 @@ pub fn classify_all_children(
     extra_selectors: &[ChildSelector],
     recovery_evidence: &[ChildSelector],
 ) -> BTreeMap<ObjectKey, ChildOwnership> {
-    let mut strong_parent_uids = root_input_uids.clone();
-    let mut classifications: BTreeMap<ObjectKey, ChildOwnership> = BTreeMap::new();
-
-    loop {
-        let mut added_strong = false;
-        for (key, obj) in &prod.objects {
-            if classifications.get(key) == Some(&ChildOwnership::Strong)
-                || is_namespace_gvr(&key.gvr)
-                || is_noise_gvr(&key.gvr)
-                || matches_child_selector(obj, recovery_evidence)
-            {
-                continue;
-            }
-            if classify_child_ownership(
-                obj,
-                &strong_parent_uids,
-                all_live_uids,
-                footprint,
-                extra_selectors,
-            ) == ChildOwnership::Strong
-            {
-                classifications.insert(key.clone(), ChildOwnership::Strong);
-                if let Some(uid) = obj.uid()
-                    && strong_parent_uids.insert(uid.to_string())
-                {
-                    added_strong = true;
-                }
-            }
-        }
-        if !added_strong {
-            break;
-        }
+    struct Candidate<'a> {
+        key: &'a ObjectKey,
+        obj: &'a StoredObject,
+        uid: Option<&'a str>,
+        has_managed_fields: bool,
+        live_non_root_refs: Vec<String>,
+        blocking_live_refs: usize,
+        is_strong: bool,
     }
 
+    let mut strong_parent_uids = root_input_uids.clone();
+    let mut classifications: BTreeMap<ObjectKey, ChildOwnership> = BTreeMap::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut ctrl_children_by_parent: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut deleted_input_blockers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
     for (key, obj) in &prod.objects {
-        if classifications.contains_key(key)
-            || is_namespace_gvr(&key.gvr)
+        if is_namespace_gvr(&key.gvr)
             || is_noise_gvr(&key.gvr)
             || matches_child_selector(obj, recovery_evidence)
         {
             continue;
         }
-        let ownership = classify_child_ownership(
+        if matches_child_selector(obj, extra_selectors) {
+            classifications.insert(key.clone(), ChildOwnership::Strong);
+            if let Some(uid) = obj.uid()
+                && strong_parent_uids.insert(uid.to_string())
+            {
+                queue.push_back(uid.to_string());
+            }
+            continue;
+        }
+        if obj.has_malformed_owner_references() || !footprint.allows_create(&obj.key) {
+            continue;
+        }
+        let has_managed_fields = obj.managers().next().is_some();
+        if footprint.has_confirmed_managers()
+            && has_managed_fields
+            && !obj.managers().any(|m| footprint.is_confirmed_manager(m))
+        {
+            continue;
+        }
+
+        let owner_refs = obj.owner_references();
+        let controller_refs: Vec<_> = owner_refs.iter().filter(|r| r.controller).collect();
+        if controller_refs
+            .iter()
+            .any(|r| is_builtin_subcontroller_edge(&r.api_version, &r.kind, &obj.key.gvr))
+        {
+            continue;
+        }
+
+        if controller_refs
+            .iter()
+            .any(|r| strong_parent_uids.contains(&r.uid))
+        {
+            classifications.insert(key.clone(), ChildOwnership::Strong);
+            if let Some(uid) = obj.uid()
+                && strong_parent_uids.insert(uid.to_string())
+            {
+                queue.push_back(uid.to_string());
+            }
+            continue;
+        }
+
+        let mut live_non_root_refs_set: BTreeSet<String> = BTreeSet::new();
+        for r in &owner_refs {
+            if all_live_uids.contains(&r.uid) && !strong_parent_uids.contains(&r.uid) {
+                live_non_root_refs_set.insert(r.uid.clone());
+            }
+        }
+
+        let owns_via_deleted_input = controller_refs.iter().any(|r| {
+            !all_live_uids.contains(&r.uid)
+                && footprint.input_gvrs.iter().any(|g| {
+                    let scope_ok = footprint
+                        .input_scopes
+                        .get(g)
+                        .is_none_or(|sc| sc.allows_namespace(obj.key.namespace.as_deref()));
+                    scope_ok
+                        && g.api_version() == r.api_version
+                        && kind_matches_resource(&r.kind, &g.resource)
+                })
+        });
+        if owns_via_deleted_input && live_non_root_refs_set.is_empty() {
+            classifications.insert(key.clone(), ChildOwnership::Strong);
+            if let Some(uid) = obj.uid()
+                && strong_parent_uids.insert(uid.to_string())
+            {
+                queue.push_back(uid.to_string());
+            }
+            continue;
+        }
+
+        let idx = candidates.len();
+        let mut live_ctrl_parents: BTreeSet<&str> = BTreeSet::new();
+        for r in &controller_refs {
+            if all_live_uids.contains(&r.uid) {
+                live_ctrl_parents.insert(r.uid.as_str());
+            }
+        }
+        for parent_uid in live_ctrl_parents {
+            ctrl_children_by_parent
+                .entry(parent_uid.to_string())
+                .or_default()
+                .push(idx);
+        }
+
+        let live_non_root_refs: Vec<String> = live_non_root_refs_set.into_iter().collect();
+        let blocking_live_refs = if owns_via_deleted_input {
+            for blocker_uid in &live_non_root_refs {
+                deleted_input_blockers
+                    .entry(blocker_uid.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            live_non_root_refs.len()
+        } else {
+            0
+        };
+
+        candidates.push(Candidate {
+            key,
             obj,
-            &strong_parent_uids,
-            all_live_uids,
-            footprint,
-            extra_selectors,
-        );
-        if ownership != ChildOwnership::None {
-            classifications.insert(key.clone(), ownership);
+            uid: obj.uid(),
+            has_managed_fields,
+            live_non_root_refs,
+            blocking_live_refs,
+            is_strong: false,
+        });
+    }
+
+    while let Some(parent_uid) = queue.pop_front() {
+        if let Some(child_indices) = ctrl_children_by_parent.remove(&parent_uid) {
+            for idx in child_indices {
+                let cand = &mut candidates[idx];
+                if !cand.is_strong {
+                    cand.is_strong = true;
+                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
+                    if let Some(uid) = cand.uid
+                        && strong_parent_uids.insert(uid.to_string())
+                    {
+                        queue.push_back(uid.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(blocked_indices) = deleted_input_blockers.remove(&parent_uid) {
+            for idx in blocked_indices {
+                let cand = &mut candidates[idx];
+                if cand.is_strong || cand.blocking_live_refs == 0 {
+                    continue;
+                }
+                cand.blocking_live_refs -= 1;
+                if cand.blocking_live_refs == 0 {
+                    cand.is_strong = true;
+                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
+                    if let Some(uid) = cand.uid
+                        && strong_parent_uids.insert(uid.to_string())
+                    {
+                        queue.push_back(uid.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !footprint.explicit_field_managers.is_empty() {
+        for cand in &candidates {
+            if cand.is_strong || !cand.has_managed_fields {
+                continue;
+            }
+            if cand
+                .live_non_root_refs
+                .iter()
+                .any(|uid| !strong_parent_uids.contains(uid))
+            {
+                continue;
+            }
+            if cand
+                .obj
+                .managers()
+                .all(|m| footprint.explicit_field_managers.contains(m))
+            {
+                classifications.insert(cand.key.clone(), ChildOwnership::ManagerOnly);
+            }
         }
     }
 
@@ -1408,5 +1548,175 @@ mod tests {
                 .changed_comanaged_paths
                 .contains_key(&untouched_svc_key)
         );
+    }
+
+    #[test]
+    fn classify_all_children_handles_reverse_sorted_chain_and_owner_cycles() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let root_gvr = GvrSelector::new("example.io", "v1", "widgets");
+        let mut prod = ClusterSnapshot::default();
+        let mut all_live_uids = BTreeSet::new();
+
+        // Root input widget.
+        prod.insert(StoredObject::new(
+            ObjectKey::namespaced(root_gvr.clone(), "apps", "z-root"),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "z-root", "namespace": "apps", "uid": "uid-root"}
+            }),
+        ));
+        all_live_uids.insert("uid-root".to_string());
+
+        // Reverse-sorted 64-hop chain: `c-000` is owned by `c-001`, ..., `c-063` is owned by `z-root`.
+        // In BTreeMap order, every child sorts lexicographically BEFORE its parent.
+        let depth = 64usize;
+        let mut chain_keys = Vec::new();
+        for i in 0..depth {
+            let name = format!("c-{i:03}");
+            let uid = format!("uid-c-{i:03}");
+            let (parent_api, parent_kind, parent_name, parent_uid) = if i + 1 == depth {
+                (
+                    "example.io/v1".to_string(),
+                    "Widget".to_string(),
+                    "z-root".to_string(),
+                    "uid-root".to_string(),
+                )
+            } else {
+                (
+                    "v1".to_string(),
+                    "ConfigMap".to_string(),
+                    format!("c-{:03}", i + 1),
+                    format!("uid-c-{:03}", i + 1),
+                )
+            };
+            let key = ObjectKey::namespaced(cm_gvr.clone(), "apps", name.clone());
+            prod.insert(StoredObject::new(
+                key.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": name,
+                        "namespace": "apps",
+                        "uid": uid,
+                        "ownerReferences": [{
+                            "apiVersion": parent_api,
+                            "kind": parent_kind,
+                            "name": parent_name,
+                            "uid": parent_uid,
+                            "controller": true
+                        }]
+                    }
+                }),
+            ));
+            all_live_uids.insert(format!("uid-c-{i:03}"));
+            chain_keys.push(key);
+        }
+
+        // Disconnected owner-reference cycle `cyc-a <-> cyc-b` (neither rooted in input -> None).
+        let cyc_a = ObjectKey::namespaced(cm_gvr.clone(), "apps", "cyc-a");
+        let cyc_b = ObjectKey::namespaced(cm_gvr.clone(), "apps", "cyc-b");
+        prod.insert(StoredObject::new(
+            cyc_a.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "cyc-a",
+                    "namespace": "apps",
+                    "uid": "uid-cyc-a",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "cyc-b",
+                        "uid": "uid-cyc-b",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            cyc_b.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "cyc-b",
+                    "namespace": "apps",
+                    "uid": "uid-cyc-b",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "cyc-a",
+                        "uid": "uid-cyc-a",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
+        all_live_uids.insert("uid-cyc-a".into());
+        all_live_uids.insert("uid-cyc-b".into());
+
+        // Rooted cycle `rcyc-a -> rcyc-b -> rcyc-a` with `rcyc-a` also owned by `uid-root` -> both Strong, terminates cleanly.
+        let rcyc_a = ObjectKey::namespaced(cm_gvr.clone(), "apps", "rcyc-a");
+        let rcyc_b = ObjectKey::namespaced(cm_gvr.clone(), "apps", "rcyc-b");
+        prod.insert(StoredObject::new(
+            rcyc_a.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "rcyc-a",
+                    "namespace": "apps",
+                    "uid": "uid-rcyc-a",
+                    "ownerReferences": [
+                        {"apiVersion": "example.io/v1", "kind": "Widget", "name": "z-root", "uid": "uid-root", "controller": true},
+                        {"apiVersion": "v1", "kind": "ConfigMap", "name": "rcyc-b", "uid": "uid-rcyc-b", "controller": true}
+                    ]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            rcyc_b.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "rcyc-b",
+                    "namespace": "apps",
+                    "uid": "uid-rcyc-b",
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "rcyc-a",
+                        "uid": "uid-rcyc-a",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
+        all_live_uids.insert("uid-rcyc-a".into());
+        all_live_uids.insert("uid-rcyc-b".into());
+
+        let mut fp = DiscoveredFootprint::default();
+        fp.input_gvrs.insert(root_gvr);
+        fp.output_gvrs.insert(cm_gvr.clone());
+        fp.creatable_output_scopes
+            .insert(cm_gvr, crate::discovery::ResourceScope::Cluster);
+        let root_uids = BTreeSet::from(["uid-root".to_string()]);
+
+        let classified = classify_all_children(&prod, &root_uids, &all_live_uids, &fp, &[], &[]);
+        for key in &chain_keys {
+            assert_eq!(
+                classified.get(key),
+                Some(&ChildOwnership::Strong),
+                "reverse-sorted chain child {key} must classify Strong"
+            );
+        }
+        assert_eq!(classified.get(&rcyc_a), Some(&ChildOwnership::Strong));
+        assert_eq!(classified.get(&rcyc_b), Some(&ChildOwnership::Strong));
+        assert!(!classified.contains_key(&cyc_a));
+        assert!(!classified.contains_key(&cyc_b));
     }
 }

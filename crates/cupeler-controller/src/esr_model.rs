@@ -25,8 +25,8 @@ use crate::esr_checker::{
 use crate::port::{
     CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION, ClusterPort,
     DEFAULT_PAUSE_ANNOTATION, FENCE_PLAN_ANNOTATION, InMemoryCluster, ObjectPreconditions,
-    PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan, PortError, RESTARTED_GEN_ANNOTATION,
-    TargetExpectedRevision, TargetWorkloadState, TargetWorkloadStatus, WatchDelta,
+    PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan, PortError, TargetExpectedRevision,
+    TargetWorkloadState, TargetWorkloadStatus, WatchDelta,
 };
 use crate::reconciler::{
     CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome,
@@ -622,11 +622,11 @@ impl Sim {
                 h.write_str(ak);
                 h.write_str(av);
             }
-            // Only preserve whether a restart was requested, not transient assay id strings
-            h.write_bool(
-                w.template_annotations
-                    .contains_key(RESTARTED_GEN_ANNOTATION),
-            );
+            h.write_usize(w.template_annotations.len());
+            for (tk, tv) in &w.template_annotations {
+                h.write_str(tk);
+                h.write_str(tv);
+            }
         }
         h.write_u8(0xa2);
 
@@ -791,6 +791,15 @@ impl Sim {
             Some(CupelPhase::RunningShadow | CupelPhase::Remediating)
         ) {
             return Some(format!("Cupel wedged in transient phase {phase:?} at rest"));
+        }
+        if let Some(pending) = cupel
+            .status
+            .as_ref()
+            .and_then(|s| s.pending_bounce.as_ref())
+        {
+            return Some(format!(
+                "leaked pendingBounce at rest (phase={phase:?}): {pending:?}"
+            ));
         }
         if !active_sandboxes.is_empty() {
             return Some(format!(

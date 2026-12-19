@@ -78,6 +78,20 @@ pub struct PersistedFencePlan {
     pub fenced_at_secs: Option<u64>,
 }
 
+impl PersistedFencePlan {
+    /// Returns `true` when all fields required to safely enforce drain timeout,
+    /// generation matching, and durable attempt accounting are present.
+    #[must_use]
+    pub fn is_complete_for_resume(&self) -> bool {
+        self.generation.is_some()
+            && self.fenced_at_secs.is_some()
+            && self
+                .assay_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+}
+
 /// Expected target `Deployment` identity and generation precondition binding a
 /// conditional workload mutation (`apply_target_fence`, `bounce_target_pods`,
 /// `circuit_break_target`) to the exact workload instance that was assayed.
@@ -117,6 +131,9 @@ pub struct TargetWorkloadStatus {
     pub uid: String,
     /// Target workload `metadata.annotations`.
     pub annotations: BTreeMap<String, String>,
+    /// Current `spec.template.metadata.annotations["cupeler.org/restarted-generation"]`,
+    /// used to reconcile write-ahead `BounceTargetPods` intents after restarts or status conflicts.
+    pub restarted_generation: Option<String>,
     /// Desired `spec.replicas`.
     pub spec_replicas: i32,
     /// Observed non-terminating pod count (`status.replicas`).
@@ -827,6 +844,10 @@ impl ClusterPort for InMemoryCluster {
         Ok(TargetWorkloadStatus {
             uid: w.uid.clone(),
             annotations: w.annotations.clone(),
+            restarted_generation: w
+                .template_annotations
+                .get(RESTARTED_GEN_ANNOTATION)
+                .cloned(),
             spec_replicas: w.replicas,
             status_replicas,
             terminating_replicas: w.terminating_replicas,
@@ -1290,6 +1311,7 @@ mod tests {
         TargetWorkloadStatus {
             uid: "dep-1".into(),
             annotations: BTreeMap::new(),
+            restarted_generation: None,
             spec_replicas: 0,
             status_replicas: 0,
             terminating_replicas: None,

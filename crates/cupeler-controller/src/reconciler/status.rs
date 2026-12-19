@@ -4,7 +4,7 @@
 use cupeler_core::hash::DeterministicHasher;
 use cupeler_types::{
     ActiveAssayStatus, ActiveTargetLock, AssaySummary, Cupel, CupelCondition, CupelPhase,
-    CupelSpec, CupelStatus,
+    CupelSpec, CupelStatus, PendingBounceStatus, RemediationReceiptOutcome,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
@@ -28,6 +28,8 @@ pub(super) struct ReconcileCtx<'a> {
     pub(super) prev_rem_attempts: u32,
     pub(super) prev_last_rem_at: Option<u64>,
     pub(super) prev_last_rem_assay_id: Option<String>,
+    pub(super) prev_last_rem_outcome: Option<RemediationReceiptOutcome>,
+    pub(super) prev_pending_bounce: Option<&'a PendingBounceStatus>,
     pub(super) prev_active_assay: Option<&'a ActiveAssayStatus>,
     pub(super) prev_target_lock: Option<&'a ActiveTargetLock>,
     pub(super) lock_verified_absent: bool,
@@ -79,6 +81,8 @@ impl<'a> ReconcileCtx<'a> {
             prev_rem_attempts: prev_status.map_or(0, |s| s.remediation_attempts),
             prev_last_rem_at: prev_status.and_then(|s| s.last_remediation_at_secs),
             prev_last_rem_assay_id: prev_status.and_then(|s| s.last_remediation_assay_id.clone()),
+            prev_last_rem_outcome: prev_status.and_then(|s| s.last_remediation_outcome),
+            prev_pending_bounce: prev_status.and_then(|s| s.pending_bounce.as_ref()),
             prev_active_assay,
             prev_target_lock: prev_status.and_then(|s| s.active_target_lock.as_ref()),
             lock_verified_absent: false,
@@ -166,6 +170,7 @@ impl<'a> ReconcileCtx<'a> {
             assay_run_counter: self.prev_counter,
             active_assay: None,
             active_target_lock: default_lock,
+            pending_bounce: None,
             snapshot_invalidation_count: self.prev_snapshot_invalidations,
             observed_field_managers,
             observed_managers_target_uid,
@@ -176,6 +181,7 @@ impl<'a> ReconcileCtx<'a> {
             remediation_generation: self.prev_rem_gen,
             remediation_attempts: self.prev_rem_attempts,
             last_remediation_assay_id: self.prev_last_rem_assay_id.clone(),
+            last_remediation_outcome: self.prev_last_rem_outcome,
             ready_status: "False",
             ready_reason: "",
             ready_message: String::new(),
@@ -267,6 +273,7 @@ pub(super) struct StatusBuilder<'a> {
     assay_run_counter: u64,
     active_assay: Option<ActiveAssayStatus>,
     active_target_lock: Option<ActiveTargetLock>,
+    pending_bounce: Option<PendingBounceStatus>,
     snapshot_invalidation_count: u32,
     observed_field_managers: Vec<String>,
     observed_managers_target_uid: Option<String>,
@@ -277,6 +284,7 @@ pub(super) struct StatusBuilder<'a> {
     remediation_generation: Option<i64>,
     remediation_attempts: u32,
     last_remediation_assay_id: Option<String>,
+    last_remediation_outcome: Option<RemediationReceiptOutcome>,
     ready_status: &'a str,
     ready_reason: &'a str,
     ready_message: String,
@@ -303,6 +311,11 @@ impl<'a> StatusBuilder<'a> {
 
     pub(super) fn target_lock(mut self, lock: Option<ActiveTargetLock>) -> Self {
         self.active_target_lock = lock;
+        self
+    }
+
+    pub(super) fn pending_bounce(mut self, pending: Option<PendingBounceStatus>) -> Self {
+        self.pending_bounce = pending;
         self
     }
 
@@ -353,6 +366,14 @@ impl<'a> StatusBuilder<'a> {
 
     pub(super) fn last_remediation_assay_id(mut self, assay_id: Option<String>) -> Self {
         self.last_remediation_assay_id = assay_id;
+        self
+    }
+
+    pub(super) fn last_remediation_outcome(
+        mut self,
+        outcome: Option<RemediationReceiptOutcome>,
+    ) -> Self {
+        self.last_remediation_outcome = outcome;
         self
     }
 
@@ -441,6 +462,7 @@ impl<'a> StatusBuilder<'a> {
             assay_run_counter: self.assay_run_counter,
             active_assay: self.active_assay,
             active_target_lock: self.active_target_lock,
+            pending_bounce: self.pending_bounce,
             snapshot_invalidation_count: self.snapshot_invalidation_count,
             observed_field_managers: self.observed_field_managers,
             observed_managers_target_uid: self.observed_managers_target_uid,
@@ -453,6 +475,7 @@ impl<'a> StatusBuilder<'a> {
             remediation_generation: self.remediation_generation,
             remediation_attempts: self.remediation_attempts,
             last_remediation_assay_id: self.last_remediation_assay_id,
+            last_remediation_outcome: self.last_remediation_outcome,
             conditions,
         }
     }

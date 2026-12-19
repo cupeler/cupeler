@@ -124,14 +124,16 @@ pub fn plan_divergence_remediation(
 
     let mut scrub_steps = Vec::new();
     let mut has_spec_mismatch = false;
-    let mut has_manager_only_orphan = false;
+    let mut has_non_deletable_orphan = false;
     let mut has_missed_event_drift = false;
 
     for div in divergences {
         match div.kind {
             DivergenceKind::MissingInShadow => {
-                if seed.manager_only_stripped.contains(&div.key) {
-                    has_manager_only_orphan = true;
+                if seed.manager_only_stripped.contains(&div.key)
+                    || seed.recovery_evidence_keys.contains(&div.key)
+                {
+                    has_non_deletable_orphan = true;
                 } else {
                     scrub_steps.push(RemediationStep::ScrubOrphanedObject {
                         key: div.key.clone(),
@@ -200,9 +202,9 @@ pub fn plan_divergence_remediation(
         };
     }
 
-    // Only non-deletable ManagerOnly orphans exist: report without a pointless
-    // zero-scrub fence/unfence outage.
-    debug_assert!(has_manager_only_orphan);
+    // Only non-deletable ManagerOnly or recoveryEvidence orphans exist: report without
+    // a pointless zero-scrub fence/unfence outage or destructive marker deletion.
+    debug_assert!(has_non_deletable_orphan);
     RemediationPlan {
         drift_class: Some(DriftClass::StaleStateOrOrphanedChildren),
         recommended_action: RemediationActionKind::None,

@@ -931,6 +931,38 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Durable write-ahead intent for a `BounceTargetPods` remediation, persisted
+/// before patching the target `Deployment` pod template so a crash or status
+/// write conflict after the bounce reconciles against the target's
+/// `cupeler.org/restarted-generation` annotation and counts the attempt once.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingBounceStatus {
+    /// Assay identifier stamped onto `cupeler.org/restarted-generation`.
+    pub assay_id: String,
+    /// `Cupel` `metadata.generation` that authorized this bounce.
+    pub generation: i64,
+    /// Expected target `Deployment` `metadata.uid` prior to the bounce write.
+    pub target_uid: String,
+    /// Expected target `Deployment` `metadata.generation` prior to the bounce write.
+    pub target_generation: i64,
+    /// Attempt count to record once the bounce token is applied (`attempts_for_gen + 1`).
+    pub attempt_number: u32,
+}
+
+/// Durable outcome recorded alongside [`CupelStatus::last_remediation_assay_id`]
+/// before releasing a target fence so interrupted aborts never resume abandoned
+/// scrub actions on retry.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+pub enum RemediationReceiptOutcome {
+    /// Remediation completed (or bounce applied) and proceeded to settle.
+    Completed,
+    /// Scrub plan was abandoned (drain timeout, corrupt/partial plan, or
+    /// terminal scrub failure) and retries must proceed straight to target
+    /// release and cleanup without executing scrub actions.
+    Aborted,
+}
+
 /// Observed status of a [`Cupel`].
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -951,6 +983,9 @@ pub struct CupelStatus {
     /// Durable reference to the workload holding an active fence or circuit-breaker latch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_target_lock: Option<ActiveTargetLock>,
+    /// Durable write-ahead intent for an in-flight `BounceTargetPods` remediation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_bounce: Option<PendingBounceStatus>,
     /// Consecutive times an active sandbox was invalidated due to seed input changes.
     #[serde(default)]
     pub snapshot_invalidation_count: u32,
@@ -977,7 +1012,8 @@ pub struct CupelStatus {
     /// Epoch timestamp (seconds) when the next periodic re-assay is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_assay_at_secs: Option<u64>,
-    /// Epoch timestamp (seconds) when the most recent bounce/unfence landed.
+    /// Epoch timestamp (seconds) when the most recent bounce/unfence landed
+    /// (refreshed on first observed complete rollout before starting quiet wait).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_remediation_at_secs: Option<u64>,
     /// `metadata.generation` associated with `remediation_attempts`.
@@ -990,6 +1026,9 @@ pub struct CupelStatus {
     /// and quiet-window start were checkpointed prior to unfencing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_remediation_assay_id: Option<String>,
+    /// Durable outcome associated with `last_remediation_assay_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remediation_outcome: Option<RemediationReceiptOutcome>,
     /// Standard condition entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<CupelCondition>,
@@ -1210,6 +1249,8 @@ status:
         assert!(schema_json.contains("discoveryHasUnversionedCrd"));
         assert!(schema_json.contains("confirmedFieldManagers"));
         assert!(schema_json.contains("lastRemediationAssayId"));
+        assert!(schema_json.contains("lastRemediationOutcome"));
+        assert!(schema_json.contains("pendingBounce"));
         assert!(
             !schema_json.contains("\"remediating\""),
             "dead ActiveAssayStatus.remediating must not be published in v1alpha1 CRD schema"
@@ -1224,6 +1265,8 @@ status:
         assert!(!default_obj.contains_key("discoveryHasWildcardRbac"));
         assert!(!default_obj.contains_key("discoveryHasUnversionedCrd"));
         assert!(!default_obj.contains_key("lastRemediationAssayId"));
+        assert!(!default_obj.contains_key("lastRemediationOutcome"));
+        assert!(!default_obj.contains_key("pendingBounce"));
 
         let populated = CupelStatus {
             phase: CupelPhase::Inconclusive,
@@ -1233,6 +1276,14 @@ status:
             discovery_has_wildcard_rbac: true,
             discovery_has_unversioned_crd: true,
             last_remediation_assay_id: Some("id-1".into()),
+            last_remediation_outcome: Some(RemediationReceiptOutcome::Aborted),
+            pending_bounce: Some(PendingBounceStatus {
+                assay_id: "id-2".into(),
+                generation: 1,
+                target_uid: "u1".into(),
+                target_generation: 1,
+                attempt_number: 1,
+            }),
             active_assay: Some(ActiveAssayStatus {
                 assay_id: "id-1".into(),
                 run_seq: 1,
@@ -1273,6 +1324,14 @@ status:
             serde_json::json!(true)
         );
         assert_eq!(encoded["lastRemediationAssayId"], serde_json::json!("id-1"));
+        assert_eq!(
+            encoded["lastRemediationOutcome"],
+            serde_json::json!("Aborted")
+        );
+        assert_eq!(
+            encoded["pendingBounce"]["assayId"],
+            serde_json::json!("id-2")
+        );
         let roundtrip: CupelStatus =
             serde_json::from_value(encoded).expect("deserialize populated");
         assert_eq!(roundtrip, populated);

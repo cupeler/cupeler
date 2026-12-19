@@ -6,7 +6,7 @@ use cupeler_core::remediate::{RemediationStep, plan_oscillation_remediation};
 use cupeler_sandbox::backend::SandboxBackend;
 use cupeler_types::{
     ActiveTargetLock, AssayMode, AssaySummary, AssayVerdict, CupelPhase, DriftClass,
-    RemediationActionKind, ResourceDivergence, TargetRef,
+    RemediationActionKind, RemediationReceiptOutcome, ResourceDivergence, TargetRef,
 };
 
 use super::shadow_assay::teardown_all_sandboxes;
@@ -155,6 +155,7 @@ pub(super) fn wait_sibling_target_control(
         .status(CupelPhase::WaitingProdQuiescent)
         .last_assay(Some(conflict.summary))
         .target_lock(None)
+        .pending_bounce(None)
         .snapshot_invalidations(0)
         .observed_field_managers(Vec::new())
         .last_remediation_at(None)
@@ -220,7 +221,9 @@ pub(super) fn handle_circuit_breaker(
             .remediation_generation(None)
             .remediation_attempts(0)
             .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
             .target_lock(None)
+            .pending_bounce(None)
             .snapshot_invalidations(0)
             .observed_field_managers(Vec::new())
             .wildcard_rbac(false)
@@ -265,6 +268,7 @@ pub(super) fn handle_circuit_breaker(
         .observed_generation(Some(ctx.generation))
         .last_assay(Some(summary))
         .target_lock(owned_by_self.then(|| ctx.current_target_lock()))
+        .pending_bounce(None)
         .snapshot_invalidations(0)
         .observed_field_managers(Vec::new())
         .last_remediation_at(None)
@@ -281,20 +285,23 @@ pub(super) fn handle_circuit_breaker(
 }
 
 /// Persists a durable remediation-attempt receipt (`lastRemediationAssayId`,
-/// `remediationAttempts`, `remediationGeneration`, `lastRemediationAtSecs`) on
-/// `CupelStatus` *before* calling `unfence_and_restart_target`, ensuring a crash
-/// or status write conflict right after unfencing cannot lose attempt accounting
-/// or re-fence the workload a second time.
+/// `lastRemediationOutcome`, `remediationAttempts`, `remediationGeneration`,
+/// `lastRemediationAtSecs`) on `CupelStatus` *before* calling
+/// `unfence_and_restart_target`, ensuring a crash or status write conflict right
+/// after unfencing cannot lose attempt accounting or resume an aborted scrub.
 fn persist_remediation_receipt(
     ctx: &ReconcileCtx<'_>,
     receipt_assay_id: &str,
+    outcome: RemediationReceiptOutcome,
     next_attempts: u32,
     updated_assay: Option<AssaySummary>,
     cluster: &mut impl ClusterPort,
 ) -> Result<(u32, u64, Option<String>), PortError> {
     let already_accounted = ctx.prev_last_rem_assay_id.as_deref() == Some(receipt_assay_id)
         && ctx.prev_rem_gen == Some(ctx.generation)
-        && ctx.prev_last_rem_at.is_some();
+        && ctx.prev_last_rem_at.is_some()
+        && (ctx.prev_last_rem_outcome == Some(outcome)
+            || ctx.prev_last_rem_outcome == Some(RemediationReceiptOutcome::Aborted));
     if already_accounted {
         return Ok((
             ctx.prev_rem_attempts,
@@ -303,6 +310,16 @@ fn persist_remediation_receipt(
         ));
     }
 
+    let (reason, message) = match outcome {
+        RemediationReceiptOutcome::Completed => (
+            "RecordingRemediationAttempt",
+            "persisting remediation attempt receipt before unfencing target workload",
+        ),
+        RemediationReceiptOutcome::Aborted => (
+            "AbortingScrub",
+            "persisting aborted scrub decision before unfencing target workload",
+        ),
+    };
     let mut builder = ctx
         .status(CupelPhase::Remediating)
         .target_lock(Some(ctx.current_target_lock()))
@@ -310,11 +327,8 @@ fn persist_remediation_receipt(
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(next_attempts)
         .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
-        .ready(
-            "False",
-            "RecordingRemediationAttempt",
-            "persisting remediation attempt receipt before unfencing target workload",
-        );
+        .last_remediation_outcome(Some(outcome))
+        .ready("False", reason, message);
     if let Some(summary) = updated_assay {
         builder = builder.last_assay(Some(summary));
     }
@@ -340,6 +354,7 @@ fn abort_fence_scrub(
     let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
         ctx,
         receipt_assay_id,
+        RemediationReceiptOutcome::Aborted,
         next_attempts,
         updated_assay.clone(),
         cluster,
@@ -364,6 +379,7 @@ fn abort_fence_scrub(
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(accounted_attempts)
         .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
+        .last_remediation_outcome(Some(RemediationReceiptOutcome::Aborted))
         .ready("False", "ScrubAbandoned", ready_msg)
         .build();
     cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
@@ -373,6 +389,193 @@ fn abort_fence_scrub(
         deadline,
         ctx.cupel.spec.schedule_interval_seconds,
     ))
+}
+
+/// Finalizes an aborted scrub whose target unfence already succeeded before a
+/// status conflict or controller restart interrupted the terminal `ScrubAbandoned` write.
+pub(super) fn finish_interrupted_abort(
+    ctx: &ReconcileCtx<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    if ctx.cupel.spec.mode != AssayMode::Remediate
+        || ctx.prev_status.map(|s| s.phase) != Some(CupelPhase::Remediating)
+        || ctx.prev_last_rem_outcome != Some(RemediationReceiptOutcome::Aborted)
+        || ctx.prev_rem_gen != Some(ctx.generation)
+    {
+        return Ok(None);
+    }
+    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+    let detail = ctx
+        .last_assay()
+        .and_then(|a| a.message)
+        .unwrap_or_else(|| "scrub plan aborted and target unfenced".into());
+    let status = ctx
+        .status(CupelPhase::Diverged)
+        .observed_generation(Some(ctx.generation))
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .next_assay_at(deadline)
+        .ready(
+            "False",
+            "ScrubAbandoned",
+            format!("{detail}; unfenced target and scheduled fresh assessment"),
+        )
+        .build();
+    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(Some(periodic(
+        ctx.now,
+        deadline,
+        ctx.cupel.spec.schedule_interval_seconds,
+    )))
+}
+
+/// Reconciles a write-ahead `BounceTargetPods` intent against the target
+/// `Deployment`'s `cupeler.org/restarted-generation` annotation so a crash or
+/// status conflict across the bounce write consumes `maxRemediationAttempts`
+/// exactly once and never bounces a same-name replacement workload.
+pub(super) fn reconcile_pending_bounce(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    let Some(pending) = ctx.prev_pending_bounce else {
+        return Ok(None);
+    };
+
+    if target_st.restarted_generation.as_deref() == Some(pending.assay_id.as_str()) {
+        // The planned bounce already landed on the target Deployment. Commit
+        // the attempt receipt and transition to post-remediation settle.
+        let same_gen = pending.generation == ctx.generation;
+        let phase = if same_gen && ctx.cupel.spec.mode == AssayMode::Remediate {
+            CupelPhase::Remediating
+        } else {
+            CupelPhase::WaitingProdQuiescent
+        };
+        let status = ctx
+            .status(phase)
+            .target_lock(None)
+            .pending_bounce(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_remediation_at(Some(ctx.now))
+            .remediation_generation(same_gen.then_some(ctx.generation))
+            .remediation_attempts(if same_gen { pending.attempt_number } else { 0 })
+            .last_remediation_assay_id(same_gen.then(|| pending.assay_id.clone()))
+            .last_remediation_outcome(same_gen.then_some(RemediationReceiptOutcome::Completed))
+            .ready(
+                "False",
+                "WaitingPostRemediationSettle",
+                "confirmed target pod bounce; waiting for rollout and post-remediation quiet window",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+        )));
+    }
+
+    // Bounce token has NOT landed on the Deployment yet.
+    if ctx.cupel.spec.mode != AssayMode::Remediate || pending.generation != ctx.generation {
+        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+        let status = ctx
+            .status(CupelPhase::WaitingProdQuiescent)
+            .target_lock(None)
+            .pending_bounce(None)
+            .snapshot_invalidations(0)
+            .ready(
+                "False",
+                "BounceCancelled",
+                "cancelled obsolete pending pod bounce after Cupel mode or generation change",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        return Ok(Some(ReconcileOutcome::RequeueImmediate));
+    }
+
+    let summary = ctx.last_assay().unwrap_or_else(|| {
+        AssaySummary::new(
+            pending.assay_id.clone(),
+            ctx.generation,
+            AssayVerdict::Diverged,
+            Some(DriftClass::InMemoryOrMissedEventDrift),
+            Some(RemediationActionKind::BounceController),
+            Vec::new(),
+            Some("reconciling pending target pod bounce".into()),
+        )
+    });
+
+    if target_st.uid != pending.target_uid
+        || target_st.generation != pending.target_generation
+        || !target_st.is_rollout_complete()
+    {
+        return wait_sibling_target_control(
+            ctx,
+            TargetControlConflict {
+                run_seq: None,
+                summary,
+                rv: ctx.rv,
+                has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
+                has_unversioned_crd: ctx.prev_has_unversioned_crd,
+                detail: "target workload UID, generation, or rollout changed before pending bounce applied".into(),
+            },
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
+    }
+
+    let expected_rev = TargetExpectedRevision::new(&pending.target_uid, pending.target_generation);
+    match cluster.bounce_target_pods(
+        ctx.target_ns,
+        &ctx.cupel.spec.target_ref,
+        &expected_rev,
+        &pending.assay_id,
+    ) {
+        Ok(()) => {
+            let status = ctx
+                .status(CupelPhase::Remediating)
+                .target_lock(None)
+                .pending_bounce(None)
+                .snapshot_invalidations(0)
+                .observed_field_managers(Vec::new())
+                .last_remediation_at(Some(ctx.now))
+                .remediation_generation(Some(ctx.generation))
+                .remediation_attempts(pending.attempt_number)
+                .last_remediation_assay_id(Some(pending.assay_id.clone()))
+                .last_remediation_outcome(Some(RemediationReceiptOutcome::Completed))
+                .ready(
+                    "False",
+                    "WaitingPostRemediationSettle",
+                    "bounced target pods; waiting for rollout and post-remediation quiet window",
+                )
+                .build();
+            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+            Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+                ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+            )))
+        }
+        Err(PortError::Conflict(msg)) => wait_sibling_target_control(
+            ctx,
+            TargetControlConflict {
+                run_seq: None,
+                summary,
+                rv: ctx.rv,
+                has_wildcard_rbac: ctx.prev_has_wildcard_rbac,
+                has_unversioned_crd: ctx.prev_has_unversioned_crd,
+                detail: msg,
+            },
+            cluster,
+            sandboxes,
+        )
+        .map(Some),
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) fn drive_active_fence(
@@ -443,6 +646,7 @@ pub(super) fn drive_active_fence(
     let receipt_assay_id = parsed_plan
         .as_ref()
         .and_then(|p| p.assay_id.clone())
+        .filter(|id| !id.trim().is_empty())
         .or_else(|| ctx.last_assay().map(|a| a.assay_id))
         .unwrap_or_else(|| {
             build_assay_id(
@@ -454,14 +658,39 @@ pub(super) fn drive_active_fence(
             )
         });
 
-    let Some(plan) = parsed_plan else {
+    // If a prior reconcile already persisted an Aborted decision for this exact
+    // assay ID (for example after a drain timeout or terminal scrub error) and
+    // crashed/failed while unfencing, proceed straight to unfence & cleanup
+    // without re-entering drain wait or executing abandoned scrub actions.
+    let already_aborted = ctx.prev_last_rem_assay_id.as_deref() == Some(receipt_assay_id.as_str())
+        && ctx.prev_rem_gen == Some(ctx.generation)
+        && ctx.prev_last_rem_outcome == Some(RemediationReceiptOutcome::Aborted);
+    if already_aborted {
+        let detail = ctx
+            .last_assay()
+            .and_then(|a| a.message)
+            .unwrap_or_else(|| "scrub plan previously aborted before unfencing".into());
+        return abort_fence_scrub(
+            ctx,
+            &receipt_assay_id,
+            &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
+            detail.clone(),
+            format!("scrub aborted ({detail}); unfenced target and scheduled fresh assessment"),
+            next_attempts,
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
+    }
+
+    let Some(plan) = parsed_plan.filter(PersistedFencePlan::is_complete_for_resume) else {
         return abort_fence_scrub(
             ctx,
             &receipt_assay_id,
             &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
-            "aborted scrub plan because cupeler.org/fence-plan annotation was missing or malformed"
+            "aborted scrub plan because cupeler.org/fence-plan annotation was missing, malformed, or incomplete"
                 .into(),
-            "fence-plan annotation missing or malformed; unfenced target without scrubbing and scheduled fresh assessment".into(),
+            "fence-plan annotation missing, malformed, or missing required fields (assayId/generation/fencedAtSecs); unfenced target without scrubbing and scheduled fresh assessment".into(),
             next_attempts,
             cluster,
             sandboxes,
@@ -549,8 +778,14 @@ pub(super) fn drive_active_fence(
         )?;
     }
 
-    let (accounted_attempts, accounted_rem_at, next_rv) =
-        persist_remediation_receipt(ctx, &receipt_assay_id, next_attempts, None, cluster)?;
+    let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
+        ctx,
+        &receipt_assay_id,
+        RemediationReceiptOutcome::Completed,
+        next_attempts,
+        None,
+        cluster,
+    )?;
 
     cluster.unfence_and_restart_target(
         ctx.target_ns,
@@ -568,6 +803,7 @@ pub(super) fn drive_active_fence(
         .remediation_generation(Some(ctx.generation))
         .remediation_attempts(accounted_attempts)
         .last_remediation_assay_id(Some(receipt_assay_id))
+        .last_remediation_outcome(Some(RemediationReceiptOutcome::Completed))
         .ready(
             "False",
             "WaitingPostRemediationSettle",

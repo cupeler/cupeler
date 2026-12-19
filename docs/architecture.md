@@ -166,8 +166,10 @@ flowchart TD
      `spec.discovery` / `spec.statusStrip` selectors are bounded by the target
      `ServiceAccount`'s RBAC (retrying `UnauthorizedDiscoveryPolicy` and
      `DiscoveryIncomplete` on the periodic schedule so external RBAC grants
-     recover without editing the `Cupel`, and verifying scrub RBAC pre-fence
-     before any scale-down); every delete/strip enforces target-SA
+     recover without editing the `Cupel`, requiring named `"delete"`—not
+     `"deletecollection"`—for object deletion preflight and `Remediate`
+     selectors, and keeping `recoveryEvidence` objects report-only rather than
+     auto-deleting ambiguous markers); every delete/strip enforces target-SA
      impersonation, `uid`/`resourceVersion` preconditions (treating
      already-terminating finalizing objects matching `uid` as idempotently
      deleted on retry), and `remediation.maxScrubOps` plus a
@@ -181,12 +183,16 @@ flowchart TD
      never clear unowned manual latches.
    - *In-memory / missed-event drift* (prod lacks objects or status that a
      clean start creates, including missing-in-prod controller `.status`):
-     `BounceTargetPods`, followed by waiting for rollout AND old-pod
-     termination completion (`observedGeneration >= generation`,
-     `status.replicas == spec.replicas`, `terminatingReplicas == 0`,
-     `live_owned_pods <= desired`, `updatedReplicas`, and `availableReplicas`),
-     refreshing `lastRemediationAtSecs` throughout rollout so a full fresh
-     `prodQuietPeriodSeconds` window runs after the new pods are ready.
+     write-ahead `pendingBounce` persisted on `CupelStatus` before calling
+     `BounceTargetPods` (reconciled against the target pod template's
+     `cupeler.org/restarted-generation` annotation on retry so a status conflict
+     or crash consumes `maxRemediationAttempts` exactly once), followed by
+     waiting for rollout AND old-pod termination completion
+     (`observedGeneration >= generation`, `status.replicas == spec.replicas`,
+     `terminatingReplicas == 0`, `live_owned_pods <= desired`,
+     `updatedReplicas`, and `availableReplicas`) and starting a full fresh
+     `prodQuietPeriodSeconds` window (`WaitingPostRemediationQuiet`) on the
+     first observed complete rollout—even if the rollout finished between polls.
    - *Leftover `.status` or orphaned child objects* (prod retains state that a
      clean start omits or mismatches): strict 2-phase ordering—write
      `Remediating` + `ActiveTargetLock` and **FenceTarget** (pause annotation /
@@ -197,15 +203,18 @@ flowchart TD
      `MAX_FENCE_DRAIN_WAIT_SECS = 120`, immediately cancelling obsolete scrubs via
      `FenceCancelled` without running scrub actions if `Cupel` switches away
      from `Remediate` or bumps generation mid-drain, or aborting via
-     `ScrubAbandoned` if `cupeler.org/fence-plan` is missing/corrupted), execute
+     `ScrubAbandoned` if `cupeler.org/fence-plan` is missing, malformed, or
+     missing required fields such as `fencedAtSecs`), execute
      **ScrubOrphanedObject / ScrubStaleStatus** inside a single shared
      `drive_active_fence` executor that aborts cleanly (`ScrubAbandoned`,
      restoring replicas and counting the attempt) on terminal
      `Forbidden`/`Conflict`/`Invalid` errors while retrying transient `Transport`
      errors, durably persist the attempt receipt (`lastRemediationAssayId`,
-     `remediationAttempts`, `remediationGeneration`, `lastRemediationAtSecs`)
-     *before* calling **UnfenceAndRestartTarget** so a crash across the
-     unfence/status gap never double-fences, and wait for rollout + fresh quiet
+     `lastRemediationOutcome: Completed | Aborted`, `remediationAttempts`,
+     `remediationGeneration`, `lastRemediationAtSecs`) *before* calling
+     **UnfenceAndRestartTarget** so a crash across the unfence/status gap never
+     double-fences and an interrupted abort goes straight to unfence & cleanup
+     without resuming abandoned scrub actions, and wait for rollout + fresh quiet
      period.
    - *Two-controller SSA oscillation / write war*: **CircuitBreak** persists
      `ActiveTargetLock` ahead of mutation (`Remediating` ->
