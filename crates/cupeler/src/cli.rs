@@ -1,0 +1,969 @@
+//! Command-line interface for `cupeler`.
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+use cupeler_types::Cupel;
+use kube::CustomResourceExt;
+use serde::Deserialize;
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
+
+enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn format_path(path: &[PathSeg<'_>]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            PathSeg::Key(k) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(k);
+            }
+            PathSeg::Index(idx) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "[{idx}]");
+            }
+        }
+    }
+    out
+}
+
+/// Serde [`Deserializer`] wrapper over `&serde_json::Value` that records the
+/// dotted path of every field skipped via `deserialize_ignored_any`, as well as
+/// the path of the first deserialization error, tracking unknown fields and
+/// type errors with exact fidelity to `Cupel`'s `Deserialize` impls (including
+/// `ObjectMeta`, nested structs, enums, maps, and `FieldsV1`).
+struct TrackingDeserializer<'de, 'a> {
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
+}
+
+impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            serde_json::Value::Null => visitor.visit_unit(),
+            serde_json::Value::Bool(b) => visitor.visit_bool(*b),
+            serde_json::Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    visitor.visit_u64(u)
+                } else if let Some(i) = n.as_i64() {
+                    visitor.visit_i64(i)
+                } else if let Some(f) = n.as_f64() {
+                    visitor.visit_f64(f)
+                } else {
+                    Err(serde::de::Error::custom("unsupported JSON number"))
+                }
+            }
+            serde_json::Value::String(s) => visitor.visit_borrowed_str(s),
+            serde_json::Value::Array(items) => visitor.visit_seq(TrackingSeqAccess {
+                items,
+                idx: 0,
+                path: self.path,
+                ignored: self.ignored,
+                error_path: self.error_path,
+            }),
+            serde_json::Value::Object(map) => visitor.visit_map(TrackingMapAccess {
+                iter: map.iter(),
+                pending: None,
+                path: self.path,
+                ignored: self.ignored,
+                error_path: self.error_path,
+            }),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.value.is_null() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            serde_json::Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+            serde_json::Value::Object(map) if map.len() == 1 => {
+                let (variant, value) = map.iter().next().expect("single-entry map");
+                visitor.visit_enum(TrackingEnumAccess {
+                    variant: variant.as_str(),
+                    value,
+                    path: self.path,
+                    ignored: self.ignored,
+                    error_path: self.error_path,
+                })
+            }
+            _ => self.value.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.ignored.push(format_path(self.path));
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
+    }
+}
+
+fn with_tracked_seg<'de, R, E>(
+    path: &mut Vec<PathSeg<'de>>,
+    error_path: &mut Option<String>,
+    seg: PathSeg<'de>,
+    f: impl FnOnce(&mut Vec<PathSeg<'de>>, &mut Option<String>) -> Result<R, E>,
+) -> Result<R, E> {
+    path.push(seg);
+    let res = f(path, error_path);
+    if res.is_err() && error_path.is_none() {
+        *error_path = Some(format_path(path));
+    }
+    path.pop();
+    res
+}
+
+struct TrackingSeqAccess<'de, 'a> {
+    items: &'de [serde_json::Value],
+    idx: usize,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
+}
+
+impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some(item) = self.items.get(self.idx) else {
+            return Ok(None);
+        };
+        let idx = self.idx;
+        self.idx += 1;
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Index(idx),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: item,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
+        .map(Some)
+    }
+}
+
+struct TrackingMapAccess<'de, 'a> {
+    iter: serde_json::map::Iter<'de>,
+    pending: Option<(&'de str, &'de serde_json::Value)>,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
+}
+
+impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((k, v)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.pending = Some((k.as_str(), v));
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(k.as_str()),
+            |_, _| seed.deserialize(k.as_str().into_deserializer()),
+        )
+        .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let (k, v) = self
+            .pending
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(k),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: v,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
+    }
+}
+
+struct TrackingEnumAccess<'de, 'a> {
+    variant: &'de str,
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
+}
+
+impl<'de, 'a> EnumAccess<'de> for TrackingEnumAccess<'de, 'a> {
+    type Error = serde_json::Error;
+    type Variant = TrackingVariantAccess<'de, 'a>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let variant = seed.deserialize(self.variant.into_deserializer())?;
+        Ok((
+            variant,
+            TrackingVariantAccess {
+                variant: self.variant,
+                value: self.value,
+                path: self.path,
+                ignored: self.ignored,
+                error_path: self.error_path,
+            },
+        ))
+    }
+}
+
+struct TrackingVariantAccess<'de, 'a> {
+    variant: &'de str,
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+    error_path: &'a mut Option<String>,
+}
+
+impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Deserialize::deserialize(self.value)
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                }
+                .deserialize_seq(visitor)
+            },
+        )
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                }
+                .deserialize_map(visitor)
+            },
+        )
+    }
+}
+
+fn deserialize_tracking_unknown_fields<'de, T: Deserialize<'de>>(
+    value: &'de serde_json::Value,
+) -> (Result<T, serde_json::Error>, Vec<String>, Option<String>) {
+    let mut path = Vec::new();
+    let mut ignored = Vec::new();
+    let mut error_path = None;
+    let result = T::deserialize(TrackingDeserializer {
+        value,
+        path: &mut path,
+        ignored: &mut ignored,
+        error_path: &mut error_path,
+    });
+    (result, ignored, error_path)
+}
+
+/// Parsed CLI subcommand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Emit the `Cupel` (`cupeler.org/v1alpha1`) CustomResourceDefinition YAML.
+    Crd,
+    /// Parse and validate a `Cupel` YAML manifest file.
+    Validate {
+        /// Path to the YAML file.
+        file: PathBuf,
+    },
+    /// Print crate version information.
+    Version,
+    /// Print CLI usage help.
+    Help,
+}
+
+/// Errors produced by CLI parsing or execution.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// Invalid or incomplete command-line arguments.
+    Usage(String),
+    /// Failed to read input file.
+    Io(String),
+    /// Invalid `Cupel` manifest YAML.
+    Validation(String),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(msg) => write!(f, "usage error: {msg}"),
+            Self::Io(msg) => write!(f, "io error: {msg}"),
+            Self::Validation(msg) => write!(f, "validation error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+const HELP_TEXT: &str = "\
+cupeler — clean-start reconciliation oracle for Kubernetes operators
+
+USAGE:
+    cupeler <COMMAND>
+
+COMMANDS:
+    crd              Print the cupeler.org/v1alpha1 Cupel CRD YAML
+    validate <FILE>  Validate a Cupel manifest file
+    version          Print version information
+    help             Print this help message
+";
+
+/// Parses command-line arguments (excluding `argv[0]`).
+pub fn parse_args<I, S>(args: I) -> Result<Command, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    match items.as_slice() {
+        [] => Ok(Command::Help),
+        [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => Ok(Command::Help),
+        [cmd] if cmd == "crd" => Ok(Command::Crd),
+        [cmd] if cmd == "version" || cmd == "--version" || cmd == "-V" => Ok(Command::Version),
+        [cmd, file] if cmd == "validate" => Ok(Command::Validate {
+            file: PathBuf::from(file),
+        }),
+        [cmd] if cmd == "validate" => Err(CliError::Usage(
+            "`validate` requires a <FILE> argument".into(),
+        )),
+        other => Err(CliError::Usage(format!(
+            "unrecognized arguments: {}",
+            other.join(" ")
+        ))),
+    }
+}
+
+fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError> {
+    let map = raw
+        .as_mapping()
+        .ok_or_else(|| CliError::Validation("Cupel manifest must be a YAML mapping".into()))?;
+    for key in map.keys() {
+        if key.as_str().is_none() {
+            return Err(CliError::Validation("non-string top-level key".into()));
+        }
+    }
+    if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
+        return Err(CliError::Validation(
+            "apiVersion must be `cupeler.org/v1alpha1`".into(),
+        ));
+    }
+    if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
+        return Err(CliError::Validation("kind must be `Cupel`".into()));
+    }
+    let raw_json: serde_json::Value =
+        serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
+    let (parsed, ignored, error_path) = deserialize_tracking_unknown_fields::<Cupel>(&raw_json);
+    if let Some(unknown) = ignored
+        .into_iter()
+        .find(|path| !matches!(path.as_str(), "apiVersion" | "kind"))
+    {
+        return Err(CliError::Validation(format!("unknown field `{unknown}`")));
+    }
+    let cupel = parsed.map_err(|e| match error_path.filter(|p| !p.is_empty()) {
+        Some(path) => CliError::Validation(format!("{path}: {e}")),
+        None => CliError::Validation(e.to_string()),
+    })?;
+    cupel
+        .validate()
+        .map_err(|errs| CliError::Validation(errs.join("; ")))?;
+    Ok(cupel)
+}
+
+/// Executes a parsed [`Command`], writing output to `out`.
+pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
+    match cmd {
+        Command::Crd => {
+            let yaml = serde_yaml_ng::to_string(&Cupel::crd())
+                .map_err(|e| CliError::Validation(e.to_string()))?;
+            out.write_all(yaml.as_bytes())
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            Ok(())
+        }
+        Command::Validate { file } => {
+            let content = fs::read_to_string(&file).map_err(|e| CliError::Io(e.to_string()))?;
+            let mut lines = Vec::new();
+            let mut non_empty_count = 0usize;
+            let mut first_err: Option<(usize, CliError)> = None;
+            for doc in serde_yaml_ng::Deserializer::from_str(&content) {
+                if first_err.is_some() {
+                    // Already failed on an earlier document; peek just far enough to
+                    // tell single-document files apart from multi-document bundles.
+                    let is_null = serde_yaml_ng::Value::deserialize(doc).is_ok_and(|v| v.is_null());
+                    if !is_null {
+                        non_empty_count += 1;
+                        break;
+                    }
+                    continue;
+                }
+                let raw = serde_yaml_ng::Value::deserialize(doc)
+                    .map_err(|e| CliError::Validation(e.to_string()))?;
+                if raw.is_null() {
+                    continue;
+                }
+                non_empty_count += 1;
+                match validate_cupel_document(raw) {
+                    Ok(cupel) => {
+                        let name = cupel.metadata.name.as_deref().unwrap_or("<unnamed>");
+                        lines.push(format!(
+                            "valid Cupel {name} targeting {}/{}",
+                            cupel.spec.target_ref.kind, cupel.spec.target_ref.name
+                        ));
+                    }
+                    Err(err) => {
+                        first_err = Some((non_empty_count, err));
+                    }
+                }
+            }
+            if let Some((idx, err)) = first_err {
+                return Err(if non_empty_count == 1 {
+                    err
+                } else {
+                    match err {
+                        CliError::Validation(msg) => {
+                            CliError::Validation(format!("document {idx}: {msg}"))
+                        }
+                        other => other,
+                    }
+                });
+            }
+            if lines.is_empty() {
+                return Err(CliError::Validation(
+                    "Cupel manifest must contain at least one YAML document".into(),
+                ));
+            }
+            for line in lines {
+                writeln!(out, "{line}").map_err(|e| CliError::Io(e.to_string()))?;
+            }
+            Ok(())
+        }
+        Command::Version => {
+            writeln!(out, "cupeler {}", env!("CARGO_PKG_VERSION"))
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            Ok(())
+        }
+        Command::Help => {
+            out.write_all(HELP_TEXT.as_bytes())
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+/// Parses and runs the CLI, returning a process exit code.
+pub fn run_cli<I, S>(args: I, out: &mut impl Write, err: &mut impl Write) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    match parse_args(args).and_then(|cmd| execute(cmd, out)) {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn parses_known_subcommands_and_rejects_bad_usage() {
+        assert_eq!(parse_args::<_, &str>([]), Ok(Command::Help));
+        assert_eq!(parse_args(["--help"]), Ok(Command::Help));
+        assert_eq!(parse_args(["crd"]), Ok(Command::Crd));
+        assert_eq!(parse_args(["--version"]), Ok(Command::Version));
+        assert_eq!(
+            parse_args(["validate", "foo.yaml"]),
+            Ok(Command::Validate {
+                file: PathBuf::from("foo.yaml")
+            })
+        );
+        assert!(matches!(parse_args(["validate"]), Err(CliError::Usage(_))));
+        assert!(matches!(parse_args(["unknown"]), Err(CliError::Usage(_))));
+    }
+
+    #[test]
+    fn executes_crd_version_help_and_validate() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["crd"], &mut out, &mut err), 0);
+        let crd_yaml = String::from_utf8(out).expect("utf8");
+        assert!(crd_yaml.contains("cupels.cupeler.org"));
+
+        let mut out = Vec::new();
+        assert_eq!(run_cli(["version"], &mut out, &mut err), 0);
+        assert!(String::from_utf8(out).expect("utf8").contains("cupeler"));
+
+        let mut out = Vec::new();
+        assert_eq!(run_cli(["help"], &mut out, &mut err), 0);
+        assert!(String::from_utf8(out).expect("utf8").contains("USAGE:"));
+
+        let mut tmp = NamedTempFile::new().expect("tmp");
+        writeln!(
+            tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: demo\nspec:\n  targetRef:\n    name: op"
+        )
+        .expect("write");
+
+        let mut out = Vec::new();
+        let path_str = tmp.path().to_str().expect("path").to_string();
+        assert_eq!(run_cli(["validate", &path_str], &mut out, &mut err), 0);
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("valid Cupel demo targeting Deployment/op")
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli(["validate", "/nonexistent/cupel.yaml"], &mut out, &mut err),
+            2
+        );
+        assert!(String::from_utf8(err).expect("utf8").contains("io error"));
+
+        let mut bad_tmp = NamedTempFile::new().expect("tmp");
+        writeln!(bad_tmp, "not: [valid").expect("write");
+        let bad_path = bad_tmp.path().to_str().expect("path").to_string();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &bad_path], &mut out, &mut err), 2);
+        assert!(
+            String::from_utf8(err)
+                .expect("utf8")
+                .contains("validation error")
+        );
+
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate"], &mut out, &mut err), 2);
+        assert!(
+            String::from_utf8(err)
+                .expect("utf8")
+                .contains("usage error")
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_fields_and_semantic_errors() {
+        let invalid_cases = [
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrips: []\n",
+                "unknown field",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  remediation:\n    cooldownSeconds: 5\n",
+                "spec.remediation.cooldownSeconds",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: WholeStatus\n      gvr:\n        version: v1\n        resource: services\n      bogus: 1\n",
+                "spec.statusStrip[0].bogus",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: SharedSliceByField\n      gvr:\n        group: \"\"\n        version: v1\n        resource: services\n      slicePath: [\"spec\", \"ports\"]\n      field: name\n      value: http\n",
+                "must start with `status`",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - kind: SharedSliceByField\n      gvr:\n        group: \"\"\n        version: v1\n        resource: services\n      slicePath: [\"status\", \"ports\"]\n",
+                "field",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namespace: tenant\nspec:\n  targetRef:\n    kind: StatefulSet\n    name: op\n    namespace: kube-system\n  prodQuietPeriodSeconds: 0\n",
+                "Deployment",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namesapce: tenant\nspec:\n  targetRef:\n    name: op\n    namespace: kube-system\n",
+                "metadata.namesapce",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  ownerReferences:\n    - apiVersion: v1\n      kind: ConfigMap\n      name: parent\n      uid: u-1\n      bogusRef: true\nspec:\n  targetRef:\n    name: op\n",
+                "metadata.ownerReferences[0].bogusRef",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\nstatus:\n  phase: Converged\n  bogusStatus: 1\n",
+                "status.bogusStatus",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\nbogusRoot: 1\n",
+                "unknown field `bogusRoot`",
+            ),
+            ("123: bad\n", "non-string top-level key"),
+            (
+                "apiVersion: v1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n",
+                "apiVersion must be `cupeler.org/v1alpha1`",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: ConfigMap\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n",
+                "kind must be `Cupel`",
+            ),
+            ("- list-not-mapping\n", "must be a YAML mapping"),
+        ];
+
+        for (yaml, needle) in invalid_cases {
+            let mut tmp = NamedTempFile::new().expect("tmp");
+            write!(tmp, "{yaml}").expect("write");
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let path = tmp.path().to_str().expect("path").to_string();
+            assert_eq!(run_cli(["validate", &path], &mut out, &mut err), 2);
+            let msg = String::from_utf8(err).expect("utf8");
+            assert!(
+                msg.contains(needle),
+                "expected `{needle}` in validation error `{msg}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_full_metadata_maps_fields_v1_status_and_explicit_nulls() {
+        let mut tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            tmp,
+            "\
+apiVersion: cupeler.org/v1alpha1
+kind: Cupel
+metadata:
+  name: demo
+  namespace: apps
+  generation: 2
+  labels:
+    custom.example.org/key: val
+  annotations:
+    note: hello
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: parent
+      uid: p-1
+      controller: true
+  managedFields:
+    - manager: kubectl
+      operation: Apply
+      fieldsV1:
+        f:spec:
+          f:mode: {{}}
+spec:
+  mode: Audit
+  targetRef:
+    name: op
+    namespace: null
+  podOverrides:
+    env:
+      LOG_LEVEL: debug
+status:
+  observedGeneration: 2
+  phase: Converged
+  conditions:
+    - type: Ready
+      status: \"True\"
+      reason: Converged
+      message: ok
+      lastTransitionTime: \"2026-01-01T00:00:00Z\"
+"
+        )
+        .expect("write");
+        let path = tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli(["validate", &path], &mut out, &mut err);
+        assert_eq!(
+            code,
+            0,
+            "unexpected validation error: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("valid Cupel demo targeting Deployment/op")
+        );
+    }
+
+    #[test]
+    fn validate_handles_multi_document_yaml_streams() {
+        let mut ok_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            ok_tmp,
+            "---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n---\n"
+        )
+        .expect("write");
+        let ok_path = ok_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &ok_path], &mut out, &mut err), 0);
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(stdout.contains("valid Cupel first targeting Deployment/op-a"));
+        assert!(stdout.contains("valid Cupel second targeting Deployment/op-b"));
+
+        let mut bad_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            bad_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n  bogusField: true\n"
+        )
+        .expect("write");
+        let bad_path = bad_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &bad_path], &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(stderr.contains("document 2"));
+        assert!(stderr.contains("spec.bogusField"));
+
+        let mut doc1_bad_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            doc1_bad_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: first\nspec:\n  targetRef:\n    name: op-a\n  firstDocBogus: true\n---\napiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: second\nspec:\n  targetRef:\n    name: op-b\n"
+        )
+        .expect("write");
+        let doc1_bad_path = doc1_bad_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &doc1_bad_path], &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(stderr.contains("document 1:"));
+        assert!(stderr.contains("spec.firstDocBogus"));
+
+        let mut empty_tmp = NamedTempFile::new().expect("tmp");
+        write!(empty_tmp, "---\n# comment only\n---\n").expect("write");
+        let empty_path = empty_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &empty_path], &mut out, &mut err), 2);
+        assert!(
+            String::from_utf8(err)
+                .expect("utf8")
+                .contains("at least one YAML document")
+        );
+    }
+
+    #[test]
+    fn tracking_deserializer_tracks_unknown_fields_across_scalars_and_enum_variants() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Inner {
+            signed: i64,
+            ratio: f64,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum SampleEnum {
+            Unit,
+            Newtype(Inner),
+            Tuple(Inner, bool),
+            Struct { inner: Inner },
+        }
+
+        let (res, ignored, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!("Unit"));
+        assert_eq!(res.expect("unit"), SampleEnum::Unit);
+        assert!(ignored.is_empty());
+        assert_eq!(err_path, None);
+
+        let (res, ignored, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({"Unit": null}));
+        assert_eq!(res.expect("unit map"), SampleEnum::Unit);
+        assert!(ignored.is_empty());
+        assert_eq!(err_path, None);
+
+        let (res, ignored, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Newtype": { "signed": -4, "ratio": 1.5, "typo": true }
+            }));
+        assert_eq!(
+            res.expect("newtype"),
+            SampleEnum::Newtype(Inner {
+                signed: -4,
+                ratio: 1.5,
+            })
+        );
+        assert_eq!(ignored, vec!["Newtype.typo".to_string()]);
+        assert_eq!(err_path, None);
+
+        let (res, ignored, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Tuple": [{ "signed": -1, "ratio": 0.5, "extra": 9 }, true]
+            }));
+        assert_eq!(
+            res.expect("tuple"),
+            SampleEnum::Tuple(
+                Inner {
+                    signed: -1,
+                    ratio: 0.5,
+                },
+                true,
+            )
+        );
+        assert_eq!(ignored, vec!["Tuple[0].extra".to_string()]);
+        assert_eq!(err_path, None);
+
+        let (res, ignored, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Struct": { "inner": { "signed": -2, "ratio": 2.25 }, "rogue": "x" }
+            }));
+        assert_eq!(
+            res.expect("struct"),
+            SampleEnum::Struct {
+                inner: Inner {
+                    signed: -2,
+                    ratio: 2.25,
+                }
+            }
+        );
+        assert_eq!(ignored, vec!["Struct.rogue".to_string()]);
+        assert_eq!(err_path, None);
+
+        // Type errors report the exact failing field path inside structs, arrays, and enums.
+        let (res, _, err_path) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Struct": { "inner": { "signed": "bad", "ratio": 2.25 } }
+            }));
+        assert!(res.is_err());
+        assert_eq!(err_path.as_deref(), Some("Struct.inner.signed"));
+
+        // Non-string/non-single-key values fall through to serde_json error reporting.
+        let (res, _, _) = deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!(42));
+        assert!(res.is_err());
+
+        // End-to-end CLI validate reports exact field path for type and enum variant errors.
+        let mut type_err_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            type_err_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: bad-type\nspec:\n  targetRef:\n    name: op\n  scheduleIntervalSeconds: \"abc\"\n"
+        )
+        .expect("write");
+        let type_err_path = type_err_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(["validate", &type_err_path], &mut out, &mut err), 2);
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("spec.scheduleIntervalSeconds: invalid type"),
+            "expected field path prefix in type error, got: {stderr}"
+        );
+
+        let mut variant_err_tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            variant_err_tmp,
+            "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: bad-variant\nspec:\n  targetRef:\n    name: op\n  statusStrip:\n    - gvr:\n        group: gateway.networking.k8s.io\n        version: v1\n        resource: httproutes\n      kind: BogusKind\n"
+        )
+        .expect("write");
+        let variant_err_path = variant_err_tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli(["validate", &variant_err_path], &mut out, &mut err),
+            2
+        );
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("spec.statusStrip[0].kind:"),
+            "expected indexed field path prefix in variant error, got: {stderr}"
+        );
+    }
+}
