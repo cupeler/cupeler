@@ -1,7 +1,9 @@
 //! Context, status builder, deterministic assay ID generation, and schedule
 //! timing helpers for [`super::reconcile_cupel`].
 
+use cupeler_core::discovery::is_generic_field_manager;
 use cupeler_core::hash::DeterministicHasher;
+use cupeler_sandbox::backend::SandboxBackend;
 use cupeler_types::{
     ActiveAssayStatus, ActiveTargetLock, AssaySummary, Cupel, CupelCondition, CupelPhase,
     CupelSpec, CupelStatus, PendingBounceStatus, RemediationReceiptOutcome,
@@ -9,8 +11,9 @@ use cupeler_types::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 
+use super::shadow_assay::teardown_all_sandboxes;
 use super::{MAX_SNAPSHOT_INVALIDATIONS, ReconcileOutcome};
-use crate::port::TargetWorkloadStatus;
+use crate::port::{ClusterPort, PortError, TargetWorkloadStatus};
 
 pub(super) struct ReconcileCtx<'a> {
     pub(super) cupel: &'a Cupel,
@@ -28,6 +31,7 @@ pub(super) struct ReconcileCtx<'a> {
     pub(super) prev_rem_gen: Option<i64>,
     pub(super) prev_rem_attempts: u32,
     pub(super) prev_last_rem_at: Option<u64>,
+    pub(super) prev_rollout_wait_started_at: Option<u64>,
     pub(super) prev_last_rem_assay_id: Option<String>,
     pub(super) prev_last_rem_outcome: Option<RemediationReceiptOutcome>,
     pub(super) prev_pending_bounce: Option<&'a PendingBounceStatus>,
@@ -90,6 +94,7 @@ impl<'a> ReconcileCtx<'a> {
             prev_rem_gen: prev_status.and_then(|s| s.remediation_generation),
             prev_rem_attempts: prev_status.map_or(0, |s| s.remediation_attempts),
             prev_last_rem_at: prev_status.and_then(|s| s.last_remediation_at_secs),
+            prev_rollout_wait_started_at: prev_status.and_then(|s| s.rollout_wait_started_at_secs),
             prev_last_rem_assay_id: prev_status.and_then(|s| s.last_remediation_assay_id.clone()),
             prev_last_rem_outcome: prev_status.and_then(|s| s.last_remediation_outcome),
             prev_pending_bounce: prev_status.and_then(|s| s.pending_bounce.as_ref()),
@@ -148,6 +153,28 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
+    /// Builds a clean reset status (clearing `last_assay`, `target_lock`,
+    /// `pending_bounce`, `snapshot_invalidations`, observed field managers,
+    /// remediation receipts/counters, and discovery flags) with
+    /// `observed_generation` set to `Some(self.generation)`.
+    pub(super) fn reset_status(&'a self, phase: CupelPhase) -> StatusBuilder<'a> {
+        self.status(phase)
+            .observed_generation(Some(self.generation))
+            .last_assay(None)
+            .target_lock(None)
+            .pending_bounce(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_remediation_at(None)
+            .rollout_wait_started_at(None)
+            .remediation_generation(None)
+            .remediation_attempts(0)
+            .last_remediation_assay_id(None)
+            .last_remediation_outcome(None)
+            .wildcard_rbac(false)
+            .unversioned_crd(false)
+    }
+
     pub(super) fn status(&'a self, phase: CupelPhase) -> StatusBuilder<'a> {
         let default_lock = if self.lock_verified_absent {
             None
@@ -188,6 +215,7 @@ impl<'a> ReconcileCtx<'a> {
             last_assay: self.last_assay(),
             next_assay_at_secs: None,
             last_remediation_at_secs: self.prev_last_rem_at,
+            rollout_wait_started_at_secs: None,
             remediation_generation: self.prev_rem_gen,
             remediation_attempts: self.prev_rem_attempts,
             last_remediation_assay_id: self.prev_last_rem_assay_id.clone(),
@@ -200,6 +228,38 @@ impl<'a> ReconcileCtx<'a> {
             snapshot_changed: None,
         }
     }
+}
+
+/// Persists `status` using `rv`, tears down all active sandboxes for the
+/// `Cupel`, and returns `outcome`, enforcing the reconciler's write-before-
+/// teardown invariant (`floor_run_seq` persisted before deletion) in one place.
+pub(super) fn commit_and_teardown(
+    ctx: &ReconcileCtx<'_>,
+    rv: Option<&str>,
+    status: CupelStatus,
+    outcome: ReconcileOutcome,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    cluster.update_cupel_status(ctx.ns, ctx.name, rv, status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(outcome)
+}
+
+/// Sets `next_assay_at_secs` from `spec.scheduleIntervalSeconds`, persists
+/// status before tearing down active sandboxes, and returns the matching
+/// periodic [`ReconcileOutcome`].
+pub(super) fn finish_periodic(
+    ctx: &ReconcileCtx<'_>,
+    rv: Option<&str>,
+    builder: StatusBuilder<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+    let status = builder.next_assay_at(deadline).build();
+    let outcome = periodic(ctx.now, deadline, ctx.cupel.spec.schedule_interval_seconds);
+    commit_and_teardown(ctx, rv, status, outcome, cluster, sandboxes)
 }
 
 /// Builds a collision-free assay identifier bounded well under Kubernetes' 63-char
@@ -313,6 +373,7 @@ pub(super) struct StatusBuilder<'a> {
     last_assay: Option<AssaySummary>,
     next_assay_at_secs: Option<u64>,
     last_remediation_at_secs: Option<u64>,
+    rollout_wait_started_at_secs: Option<u64>,
     remediation_generation: Option<i64>,
     remediation_attempts: u32,
     last_remediation_assay_id: Option<String>,
@@ -414,6 +475,11 @@ impl<'a> StatusBuilder<'a> {
         self
     }
 
+    pub(super) fn rollout_wait_started_at(mut self, ts: Option<u64>) -> Self {
+        self.rollout_wait_started_at_secs = ts;
+        self
+    }
+
     pub(super) fn remediation_generation(mut self, gen_n: Option<i64>) -> Self {
         self.remediation_generation = gen_n;
         self
@@ -500,6 +566,36 @@ impl<'a> StatusBuilder<'a> {
                 self.ctx.prev_conditions(),
             ));
         }
+        let unopted_shared_managers: Vec<&str> = self
+            .observed_field_managers
+            .iter()
+            .filter(|m| {
+                is_generic_field_manager(m)
+                    && !self
+                        .ctx
+                        .cupel
+                        .spec
+                        .discovery
+                        .field_managers
+                        .iter()
+                        .any(|explicit| explicit == *m)
+            })
+            .map(String::as_str)
+            .collect();
+        if !unopted_shared_managers.is_empty() {
+            let names = unopted_shared_managers.join(", ");
+            conditions.push(make_condition(
+                "CoverageReduced",
+                "True",
+                "SharedFieldManagerName",
+                &format!(
+                    "observed shared field manager name(s) [{names}] cannot be attributed cluster-wide; stale co-managed fields on unowned objects are only checked when the shadow writes the same path (configure spec.discovery.fieldManagers to opt in, which also claims ManagerOnly children written by that name)"
+                ),
+                self.observed_generation,
+                self.ctx.now,
+                self.ctx.prev_conditions(),
+            ));
+        }
         if let Some((count, msg)) = self.snapshot_changed {
             let reason = if count >= MAX_SNAPSHOT_INVALIDATIONS {
                 "SnapshotInvalidationLimitReached"
@@ -532,6 +628,7 @@ impl<'a> StatusBuilder<'a> {
             last_assay: self.last_assay,
             next_assay_at_secs: self.next_assay_at_secs,
             last_remediation_at_secs: self.last_remediation_at_secs,
+            rollout_wait_started_at_secs: self.rollout_wait_started_at_secs,
             remediation_generation: self.remediation_generation,
             remediation_attempts: self.remediation_attempts,
             last_remediation_assay_id: self.last_remediation_assay_id,

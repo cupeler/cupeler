@@ -50,7 +50,6 @@ dependencies = [
  "cupeler-core",
  "cupeler-sandbox",
  "cupeler-types",
- "k8s-openapi",
  "kube",
  "serde",
  "serde_json",

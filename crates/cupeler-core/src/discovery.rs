@@ -138,7 +138,6 @@ impl ControllerTargetInfo {
 pub fn validate_discovery_rbac(
     target: &ControllerTargetInfo,
     spec: &CupelSpec,
-    _cupel_ns: &str,
 ) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     let read_verbs = ["get", "list", "watch"];
@@ -431,6 +430,7 @@ pub fn is_reserved_system_manager(manager: &str) -> bool {
                 | "kube-scheduler"
                 | "kubelet"
                 | "cloud-controller-manager"
+                | "before-first-apply"
         )
         || lower.starts_with("kube-apiserver-")
 }
@@ -493,6 +493,19 @@ impl DiscoveredFootprint {
     pub fn is_confirmed_manager(&self, manager: &str) -> bool {
         self.confirmed_field_managers.contains(manager)
             || self.explicit_field_managers.contains(manager)
+    }
+
+    /// Returns confirmed generic manager names (such as kubebuilder's `"manager"`)
+    /// learned from shadow observation without explicit `spec.discovery.fieldManagers`
+    /// opt-in. Used for scoped quiescence/write-war attribution on strongly-owned
+    /// children and status-output resources.
+    #[must_use]
+    pub fn scoped_generic_confirmed_managers(&self) -> BTreeSet<String> {
+        self.confirmed_field_managers
+            .iter()
+            .filter(|m| is_generic_field_manager(m) && !self.explicit_field_managers.contains(*m))
+            .cloned()
+            .collect()
     }
 
     /// Returns `true` if `manager` can safely be used for pre-seed co-managed
@@ -1118,7 +1131,7 @@ mod tests {
             sandbox: Default::default(),
             remediation: Default::default(),
         };
-        assert!(validate_discovery_rbac(&target, &malicious, "tenant").is_err());
+        assert!(validate_discovery_rbac(&target, &malicious).is_err());
 
         let allowed = CupelSpec {
             discovery: DiscoveryPolicy {
@@ -1131,7 +1144,7 @@ mod tests {
             },
             ..malicious
         };
-        assert!(validate_discovery_rbac(&target, &allowed, "tenant").is_ok());
+        assert!(validate_discovery_rbac(&target, &allowed).is_ok());
     }
 
     #[test]
@@ -1328,7 +1341,7 @@ mod tests {
             )],
             ..DiscoveryPolicy::default()
         });
-        let errs = validate_discovery_rbac(&target, &explicit_non_listable, "apps")
+        let errs = validate_discovery_rbac(&target, &explicit_non_listable)
             .expect_err("non-listable extraOutputGvr must be rejected");
         assert!(errs.iter().any(|e| e.contains("non-listable")));
     }
@@ -1342,6 +1355,7 @@ mod tests {
         assert!(is_reserved_system_manager("kube-scheduler"));
         assert!(is_reserved_system_manager("cupeler"));
         assert!(is_reserved_system_manager("cupeler-replay"));
+        assert!(is_reserved_system_manager("before-first-apply"));
         assert!(is_generic_field_manager("manager"));
         assert!(is_generic_field_manager("helm"));
         assert!(is_generic_field_manager("kubectl-client-side-apply"));
@@ -1356,10 +1370,21 @@ mod tests {
         let mut fp = discover_footprint(&target, &test_spec(DiscoveryPolicy::default()));
         assert!(fp.target_managers.is_empty());
 
-        fp.add_confirmed_managers(["kubelet", "kube-apiserver", "manager", "myapp-reconciler"]);
+        fp.add_confirmed_managers([
+            "kubelet",
+            "kube-apiserver",
+            "before-first-apply",
+            "manager",
+            "myapp-reconciler",
+        ]);
         assert!(!fp.confirmed_field_managers.contains("kubelet"));
         assert!(!fp.confirmed_field_managers.contains("kube-apiserver"));
+        assert!(!fp.confirmed_field_managers.contains("before-first-apply"));
         assert!(fp.confirmed_field_managers.contains("manager"));
+        assert_eq!(
+            fp.scoped_generic_confirmed_managers(),
+            BTreeSet::from(["manager".to_string()])
+        );
         assert!(fp.confirmed_field_managers.contains("myapp-reconciler"));
         assert!(!fp.matches_unambiguous_comanaged_manager("manager"));
         assert!(!fp.matches_unambiguous_comanaged_manager("kubelet"));
@@ -1413,7 +1438,7 @@ mod tests {
             }],
             ..DiscoveryPolicy::default()
         });
-        assert!(validate_discovery_rbac(&target, &spec, "apps").is_ok());
+        assert!(validate_discovery_rbac(&target, &spec).is_ok());
 
         let fp = discover_footprint(&target, &spec);
         let cm_key = ObjectKey::namespaced(cm_gvr, "apps", "shared-cm");
@@ -1462,7 +1487,7 @@ mod tests {
         auto_spec.status_strip = vec![cupeler_types::StatusStripRule::whole_status(
             route_gvr.clone(),
         )];
-        assert!(validate_discovery_rbac(&target, &auto_spec, "apps").is_ok());
+        assert!(validate_discovery_rbac(&target, &auto_spec).is_ok());
         let auto_fp = discover_footprint(&target, &auto_spec);
         assert!(
             !auto_fp.has_unversioned_custom_resources,
@@ -1493,7 +1518,7 @@ mod tests {
             .push(cupeler_types::StatusStripRule::whole_status(
                 GvrSelector::new("example.io", "v1", "widgets"),
             ));
-        let errs = validate_discovery_rbac(&target, &bad_spec, "apps")
+        let errs = validate_discovery_rbac(&target, &bad_spec)
             .expect_err("unauthorized statusStrip must be rejected");
         assert!(errs.iter().any(|e| e.contains("statusStrip")));
     }
@@ -1534,7 +1559,7 @@ mod tests {
             ..DiscoveryPolicy::default()
         });
         spec.mode = AssayMode::Remediate;
-        let errs = validate_discovery_rbac(&target, &spec, "apps")
+        let errs = validate_discovery_rbac(&target, &spec)
             .expect_err("deletecollection alone must fail Remediate selector validation");
         assert!(errs.iter().any(|e| e.contains("extraChildSelector")));
     }
@@ -1575,7 +1600,7 @@ mod tests {
             route_gvr.clone(),
         )];
 
-        let errs = validate_discovery_rbac(&target_disjoint, &spec, "ns-a")
+        let errs = validate_discovery_rbac(&target_disjoint, &spec)
             .expect_err("disjoint read (ns-a) and status-write (ns-b) must fail validation");
         assert!(
             errs.iter().any(|e| e.contains("do not overlap")),
@@ -1611,7 +1636,7 @@ mod tests {
             ..Default::default()
         });
 
-        assert!(validate_discovery_rbac(&target_partial, &spec, "ns-a").is_ok());
+        assert!(validate_discovery_rbac(&target_partial, &spec).is_ok());
         let fp_partial = discover_footprint(&target_partial, &spec);
         let key_c = ObjectKey::namespaced(route_gvr, "ns-c", "r3");
         assert!(!fp_partial.allows_status_output(&key_a));

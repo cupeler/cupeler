@@ -11,7 +11,7 @@ use cupeler_types::{
 
 use super::shadow_assay::teardown_all_sandboxes;
 use super::status::{
-    ReconcileCtx, build_assay_id, next_schedule_deadline, periodic,
+    ReconcileCtx, build_assay_id, commit_and_teardown, finish_periodic,
     preserved_managers_across_restart,
 };
 use super::{FINALIZER_NAME, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome};
@@ -172,11 +172,14 @@ pub(super) fn wait_sibling_target_control(
     if let Some(run_seq) = conflict.run_seq {
         builder = builder.run_seq(run_seq);
     }
-    cluster.update_cupel_status(ctx.ns, ctx.name, conflict.rv, builder.build())?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(ReconcileOutcome::RequeueAfterSecs(
-        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-    ))
+    commit_and_teardown(
+        ctx,
+        conflict.rv,
+        builder.build(),
+        ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1)),
+        cluster,
+        sandboxes,
+    )
 }
 
 pub(super) fn handle_circuit_breaker(
@@ -275,14 +278,12 @@ pub(super) fn handle_circuit_breaker(
         .last_remediation_at(None)
         .ready("False", "CircuitBroken", ready_msg)
         .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
     let outcome = if owned_by_self {
         ReconcileOutcome::AwaitChange
     } else {
         ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1))
     };
-    Ok(Some(outcome))
+    commit_and_teardown(ctx, ctx.rv, status, outcome, cluster, sandboxes).map(Some)
 }
 
 /// Persists a durable remediation-attempt receipt (`lastRemediationAssayId`,
@@ -371,29 +372,24 @@ fn abort_fence_scrub(
         Some(&ctx.owner_tag),
         restart_token,
     )?;
-    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
-    let status = ctx
-        .status(CupelPhase::Diverged)
-        .observed_generation(Some(ctx.generation))
-        .last_assay(updated_assay)
-        .target_lock(None)
-        .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
-        .next_assay_at(deadline)
-        .last_remediation_at(Some(accounted_rem_at))
-        .remediation_generation(Some(ctx.generation))
-        .remediation_attempts(accounted_attempts)
-        .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
-        .last_remediation_outcome(Some(RemediationReceiptOutcome::Aborted))
-        .ready("False", "ScrubAbandoned", ready_msg)
-        .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(periodic(
-        ctx.now,
-        deadline,
-        ctx.cupel.spec.schedule_interval_seconds,
-    ))
+    finish_periodic(
+        ctx,
+        next_rv.as_deref(),
+        ctx.status(CupelPhase::Diverged)
+            .observed_generation(Some(ctx.generation))
+            .last_assay(updated_assay)
+            .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_remediation_at(Some(accounted_rem_at))
+            .remediation_generation(Some(ctx.generation))
+            .remediation_attempts(accounted_attempts)
+            .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
+            .last_remediation_outcome(Some(RemediationReceiptOutcome::Aborted))
+            .ready("False", "ScrubAbandoned", ready_msg),
+        cluster,
+        sandboxes,
+    )
 }
 
 /// Finalizes an aborted scrub whose target unfence already succeeded before a
@@ -412,31 +408,27 @@ pub(super) fn finish_interrupted_abort(
     {
         return Ok(None);
     }
-    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
     let detail = ctx
         .last_assay()
         .and_then(|a| a.message)
         .unwrap_or_else(|| "scrub plan aborted and target unfenced".into());
-    let status = ctx
-        .status(CupelPhase::Diverged)
-        .observed_generation(Some(ctx.generation))
-        .target_lock(None)
-        .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
-        .next_assay_at(deadline)
-        .ready(
-            "False",
-            "ScrubAbandoned",
-            format!("{detail}; unfenced target and scheduled fresh assessment"),
-        )
-        .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(Some(periodic(
-        ctx.now,
-        deadline,
-        ctx.cupel.spec.schedule_interval_seconds,
-    )))
+    finish_periodic(
+        ctx,
+        ctx.rv,
+        ctx.status(CupelPhase::Diverged)
+            .observed_generation(Some(ctx.generation))
+            .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .ready(
+                "False",
+                "ScrubAbandoned",
+                format!("{detail}; unfenced target and scheduled fresh assessment"),
+            ),
+        cluster,
+        sandboxes,
+    )
+    .map(Some)
 }
 
 pub(super) struct BounceCompletion<'a> {
@@ -492,11 +484,14 @@ pub(super) fn commit_bounce_completion(
     if let Some(summary) = completion.summary {
         builder = builder.last_assay(Some(summary));
     }
-    cluster.update_cupel_status(ctx.ns, ctx.name, completion.rv, builder.build())?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(ReconcileOutcome::RequeueAfterSecs(
-        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-    ))
+    commit_and_teardown(
+        ctx,
+        completion.rv,
+        builder.build(),
+        ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1)),
+        cluster,
+        sandboxes,
+    )
 }
 
 /// Confirms a write-ahead `BounceTargetPods` intent whose token already landed
@@ -570,9 +565,15 @@ pub(super) fn reconcile_pending_bounce(
                 "cancelled obsolete pending pod bounce after Cupel mode or generation change",
             )
             .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(Some(ReconcileOutcome::RequeueImmediate));
+        return commit_and_teardown(
+            ctx,
+            ctx.rv,
+            status,
+            ReconcileOutcome::RequeueImmediate,
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
     }
 
     let summary = ctx.last_assay().unwrap_or_else(|| {
@@ -589,7 +590,7 @@ pub(super) fn reconcile_pending_bounce(
 
     if target_st.uid != pending.target_uid
         || target_st.generation != pending.target_generation
-        || !target_st.is_rollout_complete()
+        || !target_st.is_rollout_progressed()
     {
         return wait_sibling_target_control(
             ctx,
@@ -715,11 +716,15 @@ pub(super) fn drive_active_fence(
                 "cancelled obsolete fence after Cupel generation or mode change; waiting for target settle",
             )
             .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
-            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-        )));
+        return commit_and_teardown(
+            ctx,
+            ctx.rv,
+            status,
+            ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1)),
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
     }
 
     let attempts_for_gen = if ctx.prev_rem_gen == Some(ctx.generation) {
@@ -912,11 +917,15 @@ pub(super) fn drive_active_fence(
             "unfenced target workload; waiting for rollout and post-remediation quiet window",
         )
         .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), next_status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(Some(ReconcileOutcome::RequeueAfterSecs(
-        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
-    )))
+    commit_and_teardown(
+        ctx,
+        next_rv.as_deref(),
+        next_status,
+        ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1)),
+        cluster,
+        sandboxes,
+    )
+    .map(Some)
 }
 
 pub(super) fn handle_oscillation(
@@ -939,8 +948,6 @@ pub(super) fn handle_oscillation(
         QuiescenceVerdict::SingleControllerHotLoop {
             key, rv_changes, ..
         } => {
-            let deadline =
-                next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
             let msg = format!(
                 "single-controller churn ({rv_changes} writes without generation advance); reporting only"
             );
@@ -960,25 +967,21 @@ pub(super) fn handle_oscillation(
                 }],
                 Some(msg.clone()),
             );
-            let status = ctx
-                .status(CupelPhase::Oscillating)
-                .observed_generation(Some(ctx.generation))
-                .snapshot_invalidations(0)
-                .observed_field_managers(Vec::new())
-                .last_assay(Some(summary))
-                .next_assay_at(deadline)
-                .last_remediation_at(None)
-                .wildcard_rbac(has_wildcard_rbac)
-                .unversioned_crd(has_unversioned_crd)
-                .ready("False", "SingleControllerHotLoop", &msg)
-                .build();
-            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-            Ok(periodic(
-                ctx.now,
-                deadline,
-                ctx.cupel.spec.schedule_interval_seconds,
-            ))
+            finish_periodic(
+                ctx,
+                ctx.rv,
+                ctx.status(CupelPhase::Oscillating)
+                    .observed_generation(Some(ctx.generation))
+                    .snapshot_invalidations(0)
+                    .observed_field_managers(Vec::new())
+                    .last_assay(Some(summary))
+                    .last_remediation_at(None)
+                    .wildcard_rbac(has_wildcard_rbac)
+                    .unversioned_crd(has_unversioned_crd)
+                    .ready("False", "SingleControllerHotLoop", &msg),
+                cluster,
+                sandboxes,
+            )
         }
         QuiescenceVerdict::TwoControllerWriteWar {
             key, rv_changes, ..
@@ -1072,12 +1075,15 @@ pub(super) fn handle_oscillation(
                     .unversioned_crd(has_unversioned_crd)
                     .ready("False", "CircuitBroken", ready_msg)
                     .build();
-                cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
-                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-                Ok(ReconcileOutcome::AwaitChange)
+                commit_and_teardown(
+                    ctx,
+                    next_rv.as_deref(),
+                    status,
+                    ReconcileOutcome::AwaitChange,
+                    cluster,
+                    sandboxes,
+                )
             } else {
-                let deadline =
-                    next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
                 let summary = AssaySummary::new(
                     assay_id,
                     ctx.generation,
@@ -1094,29 +1100,25 @@ pub(super) fn handle_oscillation(
                     }],
                     Some("multi-controller write war detected in prod".into()),
                 );
-                let status = ctx
-                    .status(CupelPhase::Oscillating)
-                    .observed_generation(Some(ctx.generation))
-                    .snapshot_invalidations(0)
-                    .observed_field_managers(Vec::new())
-                    .last_assay(Some(summary))
-                    .next_assay_at(deadline)
-                    .last_remediation_at(None)
-                    .wildcard_rbac(has_wildcard_rbac)
-                    .unversioned_crd(has_unversioned_crd)
-                    .ready(
-                        "False",
-                        "Oscillating",
-                        "production multi-controller write war detected",
-                    )
-                    .build();
-                cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-                Ok(periodic(
-                    ctx.now,
-                    deadline,
-                    ctx.cupel.spec.schedule_interval_seconds,
-                ))
+                finish_periodic(
+                    ctx,
+                    ctx.rv,
+                    ctx.status(CupelPhase::Oscillating)
+                        .observed_generation(Some(ctx.generation))
+                        .snapshot_invalidations(0)
+                        .observed_field_managers(Vec::new())
+                        .last_assay(Some(summary))
+                        .last_remediation_at(None)
+                        .wildcard_rbac(has_wildcard_rbac)
+                        .unversioned_crd(has_unversioned_crd)
+                        .ready(
+                            "False",
+                            "Oscillating",
+                            "production multi-controller write war detected",
+                        ),
+                    cluster,
+                    sandboxes,
+                )
             }
         }
         QuiescenceVerdict::InsufficientSamples

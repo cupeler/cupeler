@@ -1030,6 +1030,11 @@ pub struct CupelStatus {
     /// (refreshed on first observed complete rollout before starting quiet wait).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_remediation_at_secs: Option<u64>,
+    /// Epoch timestamp (seconds) when the current `WaitingTargetRollout` wait
+    /// began, used to bound unavailable/stalled target rollouts by
+    /// `spec.maxSettleTimeoutSeconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_wait_started_at_secs: Option<u64>,
     /// `metadata.generation` associated with `remediation_attempts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_generation: Option<i64>,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use cupeler_core::diff::diff_observables_with_shadow_writes;
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::ownership::observe_shadow_writes;
-use cupeler_core::quiescence::{QuiescenceVerdict, evaluate_quiescence};
+use cupeler_core::quiescence::QuiescenceVerdict;
 use cupeler_core::remediate::{RemediationStep, plan_divergence_remediation};
 use cupeler_core::sanitize::{SanitizedSeed, sanitize_snapshot};
 use cupeler_core::snapshot::{ClusterSnapshot, FieldPathSegment};
@@ -20,7 +20,7 @@ use cupeler_types::{
 };
 
 use super::status::{
-    ReconcileCtx, build_assay_id, next_schedule_deadline, periodic,
+    ReconcileCtx, build_assay_id, commit_and_teardown, finish_periodic,
     preserved_managers_across_restart, shadow_poll_interval_secs,
 };
 use super::target_control::{
@@ -28,8 +28,8 @@ use super::target_control::{
     wait_sibling_target_control,
 };
 use super::{
-    MAX_FENCE_PLAN_BYTES, MAX_SNAPSHOT_INVALIDATIONS, PROD_OSCILLATION_CHURN_THRESHOLD,
-    ReconcileOutcome, inspect_and_discover,
+    MAX_FENCE_PLAN_BYTES, MAX_SNAPSHOT_INVALIDATIONS, ReconcileOutcome, evaluate_prod_quiescence,
+    inspect_and_discover,
 };
 use crate::port::{
     ClusterPort, PersistedFencePlan, PersistedScrubAction, PortError, TargetExpectedRevision,
@@ -81,7 +81,6 @@ pub(super) fn finish_timeout_or_failure(
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
     let phase = match outcome.verdict {
         AssayVerdict::ShadowTimedOut => CupelPhase::Diverged,
         _ => CupelPhase::Inconclusive,
@@ -95,26 +94,22 @@ pub(super) fn finish_timeout_or_failure(
         Vec::new(),
         Some(outcome.message.clone()),
     );
-    let status = ctx
-        .status(phase)
-        .observed_generation(Some(ctx.generation))
-        .run_seq(outcome.run_seq)
-        .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
-        .last_assay(Some(summary))
-        .next_assay_at(deadline)
-        .last_remediation_at(None)
-        .wildcard_rbac(outcome.has_wildcard_rbac)
-        .unversioned_crd(outcome.has_unversioned_crd)
-        .ready("False", outcome.reason, &outcome.message)
-        .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, outcome.rv, status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(periodic(
-        ctx.now,
-        deadline,
-        ctx.cupel.spec.schedule_interval_seconds,
-    ))
+    finish_periodic(
+        ctx,
+        outcome.rv,
+        ctx.status(phase)
+            .observed_generation(Some(ctx.generation))
+            .run_seq(outcome.run_seq)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_assay(Some(summary))
+            .last_remediation_at(None)
+            .wildcard_rbac(outcome.has_wildcard_rbac)
+            .unversioned_crd(outcome.has_unversioned_crd)
+            .ready("False", outcome.reason, &outcome.message),
+        cluster,
+        sandboxes,
+    )
 }
 
 pub(super) struct ProvisionSandboxParams<'a> {
@@ -242,7 +237,6 @@ fn finish_quiescent_assay(
         data.shadow_changed_paths,
     );
     if divergences.is_empty() {
-        let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
         let summary = AssaySummary::new(
             data.assay_id,
             ctx.generation,
@@ -252,34 +246,30 @@ fn finish_quiescent_assay(
             Vec::new(),
             Some("prod matches clean-start shadow observable".into()),
         );
-        let status = ctx
-            .status(CupelPhase::Converged)
-            .observed_generation(Some(ctx.generation))
-            .run_seq(data.run_seq)
-            .snapshot_invalidations(0)
-            .observed_field_managers(data.observed_managers)
-            .last_assay(Some(summary))
-            .next_assay_at(deadline)
-            .last_remediation_at(None)
-            .remediation_generation(None)
-            .remediation_attempts(0)
-            .last_remediation_assay_id(None)
-            .last_remediation_outcome(None)
-            .wildcard_rbac(data.footprint.has_wildcard_rbac)
-            .unversioned_crd(data.footprint.has_unversioned_custom_resources)
-            .ready(
-                "True",
-                "Converged",
-                "prod matches clean-start shadow observable",
-            )
-            .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(periodic(
-            ctx.now,
-            deadline,
-            ctx.cupel.spec.schedule_interval_seconds,
-        ));
+        return finish_periodic(
+            ctx,
+            ctx.rv,
+            ctx.status(CupelPhase::Converged)
+                .observed_generation(Some(ctx.generation))
+                .run_seq(data.run_seq)
+                .snapshot_invalidations(0)
+                .observed_field_managers(data.observed_managers)
+                .last_assay(Some(summary))
+                .last_remediation_at(None)
+                .remediation_generation(None)
+                .remediation_attempts(0)
+                .last_remediation_assay_id(None)
+                .last_remediation_outcome(None)
+                .wildcard_rbac(data.footprint.has_wildcard_rbac)
+                .unversioned_crd(data.footprint.has_unversioned_custom_resources)
+                .ready(
+                    "True",
+                    "Converged",
+                    "prod matches clean-start shadow observable",
+                ),
+            cluster,
+            sandboxes,
+        );
     }
 
     let plan = plan_divergence_remediation(&divergences, data.seed, data.prod, &ctx.cupel.spec);
@@ -357,7 +347,6 @@ fn finish_quiescent_assay(
         || unauthorized_scrub.is_some()
         || fence_plan_too_large
     {
-        let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
         let (reason, message, rem_gen, rem_attempts) = if exceeds_cap {
             (
                 "MaxScrubOpsExceeded",
@@ -409,28 +398,24 @@ fn finish_quiescent_assay(
             divergences,
             Some(message.clone()),
         );
-        let status = ctx
-            .status(CupelPhase::Diverged)
-            .observed_generation(Some(ctx.generation))
-            .run_seq(data.run_seq)
-            .snapshot_invalidations(0)
-            .observed_field_managers(data.observed_managers)
-            .last_assay(Some(summary))
-            .next_assay_at(deadline)
-            .last_remediation_at(None)
-            .remediation_generation(rem_gen)
-            .remediation_attempts(rem_attempts)
-            .wildcard_rbac(data.footprint.has_wildcard_rbac)
-            .unversioned_crd(data.footprint.has_unversioned_custom_resources)
-            .ready("False", reason, &message)
-            .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(periodic(
-            ctx.now,
-            deadline,
-            ctx.cupel.spec.schedule_interval_seconds,
-        ));
+        return finish_periodic(
+            ctx,
+            ctx.rv,
+            ctx.status(CupelPhase::Diverged)
+                .observed_generation(Some(ctx.generation))
+                .run_seq(data.run_seq)
+                .snapshot_invalidations(0)
+                .observed_field_managers(data.observed_managers)
+                .last_assay(Some(summary))
+                .last_remediation_at(None)
+                .remediation_generation(rem_gen)
+                .remediation_attempts(rem_attempts)
+                .wildcard_rbac(data.footprint.has_wildcard_rbac)
+                .unversioned_crd(data.footprint.has_unversioned_custom_resources)
+                .ready("False", reason, &message),
+            cluster,
+            sandboxes,
+        );
     }
 
     let expected_rev = TargetExpectedRevision::from_status(data.target_st);
@@ -621,10 +606,8 @@ pub(super) fn invalidate_active_sandbox(
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    sandboxes.teardown_sandbox(assay_id)?;
     let count = ctx.prev_snapshot_invalidations.saturating_add(1);
     if count >= MAX_SNAPSHOT_INVALIDATIONS {
-        let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
         let summary = AssaySummary::new(
             assay_id.to_string(),
             ctx.generation,
@@ -643,18 +626,12 @@ pub(super) fn invalidate_active_sandbox(
             .last_assay(Some(summary))
             .snapshot_invalidations(0)
             .snapshot_changed(Some((count, detail.to_string())))
-            .next_assay_at(deadline)
             .last_remediation_at(None)
             .ready("False", "SnapshotInvalidationLimitReached", detail);
         if clear_observed_managers {
             builder = builder.observed_field_managers(Vec::new());
         }
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, builder.build())?;
-        return Ok(periodic(
-            ctx.now,
-            deadline,
-            ctx.cupel.spec.schedule_interval_seconds,
-        ));
+        return finish_periodic(ctx, ctx.rv, builder, cluster, sandboxes);
     }
 
     let mut builder = ctx
@@ -666,8 +643,14 @@ pub(super) fn invalidate_active_sandbox(
     if clear_observed_managers {
         builder = builder.observed_field_managers(Vec::new());
     }
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, builder.build())?;
-    Ok(ReconcileOutcome::RequeueImmediate)
+    commit_and_teardown(
+        ctx,
+        ctx.rv,
+        builder.build(),
+        ReconcileOutcome::RequeueImmediate,
+        cluster,
+        sandboxes,
+    )
 }
 
 pub(super) struct QuiescentShadowCtx<'a, 's> {
@@ -714,7 +697,6 @@ pub(super) fn handle_quiescent_shadow(
             &prod,
             &effective_footprint,
             &ctx.cupel.spec,
-            ctx.target_ns,
         ));
         if refined_seed.as_ref() != baseline_seed {
             let observed_list = non_explicit_confirmed_managers(&effective_footprint);
@@ -888,7 +870,7 @@ pub(super) fn poll_active_assay(
 
     let target_valid = target_st.uid == active.target_uid
         && target_st.generation == active.target_generation
-        && target_st.is_rollout_complete()
+        && target_st.is_rollout_progressed()
         && !target_st.annotations.contains_key(ctx.pause_annotation);
     if !target_valid {
         return invalidate_active_sandbox(
@@ -950,13 +932,7 @@ pub(super) fn poll_active_assay(
                 &footprint,
                 ctx.prev_last_rem_at,
             )?;
-            let q_verdict = evaluate_quiescence(
-                &frames,
-                ctx.cupel.spec.prod_quiet_period_seconds,
-                PROD_OSCILLATION_CHURN_THRESHOLD,
-                Some(&footprint.target_managers),
-                ctx.prev_last_rem_at,
-            );
+            let q_verdict = evaluate_prod_quiescence(ctx, &footprint, &frames, cluster)?;
             match q_verdict {
                 QuiescenceVerdict::Quiescent { .. } => {}
                 QuiescenceVerdict::SingleControllerHotLoop { .. }
@@ -986,7 +962,7 @@ pub(super) fn poll_active_assay(
                 }
             }
             let prod = cluster.snapshot_cluster(&footprint, ctx.target_ns)?;
-            let current_seed = sanitize_snapshot(&prod, &footprint, &ctx.cupel.spec, ctx.target_ns);
+            let current_seed = sanitize_snapshot(&prod, &footprint, &ctx.cupel.spec);
             if current_seed.digest() != active.snapshot_digest {
                 return invalidate_active_sandbox(
                     ctx,

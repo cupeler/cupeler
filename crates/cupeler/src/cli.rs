@@ -6,287 +6,299 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use cupeler_types::Cupel;
-use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
-    JSONSchemaProps, JSONSchemaPropsOrArray, JSONSchemaPropsOrBool,
-};
 use kube::CustomResourceExt;
 use serde::Deserialize;
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
 
-fn collect_all_of_branches<'a>(schema: &'a JSONSchemaProps, out: &mut Vec<&'a JSONSchemaProps>) {
-    if schema.type_.as_deref() == Some("null") {
-        return;
-    }
-    out.push(schema);
-    if let Some(all_of) = &schema.all_of {
-        for sub in all_of {
-            collect_all_of_branches(sub, out);
-        }
-    }
-    for union_list in [&schema.any_of, &schema.one_of].into_iter().flatten() {
-        let non_null: Vec<&JSONSchemaProps> = union_list
-            .iter()
-            .filter(|c| c.type_.as_deref() != Some("null"))
-            .collect();
-        if non_null.len() == 1 {
-            collect_all_of_branches(non_null[0], out);
-        }
-    }
+enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
 }
 
-fn schema_allows_null(schema: &JSONSchemaProps) -> bool {
-    if schema.nullable == Some(true)
-        || schema.type_.as_deref() == Some("null")
-        || schema.x_kubernetes_preserve_unknown_fields == Some(true)
-    {
-        return true;
-    }
-    if let Some(allowed) = &schema.enum_
-        && allowed.iter().any(|item| item.0.is_null())
-    {
-        return true;
-    }
-    for union_list in [&schema.any_of, &schema.one_of].into_iter().flatten() {
-        if union_list.iter().any(schema_allows_null) {
-            return true;
-        }
-    }
-    if let Some(all_of) = &schema.all_of
-        && !all_of.is_empty()
-    {
-        return all_of.iter().all(schema_allows_null);
-    }
-    schema.type_.is_none()
-        && schema.enum_.is_none()
-        && schema.any_of.is_none()
-        && schema.one_of.is_none()
-        && schema.properties.is_none()
-        && schema.items.is_none()
-}
-
-fn json_value_matches_schema_type(val: &serde_json::Value, schema_type: &str) -> bool {
-    match schema_type {
-        "object" => val.is_object(),
-        "array" => val.is_array(),
-        "string" => val.is_string(),
-        "boolean" => val.is_boolean(),
-        "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
-        "number" => val.is_number(),
-        "null" => val.is_null(),
-        _ => true,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum UnionMatchTier {
-    /// Match top-level type, enum, required keys, and nested property types/enums.
-    Strict,
-    /// Match top-level type, enum, and nested property types/enums (ignoring missing `required`).
-    RelaxedRequired,
-    /// Match top-level type and enum discriminators (ignoring nested property type mismatches).
-    DiscriminatorOnly,
-    /// Match top-level JSON value kind only.
-    TopLevelType,
-}
-
-fn value_matches_union_branch(
-    val: &serde_json::Value,
-    schema: &JSONSchemaProps,
-    tier: UnionMatchTier,
-) -> bool {
-    if val.is_null() {
-        return schema_allows_null(schema);
-    }
-    let mut sub_branches = Vec::new();
-    collect_all_of_branches(schema, &mut sub_branches);
-    for b in &sub_branches {
-        if let Some(t) = b.type_.as_deref()
-            && !json_value_matches_schema_type(val, t)
-        {
-            return false;
-        }
-        if matches!(tier, UnionMatchTier::TopLevelType) {
-            continue;
-        }
-        if let Some(allowed) = &b.enum_
-            && !allowed.is_empty()
-            && !allowed.iter().any(|item| &item.0 == val)
-        {
-            return false;
-        }
-        if let serde_json::Value::Object(map) = val {
-            if matches!(tier, UnionMatchTier::Strict)
-                && let Some(required) = &b.required
-                && required.iter().any(|k| !map.contains_key(k))
-            {
-                return false;
-            }
-            if let Some(props) = &b.properties {
-                for (k, prop_val) in map {
-                    if let Some(prop_schema) = props.get(k) {
-                        if matches!(tier, UnionMatchTier::DiscriminatorOnly) {
-                            let mut prop_branches = Vec::new();
-                            collect_all_of_branches(prop_schema, &mut prop_branches);
-                            if prop_branches.iter().any(|pb| {
-                                pb.enum_.as_ref().is_some_and(|allowed| {
-                                    !allowed.is_empty()
-                                        && !allowed.iter().any(|item| &item.0 == prop_val)
-                                })
-                            }) {
-                                return false;
-                            }
-                        } else if !value_matches_union_branch(prop_val, prop_schema, tier) {
-                            return false;
-                        }
-                    }
+fn format_path(path: &[PathSeg<'_>]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            PathSeg::Key(k) => {
+                if !out.is_empty() {
+                    out.push('.');
                 }
+                out.push_str(k);
+            }
+            PathSeg::Index(idx) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "[{idx}]");
             }
         }
     }
-    true
+    out
 }
 
-fn check_unknown_fields_against_schema(
-    val: &serde_json::Value,
-    schema: &JSONSchemaProps,
-    path: &str,
-) -> Result<(), CliError> {
-    let mut branches = Vec::new();
-    collect_all_of_branches(schema, &mut branches);
-    if branches
-        .iter()
-        .any(|b| b.x_kubernetes_preserve_unknown_fields == Some(true))
-    {
-        return Ok(());
-    }
+/// Serde [`Deserializer`] wrapper over `&serde_json::Value` that records the
+/// dotted path of every field skipped via `deserialize_ignored_any`, tracking
+/// unknown fields with exact fidelity to `Cupel`'s `Deserialize` impls (including
+/// `ObjectMeta`, nested structs, enums, maps, and `FieldsV1`).
+struct TrackingDeserializer<'de, 'a> {
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+}
 
-    // Handle genuine multi-branch anyOf / oneOf unions: filter candidates to
-    // type/enum/required-compatible branches before accepting `Ok(())`, so a
-    // non-matching primitive or variant branch cannot bypass unknown-field checks.
-    for branch in &branches {
-        for union_list in [&branch.any_of, &branch.one_of].into_iter().flatten() {
-            let non_null: Vec<&JSONSchemaProps> = union_list
-                .iter()
-                .filter(|c| c.type_.as_deref() != Some("null"))
-                .collect();
-            if non_null.len() > 1 {
-                let mut candidates = Vec::new();
-                for tier in [
-                    UnionMatchTier::Strict,
-                    UnionMatchTier::RelaxedRequired,
-                    UnionMatchTier::DiscriminatorOnly,
-                    UnionMatchTier::TopLevelType,
-                ] {
-                    candidates = non_null
-                        .iter()
-                        .copied()
-                        .filter(|c| value_matches_union_branch(val, c, tier))
-                        .collect();
-                    if !candidates.is_empty() {
-                        break;
-                    }
-                }
-                let mut first_err: Option<CliError> = None;
-                let mut matched = false;
-                for candidate in candidates {
-                    match check_unknown_fields_against_schema(val, candidate, path) {
-                        Ok(()) => {
-                            matched = true;
-                            break;
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-                if !matched && let Some(err) = first_err {
-                    return Err(err);
-                }
-            }
-        }
-    }
+impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
+    type Error = serde_json::Error;
 
-    match val {
-        serde_json::Value::Object(map) => {
-            let has_any_props = branches.iter().any(|b| b.properties.is_some());
-            let allows_any_additional = branches.iter().any(|b| {
-                matches!(
-                    &b.additional_properties,
-                    Some(JSONSchemaPropsOrBool::Bool(true))
-                )
-            });
-            let forbid_additional = branches.iter().any(|b| {
-                matches!(
-                    &b.additional_properties,
-                    Some(JSONSchemaPropsOrBool::Bool(false))
-                )
-            });
-            let additional_schemas: Vec<&JSONSchemaProps> = branches
-                .iter()
-                .filter_map(|b| match &b.additional_properties {
-                    Some(JSONSchemaPropsOrBool::Schema(ap)) => Some(ap.as_ref()),
-                    _ => None,
-                })
-                .collect();
-
-            for (k, child) in map {
-                let child_path = if path.is_empty() {
-                    k.clone()
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            serde_json::Value::Null => visitor.visit_unit(),
+            serde_json::Value::Bool(b) => visitor.visit_bool(*b),
+            serde_json::Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    visitor.visit_u64(u)
+                } else if let Some(i) = n.as_i64() {
+                    visitor.visit_i64(i)
+                } else if let Some(f) = n.as_f64() {
+                    visitor.visit_f64(f)
                 } else {
-                    format!("{path}.{k}")
-                };
-                let matching_prop_schemas: Vec<&JSONSchemaProps> = branches
-                    .iter()
-                    .filter_map(|b| b.properties.as_ref().and_then(|p| p.get(k)))
-                    .collect();
-
-                if !matching_prop_schemas.is_empty() {
-                    for prop_schema in matching_prop_schemas {
-                        check_unknown_fields_against_schema(child, prop_schema, &child_path)?;
-                    }
-                } else if !additional_schemas.is_empty() {
-                    for ap in &additional_schemas {
-                        check_unknown_fields_against_schema(child, ap, &child_path)?;
-                    }
-                } else if !allows_any_additional && (has_any_props || forbid_additional) {
-                    return Err(CliError::Validation(format!(
-                        "unknown field `{child_path}`"
-                    )));
+                    Err(serde::de::Error::custom("unsupported JSON number"))
                 }
             }
-            Ok(())
+            serde_json::Value::String(s) => visitor.visit_borrowed_str(s),
+            serde_json::Value::Array(items) => visitor.visit_seq(TrackingSeqAccess {
+                items,
+                idx: 0,
+                path: self.path,
+                ignored: self.ignored,
+            }),
+            serde_json::Value::Object(map) => visitor.visit_map(TrackingMapAccess {
+                iter: map.iter(),
+                pending: None,
+                path: self.path,
+                ignored: self.ignored,
+            }),
         }
-        serde_json::Value::Array(items) => {
-            for branch in &branches {
-                match &branch.items {
-                    Some(JSONSchemaPropsOrArray::Schema(item_schema)) => {
-                        for (idx, item) in items.iter().enumerate() {
-                            check_unknown_fields_against_schema(
-                                item,
-                                item_schema,
-                                &format!("{path}[{idx}]"),
-                            )?;
-                        }
-                    }
-                    Some(JSONSchemaPropsOrArray::Schemas(schemas)) => {
-                        for (idx, item) in items.iter().enumerate() {
-                            if let Some(item_schema) = schemas.get(idx) {
-                                check_unknown_fields_against_schema(
-                                    item,
-                                    item_schema,
-                                    &format!("{path}[{idx}]"),
-                                )?;
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
     }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.value.is_null() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            serde_json::Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+            serde_json::Value::Object(map) if map.len() == 1 => {
+                let (variant, value) = map.iter().next().expect("single-entry map");
+                visitor.visit_enum(TrackingEnumAccess {
+                    variant: variant.as_str(),
+                    value,
+                    path: self.path,
+                    ignored: self.ignored,
+                })
+            }
+            _ => self.value.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.ignored.push(format_path(self.path));
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
+    }
+}
+
+struct TrackingSeqAccess<'de, 'a> {
+    items: &'de [serde_json::Value],
+    idx: usize,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+}
+
+impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some(item) = self.items.get(self.idx) else {
+            return Ok(None);
+        };
+        let idx = self.idx;
+        self.idx += 1;
+        self.path.push(PathSeg::Index(idx));
+        let res = seed.deserialize(TrackingDeserializer {
+            value: item,
+            path: self.path,
+            ignored: self.ignored,
+        });
+        self.path.pop();
+        res.map(Some)
+    }
+}
+
+struct TrackingMapAccess<'de, 'a> {
+    iter: serde_json::map::Iter<'de>,
+    pending: Option<(&'de str, &'de serde_json::Value)>,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+}
+
+impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((k, v)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.pending = Some((k.as_str(), v));
+        seed.deserialize(k.as_str().into_deserializer()).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let (k, v) = self
+            .pending
+            .take()
+            .ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
+        self.path.push(PathSeg::Key(k));
+        let res = seed.deserialize(TrackingDeserializer {
+            value: v,
+            path: self.path,
+            ignored: self.ignored,
+        });
+        self.path.pop();
+        res
+    }
+}
+
+struct TrackingEnumAccess<'de, 'a> {
+    variant: &'de str,
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+}
+
+impl<'de, 'a> EnumAccess<'de> for TrackingEnumAccess<'de, 'a> {
+    type Error = serde_json::Error;
+    type Variant = TrackingVariantAccess<'de, 'a>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let variant = seed.deserialize(self.variant.into_deserializer())?;
+        Ok((
+            variant,
+            TrackingVariantAccess {
+                variant: self.variant,
+                value: self.value,
+                path: self.path,
+                ignored: self.ignored,
+            },
+        ))
+    }
+}
+
+struct TrackingVariantAccess<'de, 'a> {
+    variant: &'de str,
+    value: &'de serde_json::Value,
+    path: &'a mut Vec<PathSeg<'de>>,
+    ignored: &'a mut Vec<String>,
+}
+
+impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Deserialize::deserialize(self.value)
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        self.path.push(PathSeg::Key(self.variant));
+        let res = seed.deserialize(TrackingDeserializer {
+            value: self.value,
+            path: self.path,
+            ignored: self.ignored,
+        });
+        self.path.pop();
+        res
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.path.push(PathSeg::Key(self.variant));
+        let res = TrackingDeserializer {
+            value: self.value,
+            path: self.path,
+            ignored: self.ignored,
+        }
+        .deserialize_seq(visitor);
+        self.path.pop();
+        res
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.path.push(PathSeg::Key(self.variant));
+        let res = TrackingDeserializer {
+            value: self.value,
+            path: self.path,
+            ignored: self.ignored,
+        }
+        .deserialize_map(visitor);
+        self.path.pop();
+        res
+    }
+}
+
+fn deserialize_tracking_unknown_fields<'de, T: Deserialize<'de>>(
+    value: &'de serde_json::Value,
+) -> (Result<T, serde_json::Error>, Vec<String>) {
+    let mut path = Vec::new();
+    let mut ignored = Vec::new();
+    let result = T::deserialize(TrackingDeserializer {
+        value,
+        path: &mut path,
+        ignored: &mut ignored,
+    });
+    (result, ignored)
 }
 
 /// Parsed CLI subcommand.
@@ -366,21 +378,13 @@ where
     }
 }
 
-fn validate_cupel_document(
-    raw: serde_yaml_ng::Value,
-    root_props: Option<&std::collections::BTreeMap<String, JSONSchemaProps>>,
-) -> Result<Cupel, CliError> {
+fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError> {
     let map = raw
         .as_mapping()
         .ok_or_else(|| CliError::Validation("Cupel manifest must be a YAML mapping".into()))?;
     for key in map.keys() {
-        let Some(k) = key.as_str() else {
+        if key.as_str().is_none() {
             return Err(CliError::Validation("non-string top-level key".into()));
-        };
-        if !matches!(k, "apiVersion" | "kind" | "metadata" | "spec" | "status") {
-            return Err(CliError::Validation(format!(
-                "unknown top-level field `{k}`"
-            )));
         }
     }
     if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
@@ -392,49 +396,15 @@ fn validate_cupel_document(
         return Err(CliError::Validation("kind must be `Cupel`".into()));
     }
     let raw_json: serde_json::Value =
-        serde_yaml_ng::from_value(raw.clone()).map_err(|e| CliError::Validation(e.to_string()))?;
-    if let Some(meta_val) = raw_json.get("metadata") {
-        let Some(meta_obj) = meta_val.as_object() else {
-            return Err(CliError::Validation(
-                "`metadata` must be a YAML mapping".into(),
-            ));
-        };
-        for k in meta_obj.keys() {
-            if !matches!(
-                k.as_str(),
-                "annotations"
-                    | "creationTimestamp"
-                    | "deletionGracePeriodSeconds"
-                    | "deletionTimestamp"
-                    | "finalizers"
-                    | "generateName"
-                    | "generation"
-                    | "labels"
-                    | "managedFields"
-                    | "name"
-                    | "namespace"
-                    | "ownerReferences"
-                    | "resourceVersion"
-                    | "selfLink"
-                    | "uid"
-            ) {
-                return Err(CliError::Validation(format!(
-                    "unknown field `metadata.{k}`"
-                )));
-            }
-        }
-    }
-    if let Some(root_props) = root_props {
-        for section in ["spec", "status"] {
-            if let (Some(section_val), Some(section_schema)) =
-                (raw_json.get(section), root_props.get(section))
-            {
-                check_unknown_fields_against_schema(section_val, section_schema, section)?;
-            }
-        }
-    }
-    let cupel: Cupel =
         serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
+    let (parsed, ignored) = deserialize_tracking_unknown_fields::<Cupel>(&raw_json);
+    if let Some(unknown) = ignored
+        .into_iter()
+        .find(|path| !matches!(path.as_str(), "apiVersion" | "kind"))
+    {
+        return Err(CliError::Validation(format!("unknown field `{unknown}`")));
+    }
+    let cupel = parsed.map_err(|e| CliError::Validation(e.to_string()))?;
     cupel
         .validate()
         .map_err(|errs| CliError::Validation(errs.join("; ")))?;
@@ -467,19 +437,10 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
                     "Cupel manifest must contain at least one YAML document".into(),
                 ));
             }
-            let crd = Cupel::crd();
-            let root_props = crd
-                .spec
-                .versions
-                .first()
-                .and_then(|v| v.schema.as_ref())
-                .and_then(|s| s.open_api_v3_schema.as_ref())
-                .and_then(|root| root.properties.as_ref());
-
             let doc_count = docs.len();
             let mut validated = Vec::with_capacity(doc_count);
             for (idx, raw) in docs.into_iter().enumerate() {
-                let cupel = validate_cupel_document(raw, root_props).map_err(|err| {
+                let cupel = validate_cupel_document(raw).map_err(|err| {
                     if doc_count == 1 {
                         err
                     } else {
@@ -644,6 +605,28 @@ mod tests {
                 "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namesapce: tenant\nspec:\n  targetRef:\n    name: op\n    namespace: kube-system\n",
                 "metadata.namesapce",
             ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  ownerReferences:\n    - apiVersion: v1\n      kind: ConfigMap\n      name: parent\n      uid: u-1\n      bogusRef: true\nspec:\n  targetRef:\n    name: op\n",
+                "metadata.ownerReferences[0].bogusRef",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\nstatus:\n  phase: Converged\n  bogusStatus: 1\n",
+                "status.bogusStatus",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\nbogusRoot: 1\n",
+                "unknown field `bogusRoot`",
+            ),
+            ("123: bad\n", "non-string top-level key"),
+            (
+                "apiVersion: v1\nkind: Cupel\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n",
+                "apiVersion must be `cupeler.org/v1alpha1`",
+            ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: ConfigMap\nmetadata:\n  name: x\nspec:\n  targetRef:\n    name: op\n",
+                "kind must be `Cupel`",
+            ),
+            ("- list-not-mapping\n", "must be a YAML mapping"),
         ];
 
         for (yaml, needle) in invalid_cases {
@@ -662,100 +645,68 @@ mod tests {
     }
 
     #[test]
-    fn check_unknown_fields_rejects_additional_properties_false() {
-        let mut props = std::collections::BTreeMap::new();
-        props.insert(
-            "known".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                ..Default::default()
-            },
+    fn validate_accepts_full_metadata_maps_fields_v1_status_and_explicit_nulls() {
+        let mut tmp = NamedTempFile::new().expect("tmp");
+        write!(
+            tmp,
+            "\
+apiVersion: cupeler.org/v1alpha1
+kind: Cupel
+metadata:
+  name: demo
+  namespace: apps
+  generation: 2
+  labels:
+    custom.example.org/key: val
+  annotations:
+    note: hello
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: parent
+      uid: p-1
+      controller: true
+  managedFields:
+    - manager: kubectl
+      operation: Apply
+      fieldsV1:
+        f:spec:
+          f:mode: {{}}
+spec:
+  mode: Audit
+  targetRef:
+    name: op
+    namespace: null
+  podOverrides:
+    env:
+      LOG_LEVEL: debug
+status:
+  observedGeneration: 2
+  phase: Converged
+  conditions:
+    - type: Ready
+      status: \"True\"
+      reason: Converged
+      message: ok
+      lastTransitionTime: \"2026-01-01T00:00:00Z\"
+"
+        )
+        .expect("write");
+        let path = tmp.path().to_str().expect("path").to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli(["validate", &path], &mut out, &mut err);
+        assert_eq!(
+            code,
+            0,
+            "unexpected validation error: {}",
+            String::from_utf8_lossy(&err)
         );
-        let strict_with_props = JSONSchemaProps {
-            type_: Some("object".to_string()),
-            properties: Some(props),
-            additional_properties: Some(JSONSchemaPropsOrBool::Bool(false)),
-            ..Default::default()
-        };
         assert!(
-            check_unknown_fields_against_schema(
-                &serde_json::json!({"known": "ok"}),
-                &strict_with_props,
-                "spec"
-            )
-            .is_ok()
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("valid Cupel demo targeting Deployment/op")
         );
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"known": "ok", "extra": 1}),
-            &strict_with_props,
-            "spec",
-        )
-        .expect_err("additionalProperties: false must reject unknown field");
-        assert!(err.to_string().contains("spec.extra"));
-
-        let strict_empty_object = JSONSchemaProps {
-            type_: Some("object".to_string()),
-            additional_properties: Some(JSONSchemaPropsOrBool::Bool(false)),
-            ..Default::default()
-        };
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"unexpected": true}),
-            &strict_empty_object,
-            "spec",
-        )
-        .expect_err("additionalProperties: false without properties must reject keys");
-        assert!(err.to_string().contains("spec.unexpected"));
-    }
-
-    #[test]
-    fn check_unknown_fields_merges_multiple_all_of_branches() {
-        let mut branch_a_props = std::collections::BTreeMap::new();
-        branch_a_props.insert(
-            "alpha".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                ..Default::default()
-            },
-        );
-        let mut branch_b_props = std::collections::BTreeMap::new();
-        branch_b_props.insert(
-            "beta".to_string(),
-            JSONSchemaProps {
-                type_: Some("integer".to_string()),
-                ..Default::default()
-            },
-        );
-        let combined = JSONSchemaProps {
-            all_of: Some(vec![
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(branch_a_props),
-                    ..Default::default()
-                },
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(branch_b_props),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-
-        assert!(
-            check_unknown_fields_against_schema(
-                &serde_json::json!({"alpha": "ok", "beta": 2}),
-                &combined,
-                "spec"
-            )
-            .is_ok()
-        );
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"alpha": "ok", "beta": 2, "gamma": true}),
-            &combined,
-            "spec",
-        )
-        .expect_err("field absent from all allOf branches must be rejected");
-        assert!(err.to_string().contains("spec.gamma"));
     }
 
     #[test]
@@ -818,173 +769,77 @@ mod tests {
     }
 
     #[test]
-    fn check_unknown_fields_filters_union_branches_by_type_required_and_enum() {
-        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::JSON;
+    fn tracking_deserializer_tracks_unknown_fields_across_scalars_and_enum_variants() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Inner {
+            signed: i64,
+            ratio: f64,
+        }
 
-        let mut obj_props = std::collections::BTreeMap::new();
-        obj_props.insert(
-            "host".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                ..Default::default()
-            },
+        #[derive(Debug, Deserialize, PartialEq)]
+        enum SampleEnum {
+            Unit,
+            Newtype(Inner),
+            Tuple(Inner, bool),
+            Struct { inner: Inner },
+        }
+
+        let (res, ignored) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!("Unit"));
+        assert_eq!(res.expect("unit"), SampleEnum::Unit);
+        assert!(ignored.is_empty());
+
+        let (res, ignored) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({"Unit": null}));
+        assert_eq!(res.expect("unit map"), SampleEnum::Unit);
+        assert!(ignored.is_empty());
+
+        let (res, ignored) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Newtype": { "signed": -4, "ratio": 1.5, "typo": true }
+            }));
+        assert_eq!(
+            res.expect("newtype"),
+            SampleEnum::Newtype(Inner {
+                signed: -4,
+                ratio: 1.5,
+            })
         );
-        let prim_or_obj = JSONSchemaProps {
-            any_of: Some(vec![
-                JSONSchemaProps {
-                    type_: Some("string".to_string()),
-                    ..Default::default()
+        assert_eq!(ignored, vec!["Newtype.typo".to_string()]);
+
+        let (res, ignored) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Tuple": [{ "signed": -1, "ratio": 0.5, "extra": 9 }, true]
+            }));
+        assert_eq!(
+            res.expect("tuple"),
+            SampleEnum::Tuple(
+                Inner {
+                    signed: -1,
+                    ratio: 0.5,
                 },
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(obj_props),
-                    required: Some(vec!["host".to_string()]),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-        assert!(
-            check_unknown_fields_against_schema(
-                &serde_json::json!("inline-host"),
-                &prim_or_obj,
-                "spec.endpoint"
+                true,
             )
-            .is_ok()
         );
-        assert!(
-            check_unknown_fields_against_schema(
-                &serde_json::json!({"host": "example.com"}),
-                &prim_or_obj,
-                "spec.endpoint"
-            )
-            .is_ok()
-        );
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"host": "example.com", "bogus": 1}),
-            &prim_or_obj,
-            "spec.endpoint",
-        )
-        .expect_err("primitive string union branch must not bypass object unknown-field check");
-        assert!(err.to_string().contains("spec.endpoint.bogus"));
+        assert_eq!(ignored, vec!["Tuple[0].extra".to_string()]);
 
-        // Two discriminated object variants: mismatched enum/required variant must not mask unknown fields.
-        let mut var_a_props = std::collections::BTreeMap::new();
-        var_a_props.insert(
-            "kind".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                enum_: Some(vec![JSON(serde_json::json!("Alpha"))]),
-                ..Default::default()
-            },
+        let (res, ignored) =
+            deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!({
+                "Struct": { "inner": { "signed": -2, "ratio": 2.25 }, "rogue": "x" }
+            }));
+        assert_eq!(
+            res.expect("struct"),
+            SampleEnum::Struct {
+                inner: Inner {
+                    signed: -2,
+                    ratio: 2.25,
+                }
+            }
         );
-        var_a_props.insert(
-            "alphaVal".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                ..Default::default()
-            },
-        );
-        let mut var_b_props = std::collections::BTreeMap::new();
-        var_b_props.insert(
-            "kind".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                enum_: Some(vec![JSON(serde_json::json!("Beta"))]),
-                ..Default::default()
-            },
-        );
-        let discriminated = JSONSchemaProps {
-            one_of: Some(vec![
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(var_b_props),
-                    required: Some(vec!["kind".to_string()]),
-                    additional_properties: Some(JSONSchemaPropsOrBool::Bool(true)),
-                    ..Default::default()
-                },
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(var_a_props),
-                    required: Some(vec!["kind".to_string(), "alphaVal".to_string()]),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"kind": "Alpha", "alphaVal": "ok", "typo": 2}),
-            &discriminated,
-            "spec.rule",
-        )
-        .expect_err("Beta branch with additionalProperties=true must not accept Alpha variant");
-        assert!(err.to_string().contains("spec.rule.typo"));
+        assert_eq!(ignored, vec!["Struct.rogue".to_string()]);
 
-        // Wrong property type alongside an unknown field must still reject the unknown field
-        // via DiscriminatorOnly / TopLevelType fallback instead of returning Ok(()).
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"kind": "Alpha", "alphaVal": 999, "typo": 2}),
-            &discriminated,
-            "spec.rule",
-        )
-        .expect_err("bad property type alongside unknown field must still report unknown field");
-        assert!(err.to_string().contains("spec.rule.typo"));
-
-        // Explicit `null` on nullable optional properties (`nullable: true` or `anyOf: [..., null]`)
-        // must remain matched to the owning union variant.
-        let mut nullable_props = std::collections::BTreeMap::new();
-        nullable_props.insert(
-            "optFlag".to_string(),
-            JSONSchemaProps {
-                type_: Some("string".to_string()),
-                nullable: Some(true),
-                ..Default::default()
-            },
-        );
-        nullable_props.insert(
-            "optUnion".to_string(),
-            JSONSchemaProps {
-                any_of: Some(vec![
-                    JSONSchemaProps {
-                        type_: Some("string".to_string()),
-                        ..Default::default()
-                    },
-                    JSONSchemaProps {
-                        type_: Some("null".to_string()),
-                        ..Default::default()
-                    },
-                ]),
-                ..Default::default()
-            },
-        );
-        let nullable_union = JSONSchemaProps {
-            one_of: Some(vec![
-                JSONSchemaProps {
-                    type_: Some("string".to_string()),
-                    ..Default::default()
-                },
-                JSONSchemaProps {
-                    type_: Some("object".to_string()),
-                    properties: Some(nullable_props),
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        };
-        assert!(
-            check_unknown_fields_against_schema(
-                &serde_json::json!({"optFlag": null, "optUnion": null}),
-                &nullable_union,
-                "spec.cfg"
-            )
-            .is_ok()
-        );
-        let err = check_unknown_fields_against_schema(
-            &serde_json::json!({"optFlag": null, "optUnion": null, "extra": 1}),
-            &nullable_union,
-            "spec.cfg",
-        )
-        .expect_err("explicit null on nullable properties must still reject unknown sibling key");
-        assert!(err.to_string().contains("spec.cfg.extra"));
+        // Non-string/non-single-key values fall through to serde_json error reporting.
+        let (res, _) = deserialize_tracking_unknown_fields::<SampleEnum>(&serde_json::json!(42));
+        assert!(res.is_err());
     }
 }

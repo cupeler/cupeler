@@ -153,17 +153,26 @@ pub struct TargetWorkloadStatus {
 }
 
 impl TargetWorkloadStatus {
-    /// Returns `true` when the latest rollout generation has reached exact
-    /// desired replica availability and no old surge or terminating pods remain.
+    /// Returns `true` when the latest rollout generation has been observed,
+    /// all desired replicas are updated to the current template, and no old
+    /// surge or terminating pods remain—without requiring every replica to be
+    /// `available`, so a partially degraded or crash-looping operator can
+    /// still be assayed outside a post-remediation settle window.
     #[must_use]
-    pub fn is_rollout_complete(&self) -> bool {
+    pub fn is_rollout_progressed(&self) -> bool {
         let desired = usize::try_from(self.spec_replicas.max(0)).unwrap_or(0);
         self.observed_generation >= self.generation
             && self.status_replicas == self.spec_replicas
             && self.updated_replicas == self.spec_replicas
-            && self.available_replicas == self.spec_replicas
             && !self.terminating_replicas.is_some_and(|t| t > 0)
             && !self.live_owned_pods.is_some_and(|n| n > desired)
+    }
+
+    /// Returns `true` when the latest rollout generation has reached exact
+    /// desired replica availability and no old surge or terminating pods remain.
+    #[must_use]
+    pub fn is_rollout_complete(&self) -> bool {
+        self.is_rollout_progressed() && self.available_replicas == self.spec_replicas
     }
 
     /// Returns `true` when the scale-down generation has been observed, non-terminating
@@ -432,6 +441,8 @@ pub struct TargetWorkloadState {
     pub rollout_pending: bool,
     /// Extra non-terminating replicas from an old ReplicaSet during a surge rollout.
     pub surge_replicas: i32,
+    /// Replicas that are updated/non-terminating but currently unavailable (e.g. crash-looping or unschedulable).
+    pub unavailable_replicas: i32,
 }
 
 /// Deterministic in-memory Kubernetes API server for unit tests and MIP-0003
@@ -828,7 +839,11 @@ impl ClusterPort for InMemoryCluster {
         let (observed_generation, updated_replicas, available_replicas) = if w.rollout_pending {
             (base_gen, 0, 0)
         } else {
-            (base_gen, w.replicas, w.replicas)
+            (
+                base_gen,
+                w.replicas,
+                w.replicas.saturating_sub(w.unavailable_replicas).max(0),
+            )
         };
         // Kubernetes `DeploymentStatus.replicas` counts *non-terminating* pods only
         // (including surging pods from an older ReplicaSet during rolling updates).
@@ -1371,6 +1386,16 @@ mod tests {
 
         st.live_owned_pods = Some(1);
         assert!(st.is_rollout_complete());
+        assert!(st.is_rollout_progressed());
+
+        // Partially unavailable replica: rollout has progressed, but is not fully available.
+        st.spec_replicas = 3;
+        st.status_replicas = 3;
+        st.updated_replicas = 3;
+        st.available_replicas = 2;
+        st.live_owned_pods = Some(3);
+        assert!(st.is_rollout_progressed());
+        assert!(!st.is_rollout_complete());
     }
 
     #[test]
@@ -1397,6 +1422,7 @@ mod tests {
                 contested_key: None,
                 rollout_pending: false,
                 surge_replicas: 0,
+                unavailable_replicas: 0,
             },
         );
 
@@ -1546,6 +1572,7 @@ mod tests {
                 contested_key: None,
                 rollout_pending: false,
                 surge_replicas: 0,
+                unavailable_replicas: 0,
             },
         );
         let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "ns", "lb");

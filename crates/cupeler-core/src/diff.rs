@@ -299,33 +299,6 @@ pub fn diff_observables_with_shadow_writes(
                         }
                     }
                 }
-                if let Some(shadow_obj) = shadow.get(key) {
-                    let seed_obj = seed.objects.get(key);
-                    for (mgr, path) in shadow_obj
-                        .managed_non_status_field_paths()
-                        .into_iter()
-                        .chain(
-                            seed_obj
-                                .into_iter()
-                                .flat_map(StoredObject::managed_non_status_field_paths),
-                        )
-                        .chain(
-                            prod.get(key)
-                                .into_iter()
-                                .flat_map(StoredObject::managed_non_status_field_paths),
-                        )
-                    {
-                        if !is_protected_identity_path(&path)
-                            && footprint.is_confirmed_manager(&mgr)
-                        {
-                            let seed_val = seed_obj.and_then(|so| get_managed_path(&so.raw, &path));
-                            let shadow_val = get_managed_path(&shadow_obj.raw, &path);
-                            if seed_val != shadow_val {
-                                paths.insert(path);
-                            }
-                        }
-                    }
-                }
             }
         }
         if paths.is_empty() {
@@ -909,7 +882,7 @@ mod tests {
         };
         let spec = base_spec();
         let footprint = crate::discovery::discover_footprint(&target, &spec);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
 
         // Shadow recreates only MyApp (seeded) + Deployment (without kube-controller-manager revision annotation).
         let mut shadow = ClusterSnapshot {
@@ -1021,7 +994,7 @@ mod tests {
         let spec = base_spec();
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["myapp-controller-manager"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
         assert!(seed.objects.contains_key(&pod_key));
         assert!(!seed.stripped_children.contains(&pod_key));
         assert_eq!(seed.objects[&pod_key].label("role"), None);
@@ -1149,7 +1122,7 @@ mod tests {
         let mut spec = base_spec();
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["myapp-controller-manager"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
         assert!(seed.objects.contains_key(&pod_key));
         let seed_containers = seed.objects[&pod_key]
             .raw
@@ -1328,7 +1301,7 @@ mod tests {
         spec.status_strip.clear();
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["manager"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
 
         let mut shadow = ClusterSnapshot {
             objects: seed.objects.clone(),
@@ -1464,7 +1437,7 @@ mod tests {
         spec.status_strip.clear();
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["manager"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
         assert!(seed.stripped_children.contains(&child_pod_key));
         assert!(!seed.stripped_children.contains(&comanaged_pod_key));
 
@@ -1685,7 +1658,7 @@ mod tests {
         }];
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["manager"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
         assert!(seed.stripped_children.contains(&child_svc_key));
         assert!(!seed.stripped_children.contains(&comanaged_svc_key));
 
@@ -1861,7 +1834,7 @@ mod tests {
         }];
         let mut footprint = crate::discovery::discover_footprint(&target, &spec);
         footprint.add_confirmed_managers(["svc-creator"]);
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
         assert!(seed.stripped_children.contains(&child_svc_key));
         assert_eq!(seed.objects[&foreign_svc_key].label("other"), Some("keep"));
 
@@ -1973,7 +1946,7 @@ mod tests {
             ..DiscoveredFootprint::default()
         };
 
-        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec);
 
         // Shadow finalized & deleted `term_key`, converged `cond_key` with a newer
         // `lastTransitionTime`, and NEVER touched the `rec_key` shell.
@@ -2049,8 +2022,7 @@ mod tests {
                 }
             }),
         ));
-        let seed_marker =
-            crate::sanitize::sanitize_snapshot(&prod_marker, &footprint, &spec, "apps");
+        let seed_marker = crate::sanitize::sanitize_snapshot(&prod_marker, &footprint, &spec);
         let mut shadow_marker = ClusterSnapshot::default();
         shadow_marker.insert(seed_marker.objects[&marker_key].clone());
 
@@ -2090,8 +2062,7 @@ mod tests {
                 "data": {"cert": "pem-data"}
             }),
         ));
-        let seed_payload =
-            crate::sanitize::sanitize_snapshot(&prod_payload, &footprint, &spec, "apps");
+        let seed_payload = crate::sanitize::sanitize_snapshot(&prod_payload, &footprint, &spec);
         let mut shadow_payload = ClusterSnapshot::default();
         shadow_payload.insert(seed_payload.objects[&payload_key].clone());
 

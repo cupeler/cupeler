@@ -127,7 +127,7 @@ impl SanitizedSeed {
     }
 }
 
-fn collect_input_uid_sets(
+pub(crate) fn collect_input_uid_sets(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     extra_selectors: &[ChildSelector],
@@ -149,7 +149,7 @@ fn collect_input_uid_sets(
     (all_input_uids, root_uids)
 }
 
-fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
+pub(crate) fn collect_all_live_uids(prod: &ClusterSnapshot) -> BTreeSet<String> {
     prod.objects
         .values()
         .filter_map(|obj| obj.uid().map(ToString::to_string))
@@ -489,7 +489,6 @@ pub fn sanitize_snapshot(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     spec: &CupelSpec,
-    _target_namespace: &str,
 ) -> SanitizedSeed {
     let status_ownership = StatusOwnership::new(spec, footprint);
     let external_status_replay_map =
@@ -765,7 +764,7 @@ mod tests {
             ..DiscoveredFootprint::default()
         };
 
-        let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "minkgw-system");
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec());
         // Child Service and extra-selector Secret are stripped; noise Lease is dropped without entering stripped_children.
         assert!(seed.stripped_children.contains(&svc_key));
         assert!(seed.stripped_children.contains(&sec_key));
@@ -900,7 +899,7 @@ mod tests {
             ..DiscoveredFootprint::default()
         };
 
-        let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "apps");
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec());
         assert!(seed.stripped_children.contains(&target_svc_key));
         assert!(!seed.stripped_children.contains(&pod_svc_key));
         assert!(!seed.stripped_children.contains(&dangling_pod_svc_key));
@@ -985,7 +984,7 @@ mod tests {
             ..DiscoveredFootprint::default()
         };
 
-        let seed = sanitize_snapshot(&prod, &footprint, &test_spec(), "apps");
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec());
         assert!(seed.objects.contains_key(&foreign_cm));
         assert!(!seed.stripped_children.contains(&foreign_cm));
 
@@ -1217,7 +1216,7 @@ mod tests {
         let mut spec = test_spec();
         spec.discovery = DiscoveryPolicy::default();
         let fp = crate::discovery::discover_footprint(&target, &spec);
-        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps-system");
+        let seed = sanitize_snapshot(&prod, &fp, &spec);
 
         // Operator's direct Deployment child is stripped, while ReplicaSet, Pod, Service input, EndpointSlice, and in-scope Secret survive.
         assert!(seed.stripped_children.contains(&dep_key));
@@ -1250,7 +1249,7 @@ mod tests {
                 "status": {"phase": "Updating"}
             }),
         ));
-        let seed_after = sanitize_snapshot(&prod_mutated_status, &fp, &spec, "apps-system");
+        let seed_after = sanitize_snapshot(&prod_mutated_status, &fp, &spec);
         assert_eq!(seed_after.digest(), digest_before);
     }
 
@@ -1444,7 +1443,7 @@ mod tests {
         spec.discovery = DiscoveryPolicy::default();
         let mut fp = crate::discovery::discover_footprint(&target, &spec);
         // Initially unconfirmed ("manager" excluded from guessed target_managers): all 3 children stripped!
-        let seed_initial = sanitize_snapshot(&prod, &fp, &spec, "apps-system");
+        let seed_initial = sanitize_snapshot(&prod, &fp, &spec);
         assert!(seed_initial.stripped_children.contains(&dep_key));
         assert!(seed_initial.stripped_children.contains(&stale_cm_key));
         assert!(seed_initial.stripped_children.contains(&orphan_cm_key));
@@ -1478,7 +1477,7 @@ mod tests {
         // With learned generic `"manager"`, owned children (`dep`, `stale-cm`, `orphan-cm`)
         // are stripped, while ReplicaSet Pod survives intact WITHOUT blindly stripping `"manager"`
         // paths across the cluster before shadow execution.
-        let seed_confirmed = sanitize_snapshot(&prod, &fp, &spec, "apps-system");
+        let seed_confirmed = sanitize_snapshot(&prod, &fp, &spec);
         assert!(seed_confirmed.stripped_children.contains(&dep_key));
         assert!(seed_confirmed.stripped_children.contains(&stale_cm_key));
         assert!(seed_confirmed.stripped_children.contains(&orphan_cm_key));
@@ -1517,8 +1516,7 @@ mod tests {
             ..spec
         };
         let explicit_fp = crate::discovery::discover_footprint(&target, &explicit_spec);
-        let seed_explicit =
-            sanitize_snapshot(&prod_with_spec, &explicit_fp, &explicit_spec, "apps-system");
+        let seed_explicit = sanitize_snapshot(&prod_with_spec, &explicit_fp, &explicit_spec);
         assert_eq!(
             seed_explicit.objects[&pod_key].label("app.kubernetes.io/role"),
             None
@@ -1665,7 +1663,7 @@ mod tests {
             &fp,
         ));
 
-        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps");
+        let seed = sanitize_snapshot(&prod, &fp, &spec);
         // Both root input `MyApp.spec.replicas` and foreign `team-b/other-cm.data.k` stay intact!
         assert_eq!(
             seed.objects[&myapp_key].raw.pointer("/spec/replicas"),
@@ -1782,7 +1780,7 @@ mod tests {
         let mut fp = crate::discovery::discover_footprint(&target, &spec);
         fp.add_confirmed_managers(["myapp-controller-manager"]);
 
-        let seed = sanitize_snapshot(&prod, &fp, &spec, "apps");
+        let seed = sanitize_snapshot(&prod, &fp, &spec);
         assert!(!seed.stripped_children.contains(&pod_key));
         let clean_pod = &seed.objects[&pod_key];
         let containers = clean_pod
@@ -1898,7 +1896,7 @@ mod tests {
             ..DiscoveredFootprint::default()
         };
 
-        let seed = sanitize_snapshot(&prod, &footprint, &spec, "minkgw-system");
+        let seed = sanitize_snapshot(&prod, &footprint, &spec);
         // WholeStatus RBAC-discovered widget must NOT replay target's own status.
         assert!(!seed.external_status_replay_map.contains_key(&widget_key));
         // SharedSliceByField route preserves only the external controller's entry.
@@ -1994,8 +1992,8 @@ mod tests {
         };
         let spec = test_spec();
 
-        let seed1 = sanitize_snapshot(&prod1, &footprint, &spec, "minkgw-system");
-        let seed2 = sanitize_snapshot(&prod2, &footprint, &spec, "minkgw-system");
+        let seed1 = sanitize_snapshot(&prod1, &footprint, &spec);
+        let seed2 = sanitize_snapshot(&prod2, &footprint, &spec);
         assert!(!seed1.stripped_children.contains(&target_lease_key));
         assert!(!seed1.stripped_children.contains(&foreign_lease_key));
         assert!(!seed2.stripped_children.contains(&prefix_sibling_lease_key));
@@ -2080,7 +2078,7 @@ mod tests {
         spec.discovery.extra_child_selectors.clear();
         spec.discovery.recovery_evidence.clear();
 
-        let seed = sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        let seed = sanitize_snapshot(&prod, &footprint, &spec);
         // Built-in StatefulSet -> PVC edge must survive sanitization (never deleted in prod).
         assert!(seed.objects.contains_key(&pvc_key));
         assert!(!seed.stripped_children.contains(&pvc_key));

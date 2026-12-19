@@ -308,6 +308,63 @@ fn shadow_entry_is_shrunk_subset_without_time_advance(
     })
 }
 
+/// Zero-allocation equality check over all non-status top-level fields and
+/// `metadata` excluding volatile `metadata.resourceVersion` (which
+/// `prepare_blob_for_kine` strips and the scratch `kube-apiserver` replaces
+/// with its own `kine` revision on read).
+fn metadata_equal_ignoring_rv(a: &Value, b: &Value) -> bool {
+    let (Some(am), Some(bm)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let a_count = am
+        .keys()
+        .filter(|k| k.as_str() != "resourceVersion")
+        .count();
+    let b_count = bm
+        .keys()
+        .filter(|k| k.as_str() != "resourceVersion")
+        .count();
+    if a_count != b_count {
+        return false;
+    }
+    for (k, av) in am {
+        if k == "resourceVersion" {
+            continue;
+        }
+        if bm.get(k) != Some(av) {
+            return false;
+        }
+    }
+    true
+}
+
+fn non_status_body_equal_ignoring_rv(a: &Value, b: &Value) -> bool {
+    let (Some(am), Some(bm)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let a_count = am.keys().filter(|k| k.as_str() != "status").count();
+    let b_count = bm.keys().filter(|k| k.as_str() != "status").count();
+    if a_count != b_count {
+        return false;
+    }
+    for (k, av) in am {
+        if k == "status" {
+            continue;
+        }
+        let Some(bv) = bm.get(k) else {
+            return false;
+        };
+        if k == "metadata" {
+            if !metadata_equal_ignoring_rv(av, bv) {
+                return false;
+            }
+        } else if av != bv {
+            return false;
+        }
+    }
+    true
+}
+
 /// Observes non-status writes made by the shadow operator inside the scratch
 /// sandbox relative to the exact boot-time `boot_seed`.
 ///
@@ -336,7 +393,9 @@ pub fn observe_shadow_writes(
             continue;
         };
 
-        if !footprint.allows_output(key) || seed_obj.raw == shadow_obj.raw {
+        if !footprint.allows_output(key)
+            || non_status_body_equal_ignoring_rv(&seed_obj.raw, &shadow_obj.raw)
+        {
             continue;
         }
 
@@ -748,6 +807,49 @@ pub fn classify_all_children(
     }
 
     classifications
+}
+
+/// Returns all object keys in `prod` (and any `extra_keys` from observation
+/// frames) demonstrably owned by the target operator for scoped generic
+/// field-manager quiescence and write-war attribution: keys classified as
+/// [`ChildOwnership::Strong`] plus any key inside `footprint.status_output_scopes`.
+#[must_use]
+pub fn quiescence_owned_keys<'a>(
+    prod: &ClusterSnapshot,
+    footprint: &DiscoveredFootprint,
+    spec: &CupelSpec,
+    extra_keys: impl IntoIterator<Item = &'a ObjectKey>,
+) -> BTreeSet<ObjectKey> {
+    let (_, root_input_uids) = crate::sanitize::collect_input_uid_sets(
+        prod,
+        footprint,
+        &spec.discovery.extra_child_selectors,
+        &spec.discovery.recovery_evidence,
+    );
+    let all_live_uids = crate::sanitize::collect_all_live_uids(prod);
+    let classifications = classify_all_children(
+        prod,
+        &root_input_uids,
+        &all_live_uids,
+        footprint,
+        &spec.discovery.extra_child_selectors,
+        &spec.discovery.recovery_evidence,
+    );
+    let mut owned: BTreeSet<ObjectKey> = classifications
+        .into_iter()
+        .filter_map(|(key, class)| (class == ChildOwnership::Strong).then_some(key))
+        .collect();
+    for key in prod.objects.keys() {
+        if footprint.allows_status_output(key) {
+            owned.insert(key.clone());
+        }
+    }
+    for key in extra_keys {
+        if footprint.allows_status_output(key) {
+            owned.insert(key.clone());
+        }
+    }
+    owned
 }
 
 /// Walks `path` inside a JSON [`Value`], returning the target reference if present.
@@ -1713,5 +1815,143 @@ mod tests {
         assert_eq!(classified.get(&rcyc_b), Some(&ChildOwnership::Strong));
         assert!(!classified.contains_key(&cyc_a));
         assert!(!classified.contains_key(&cyc_b));
+    }
+
+    #[test]
+    fn fast_path_ignores_resource_version_and_status_while_detecting_real_mutations() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "shared");
+        let base_raw = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "shared",
+                "namespace": "apps",
+                "resourceVersion": "41289",
+                "labels": {"env": "prod"},
+                "managedFields": [{
+                    "manager": "other-op",
+                    "operation": "Apply",
+                    "fieldsV1": {"f:data": {"f:k": {}}}
+                }]
+            },
+            "data": {"k": "v1"}
+        });
+        let kine_readback_raw = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "shared",
+                "namespace": "apps",
+                "resourceVersion": "7",
+                "labels": {"env": "prod"},
+                "managedFields": [{
+                    "manager": "other-op",
+                    "operation": "Apply",
+                    "fieldsV1": {"f:data": {"f:k": {}}}
+                }]
+            },
+            "data": {"k": "v1"},
+            "status": {"phase": "Ready"}
+        });
+        assert!(
+            non_status_body_equal_ignoring_rv(&base_raw, &kine_readback_raw),
+            "only resourceVersion and status differed; fast path must skip"
+        );
+
+        let mut mutated = kine_readback_raw.clone();
+        mutated["data"]["k"] = json!("v2");
+        assert!(!non_status_body_equal_ignoring_rv(&base_raw, &mutated));
+
+        let mut mf_touched = kine_readback_raw.clone();
+        mf_touched["metadata"]["managedFields"][0]["time"] = json!("2026-12-19T06:00:00Z");
+        assert!(!non_status_body_equal_ignoring_rv(&base_raw, &mf_touched));
+
+        // End-to-end observe_shadow_writes with different resourceVersion produces empty evidence.
+        let mut seed = SanitizedSeed::default();
+        seed.objects
+            .insert(cm_key.clone(), StoredObject::new(cm_key.clone(), base_raw));
+        let mut shadow = ClusterSnapshot::default();
+        shadow.insert(StoredObject::new(cm_key.clone(), kine_readback_raw));
+        let mut fp = DiscoveredFootprint::default();
+        fp.output_gvrs.insert(cm_gvr.clone());
+        fp.output_scopes
+            .insert(cm_gvr, crate::discovery::ResourceScope::Cluster);
+        let ev = observe_shadow_writes(&seed, &shadow, &fp);
+        assert!(ev.mutated_managers.is_empty());
+        assert!(ev.changed_comanaged_paths.is_empty());
+    }
+
+    #[test]
+    fn quiescence_owned_keys_includes_strong_children_and_status_outputs_only() {
+        let cr_gvr = GvrSelector::new("example.io", "v1", "myapps");
+        let deploy_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let cr_key = ObjectKey::namespaced(cr_gvr.clone(), "apps", "app-a");
+        let child_deploy = ObjectKey::namespaced(deploy_gvr.clone(), "apps", "app-a-web");
+        let unrelated_cm = ObjectKey::namespaced(cm_gvr.clone(), "apps", "other-op-cm");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "MyApp",
+                "metadata": {"name": "app-a", "namespace": "apps", "uid": "uid-cr-a"}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            child_deploy.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "app-a-web",
+                    "namespace": "apps",
+                    "uid": "uid-dep-a",
+                    "ownerReferences": [{
+                        "apiVersion": "example.io/v1",
+                        "kind": "MyApp",
+                        "name": "app-a",
+                        "uid": "uid-cr-a",
+                        "controller": true
+                    }]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            unrelated_cm.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "other-op-cm",
+                    "namespace": "apps",
+                    "uid": "uid-other-cm",
+                    "managedFields": [{"manager": "manager", "operation": "Apply"}]
+                }
+            }),
+        ));
+
+        let mut fp = DiscoveredFootprint::default();
+        fp.input_gvrs.insert(cr_gvr.clone());
+        fp.status_output_gvrs.insert(cr_gvr.clone());
+        fp.status_output_scopes
+            .insert(cr_gvr, crate::discovery::ResourceScope::Cluster);
+        fp.output_gvrs.insert(deploy_gvr.clone());
+        fp.creatable_output_scopes
+            .insert(deploy_gvr, crate::discovery::ResourceScope::Cluster);
+        fp.output_gvrs.insert(cm_gvr.clone());
+        fp.creatable_output_scopes
+            .insert(cm_gvr, crate::discovery::ResourceScope::Cluster);
+        fp.add_confirmed_managers(["manager"]);
+
+        let spec: CupelSpec =
+            serde_json::from_value(json!({"targetRef": {"name": "op"}})).expect("spec");
+        let owned = quiescence_owned_keys(&prod, &fp, &spec, std::iter::empty());
+        assert!(owned.contains(&child_deploy));
+        assert!(owned.contains(&cr_key));
+        assert!(!owned.contains(&unrelated_cm));
     }
 }

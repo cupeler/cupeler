@@ -18,7 +18,11 @@ use std::sync::Arc;
 use cupeler_core::discovery::{
     ControllerTargetInfo, DiscoveredFootprint, discover_footprint, validate_discovery_rbac,
 };
-use cupeler_core::quiescence::{QuiescenceVerdict, evaluate_quiescence};
+use cupeler_core::ownership::quiescence_owned_keys;
+use cupeler_core::quiescence::{
+    ObservationFrame, QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence,
+    evaluate_quiescence_with_attribution,
+};
 use cupeler_core::sanitize::sanitize_snapshot;
 use cupeler_sandbox::backend::{SandboxBackend, ShadowPollStatus};
 use cupeler_sandbox::manifests::sandbox_namespace_name;
@@ -34,7 +38,9 @@ use shadow_assay::{
     poll_active_assay, provision_sandbox, teardown_all_sandboxes, teardown_stale_sandboxes,
 };
 pub use status::build_assay_id;
-use status::{ReconcileCtx, next_schedule_deadline, periodic, shadow_poll_interval_secs};
+use status::{
+    ReconcileCtx, commit_and_teardown, finish_periodic, periodic, shadow_poll_interval_secs,
+};
 use target_control::{
     confirm_applied_pending_bounce, drive_active_fence, finalize_cupel, finish_interrupted_abort,
     handle_circuit_breaker, handle_oscillation, lock_matches_spec, reconcile_pending_bounce,
@@ -91,6 +97,7 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
                     &[
                         "InvalidSpec",
                         "TargetNotFound",
+                        "TargetUnavailable",
                         "UnauthorizedDiscoveryPolicy",
                         "DiscoveryIncomplete",
                         "MaxScrubOpsExceeded",
@@ -116,41 +123,67 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
     }
 }
 
+/// Evaluates production quiescence, hot-loops, and two-controller write wars.
+///
+/// Unambiguous `footprint.target_managers` are attributed across the entire
+/// footprint. When non-quiescent churn is observed and the operator has a
+/// shadow-learned generic manager name (such as kubebuilder's `"manager"`),
+/// attribution is scoped to objects demonstrably owned by the target
+/// (`ChildOwnership::Strong` children plus keys inside `status_output_scopes`)
+/// so write wars on the operator's own resources are still caught without
+/// attributing unrelated operators' `"manager"` writes.
+fn evaluate_prod_quiescence(
+    ctx: &ReconcileCtx<'_>,
+    footprint: &DiscoveredFootprint,
+    frames: &[ObservationFrame],
+    cluster: &impl ClusterPort,
+) -> Result<QuiescenceVerdict, PortError> {
+    let verdict = evaluate_quiescence(
+        frames,
+        ctx.cupel.spec.prod_quiet_period_seconds,
+        PROD_OSCILLATION_CHURN_THRESHOLD,
+        Some(&footprint.target_managers),
+        ctx.prev_last_rem_at,
+    );
+    if matches!(verdict, QuiescenceVerdict::Settling { .. }) {
+        let scoped_generics = footprint.scoped_generic_confirmed_managers();
+        if !scoped_generics.is_empty() {
+            let prod = cluster.snapshot_cluster(footprint, ctx.target_ns)?;
+            let frame_keys = frames.iter().flat_map(|f| f.versions.keys());
+            let owned_keys = quiescence_owned_keys(&prod, footprint, &ctx.cupel.spec, frame_keys);
+            return Ok(evaluate_quiescence_with_attribution(
+                frames,
+                ctx.cupel.spec.prod_quiet_period_seconds,
+                PROD_OSCILLATION_CHURN_THRESHOLD,
+                &QuiescenceAttribution {
+                    target_managers: Some(&footprint.target_managers),
+                    scoped_generic_managers: Some(&scoped_generics),
+                    scoped_owned_keys: Some(&owned_keys),
+                },
+                ctx.prev_last_rem_at,
+            ));
+        }
+    }
+    Ok(verdict)
+}
+
 fn target_not_found_outcome(
     ctx: &ReconcileCtx<'_>,
     msg: &str,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
-    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
-    let status = ctx
-        .status(CupelPhase::Inconclusive)
-        .observed_generation(Some(ctx.generation))
-        .last_assay(None)
-        .target_lock(None)
-        .snapshot_invalidations(0)
-        .observed_field_managers(Vec::new())
-        .next_assay_at(deadline)
-        .last_remediation_at(None)
-        .remediation_generation(None)
-        .remediation_attempts(0)
-        .last_remediation_assay_id(None)
-        .last_remediation_outcome(None)
-        .wildcard_rbac(false)
-        .unversioned_crd(false)
-        .ready(
+    finish_periodic(
+        ctx,
+        ctx.rv,
+        ctx.reset_status(CupelPhase::Inconclusive).ready(
             "False",
             "TargetNotFound",
             format!("target workload not found: {msg}"),
-        )
-        .build();
-    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-    Ok(periodic(
-        ctx.now,
-        deadline,
-        ctx.cupel.spec.schedule_interval_seconds,
-    ))
+        ),
+        cluster,
+        sandboxes,
+    )
 }
 
 fn inspect_and_discover(
@@ -167,32 +200,18 @@ fn inspect_and_discover(
         }
         Err(err) => return Err(err),
     };
-    if let Err(errs) = validate_discovery_rbac(&target_info, &ctx.cupel.spec, ctx.ns) {
-        let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
-        let status = ctx
-            .status(CupelPhase::Inconclusive)
-            .observed_generation(Some(ctx.generation))
-            .last_assay(None)
-            .target_lock(None)
-            .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
-            .next_assay_at(deadline)
-            .last_remediation_at(None)
-            .remediation_generation(None)
-            .remediation_attempts(0)
-            .last_remediation_assay_id(None)
-            .last_remediation_outcome(None)
-            .wildcard_rbac(false)
-            .unversioned_crd(false)
-            .ready("False", "UnauthorizedDiscoveryPolicy", errs.join("; "))
-            .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(Err(periodic(
-            ctx.now,
-            deadline,
-            ctx.cupel.spec.schedule_interval_seconds,
-        )));
+    if let Err(errs) = validate_discovery_rbac(&target_info, &ctx.cupel.spec) {
+        return Ok(Err(finish_periodic(
+            ctx,
+            ctx.rv,
+            ctx.reset_status(CupelPhase::Inconclusive).ready(
+                "False",
+                "UnauthorizedDiscoveryPolicy",
+                errs.join("; "),
+            ),
+            cluster,
+            sandboxes,
+        )?));
     }
 
     let footprint = discover_footprint(&target_info, &ctx.cupel.spec);
@@ -201,35 +220,20 @@ fn inspect_and_discover(
         && footprint.status_output_gvrs.is_empty()
         && ctx.cupel.spec.status_strip.is_empty()
     {
-        let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
-        let status = ctx
-            .status(CupelPhase::Inconclusive)
-            .observed_generation(Some(ctx.generation))
-            .last_assay(None)
-            .target_lock(None)
-            .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
-            .next_assay_at(deadline)
-            .last_remediation_at(None)
-            .remediation_generation(None)
-            .remediation_attempts(0)
-            .last_remediation_assay_id(None)
-            .last_remediation_outcome(None)
-            .wildcard_rbac(footprint.has_wildcard_rbac)
-            .unversioned_crd(footprint.has_unversioned_custom_resources)
-            .ready(
-                "False",
-                "DiscoveryIncomplete",
-                "discovered empty operator footprint; configure explicit discovery GVRs or statusStrip",
-            )
-            .build();
-        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
-        return Ok(Err(periodic(
-            ctx.now,
-            deadline,
-            ctx.cupel.spec.schedule_interval_seconds,
-        )));
+        return Ok(Err(finish_periodic(
+            ctx,
+            ctx.rv,
+            ctx.reset_status(CupelPhase::Inconclusive)
+                .wildcard_rbac(footprint.has_wildcard_rbac)
+                .unversioned_crd(footprint.has_unversioned_custom_resources)
+                .ready(
+                    "False",
+                    "DiscoveryIncomplete",
+                    "discovered empty operator footprint; configure explicit discovery GVRs or statusStrip",
+                ),
+            cluster,
+            sandboxes,
+        )?));
     }
 
     Ok(Ok((target_info, footprint)))
@@ -276,24 +280,17 @@ pub fn reconcile_cupel(
         let token = format!("invalid-g{}", ctx.generation);
         release_lock_and_spec_target(&ctx, &token, cluster)?;
         let status = ctx
-            .status(CupelPhase::Inconclusive)
-            .observed_generation(Some(ctx.generation))
-            .last_assay(None)
-            .target_lock(None)
-            .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
-            .last_remediation_at(None)
-            .remediation_generation(None)
-            .remediation_attempts(0)
-            .last_remediation_assay_id(None)
-            .last_remediation_outcome(None)
-            .wildcard_rbac(false)
-            .unversioned_crd(false)
+            .reset_status(CupelPhase::Inconclusive)
             .ready("False", "InvalidSpec", errs.join("; "))
             .build();
-        cluster.update_cupel_status(ns, name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ns, name)?;
-        return Ok(ReconcileOutcome::AwaitChange);
+        return commit_and_teardown(
+            &ctx,
+            ctx.rv,
+            status,
+            ReconcileOutcome::AwaitChange,
+            cluster,
+            sandboxes,
+        );
     }
 
     let target_changed = ctx
@@ -378,11 +375,14 @@ pub fn reconcile_cupel(
                 ),
             )
             .build();
-        cluster.update_cupel_status(ns, name, ctx.rv, status)?;
-        teardown_all_sandboxes(sandboxes, ns, name)?;
-        return Ok(ReconcileOutcome::RequeueAfterSecs(
-            cupel.spec.prod_quiet_period_seconds.max(1),
-        ));
+        return commit_and_teardown(
+            &ctx,
+            ctx.rv,
+            status,
+            ReconcileOutcome::RequeueAfterSecs(cupel.spec.prod_quiet_period_seconds.max(1)),
+            cluster,
+            sandboxes,
+        );
     }
     ctx.lock_verified_absent = true;
 
@@ -419,17 +419,61 @@ pub fn reconcile_cupel(
         return Ok(outcome);
     }
 
-    // 9. Post-remediation rollout readiness + fresh prod quiet period enforcement.
-    //    Refresh `last_remediation_at_secs` until rollout AND old-pod termination
-    //    complete, and start the full `prodQuietPeriodSeconds` window on the first
-    //    observed complete rollout (leaving a post-restart settle state) without
-    //    resetting the anchor on later `WaitingProdQuiescent` polls or scheduled
-    //    re-assays. Persist `floor_run_seq` in status BEFORE tearing down any
-    //    unrecorded orphan sandboxes so `assayRunCounter` never regresses on error.
-    if !target_st.is_rollout_complete() {
+    // 9. Target rollout readiness + fresh prod quiet period enforcement.
+    //    - Inside a post-remediation settle window, require full availability
+    //      (`is_rollout_complete`) before starting the fresh `prodQuietPeriodSeconds`
+    //      window so newly restarted pods finish coming up.
+    //    - Outside a post-remediation window, require only that the rollout has
+    //      progressed (`is_rollout_progressed`: observed generation, updated pods,
+    //      no surge/terminating pods) so a partially degraded or crash-looping
+    //      operator can still be assayed.
+    //    - Bound any rollout wait by `maxSettleTimeoutSeconds`, emitting terminal
+    //      `Inconclusive` (`TargetUnavailable`) with a periodic deadline if exceeded.
+    let in_post_remediation_rollout = ctx.prev_last_rem_at.is_some()
+        && matches!(
+            ctx.prev_ready_reason(),
+            Some(
+                "WaitingPostRemediationSettle"
+                    | "WaitingTargetRollout"
+                    | "CircuitBreakerRearmed"
+                    | "FenceCancelled"
+            )
+        );
+    let target_ready = if in_post_remediation_rollout {
+        target_st.is_rollout_complete()
+    } else {
+        target_st.is_rollout_progressed()
+    };
+    if !target_ready {
+        let wait_started = ctx.prev_rollout_wait_started_at.unwrap_or(now);
+        let wait_budget = cupel.spec.max_settle_timeout_seconds.max(1);
+        if now.saturating_sub(wait_started) >= wait_budget {
+            let msg = if in_post_remediation_rollout {
+                format!(
+                    "target Deployment did not become fully available within {wait_budget}s after remediation"
+                )
+            } else {
+                format!(
+                    "target Deployment rollout did not finish progressing within {wait_budget}s"
+                )
+            };
+            return finish_periodic(
+                &ctx,
+                ctx.rv,
+                ctx.status(CupelPhase::Inconclusive)
+                    .observed_generation(Some(ctx.generation))
+                    .snapshot_invalidations(0)
+                    .last_remediation_at(None)
+                    .rollout_wait_started_at(None)
+                    .ready("False", "TargetUnavailable", msg),
+                cluster,
+                sandboxes,
+            );
+        }
         let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .snapshot_invalidations(ctx.prev_snapshot_invalidations)
+            .rollout_wait_started_at(Some(wait_started))
             .ready(
                 "False",
                 "WaitingTargetRollout",
@@ -438,22 +482,21 @@ pub fn reconcile_cupel(
         if ctx.prev_last_rem_at.is_some() {
             builder = builder.last_remediation_at(Some(now));
         }
-        cluster.update_cupel_status(ns, name, ctx.rv, builder.build())?;
-        teardown_all_sandboxes(sandboxes, ns, name)?;
-        return Ok(ReconcileOutcome::RequeueAfterSecs(
-            cupel.spec.prod_quiet_period_seconds.max(1),
-        ));
+        let remaining = wait_started.saturating_add(wait_budget).saturating_sub(now);
+        let requeue = remaining
+            .min(cupel.spec.prod_quiet_period_seconds.max(1))
+            .max(1);
+        return commit_and_teardown(
+            &ctx,
+            ctx.rv,
+            builder.build(),
+            ReconcileOutcome::RequeueAfterSecs(requeue),
+            cluster,
+            sandboxes,
+        );
     }
     if let Some(rem_ts) = ctx.prev_last_rem_at {
-        let effective_rem_ts = if matches!(
-            ctx.prev_ready_reason(),
-            Some(
-                "WaitingPostRemediationSettle"
-                    | "WaitingTargetRollout"
-                    | "CircuitBreakerRearmed"
-                    | "FenceCancelled"
-            )
-        ) {
+        let effective_rem_ts = if in_post_remediation_rollout {
             now
         } else {
             rem_ts
@@ -470,9 +513,14 @@ pub fn reconcile_cupel(
                     "waiting for post-remediation prodQuietPeriodSeconds window",
                 )
                 .build();
-            cluster.update_cupel_status(ns, name, ctx.rv, status)?;
-            teardown_all_sandboxes(sandboxes, ns, name)?;
-            return Ok(ReconcileOutcome::RequeueAfterSecs((quiet_due - now).max(1)));
+            return commit_and_teardown(
+                &ctx,
+                ctx.rv,
+                status,
+                ReconcileOutcome::RequeueAfterSecs((quiet_due - now).max(1)),
+                cluster,
+                sandboxes,
+            );
         }
     }
 
@@ -493,13 +541,7 @@ pub fn reconcile_cupel(
         &footprint,
         ctx.prev_last_rem_at,
     )?;
-    let verdict = evaluate_quiescence(
-        &frames,
-        cupel.spec.prod_quiet_period_seconds,
-        PROD_OSCILLATION_CHURN_THRESHOLD,
-        Some(&footprint.target_managers),
-        ctx.prev_last_rem_at,
-    );
+    let verdict = evaluate_prod_quiescence(&ctx, &footprint, &frames, cluster)?;
 
     match verdict {
         QuiescenceVerdict::InsufficientSamples | QuiescenceVerdict::Settling { .. } => {
@@ -514,11 +556,14 @@ pub fn reconcile_cupel(
                     "waiting for production write churn to settle",
                 )
                 .build();
-            cluster.update_cupel_status(ns, name, ctx.rv, status)?;
-            teardown_all_sandboxes(sandboxes, ns, name)?;
-            Ok(ReconcileOutcome::RequeueAfterSecs(
-                cupel.spec.prod_quiet_period_seconds.max(1),
-            ))
+            commit_and_teardown(
+                &ctx,
+                ctx.rv,
+                status,
+                ReconcileOutcome::RequeueAfterSecs(cupel.spec.prod_quiet_period_seconds.max(1)),
+                cluster,
+                sandboxes,
+            )
         }
         QuiescenceVerdict::SingleControllerHotLoop { .. }
         | QuiescenceVerdict::TwoControllerWriteWar { .. } => handle_oscillation(
@@ -534,12 +579,7 @@ pub fn reconcile_cupel(
             // 12. Snapshot & sanitize inputs, reuse matching active sandbox on retry or
             //     boot a new digest-bound sandbox, and poll result.
             let prod = cluster.snapshot_cluster(&footprint, ctx.target_ns)?;
-            let seed = Arc::new(sanitize_snapshot(
-                &prod,
-                &footprint,
-                &cupel.spec,
-                ctx.target_ns,
-            ));
+            let seed = Arc::new(sanitize_snapshot(&prod, &footprint, &cupel.spec));
             let snapshot_digest = seed.digest();
             let confirmed_field_managers: Vec<String> =
                 footprint.confirmed_field_managers.iter().cloned().collect();

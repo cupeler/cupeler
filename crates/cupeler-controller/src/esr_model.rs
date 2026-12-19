@@ -1384,6 +1384,7 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
             contested_key: write_war_active.then_some(route_key),
             rollout_pending: false,
             surge_replicas: 0,
+            unavailable_replicas: 0,
         },
     );
     ModelClusterPort {

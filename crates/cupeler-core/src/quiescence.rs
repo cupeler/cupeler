@@ -155,6 +155,43 @@ impl WriteWarTracker {
     }
 }
 
+/// Attribution rules controlling which `managedFields[].manager` identities
+/// count as belonging to the target operator during quiescence, hot-loop, and
+/// write-war evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct QuiescenceAttribution<'a> {
+    /// Unambiguous manager names attributed across the entire discovered
+    /// footprint (explicit `spec.discovery.fieldManagers` and non-generic
+    /// shadow-learned managers). When `None`, any manager is attributed.
+    pub target_managers: Option<&'a BTreeSet<String>>,
+    /// Generic confirmed manager names (e.g. kubebuilder's `"manager"`)
+    /// attributed only on keys present in `scoped_owned_keys`.
+    pub scoped_generic_managers: Option<&'a BTreeSet<String>>,
+    /// Object keys demonstrably owned by the target (strongly-owned children
+    /// and status-output resources) where `scoped_generic_managers` participate
+    /// in hot-loop and write-war classification without claiming unrelated
+    /// operators' resources.
+    pub scoped_owned_keys: Option<&'a BTreeSet<ObjectKey>>,
+}
+
+impl QuiescenceAttribution<'_> {
+    fn attributes_manager(&self, key: &ObjectKey, manager: Option<&str>) -> bool {
+        match (self.target_managers, manager) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(targets), Some(mgr)) => {
+                targets.contains(mgr)
+                    || (self
+                        .scoped_generic_managers
+                        .is_some_and(|generics| generics.contains(mgr))
+                        && self
+                            .scoped_owned_keys
+                            .is_some_and(|owned| owned.contains(key)))
+            }
+        }
+    }
+}
+
 /// Evaluates whether production objects are quiescent or caught in an
 /// oscillation / multi-controller write war.
 ///
@@ -172,6 +209,31 @@ pub fn evaluate_quiescence(
     quiet_period_secs: u64,
     churn_threshold: usize,
     target_managers: Option<&BTreeSet<String>>,
+    since_ts: Option<u64>,
+) -> QuiescenceVerdict {
+    evaluate_quiescence_with_attribution(
+        frames,
+        quiet_period_secs,
+        churn_threshold,
+        &QuiescenceAttribution {
+            target_managers,
+            scoped_generic_managers: None,
+            scoped_owned_keys: None,
+        },
+        since_ts,
+    )
+}
+
+/// Variant of [`evaluate_quiescence`] accepting [`QuiescenceAttribution`] so
+/// learned generic manager names (such as `"manager"`) participate in hot-loop
+/// and write-war detection on demonstrably target-owned resources without
+/// attributing unrelated operators' writes elsewhere in the footprint.
+#[must_use]
+pub fn evaluate_quiescence_with_attribution(
+    frames: &[ObservationFrame],
+    quiet_period_secs: u64,
+    churn_threshold: usize,
+    attribution: &QuiescenceAttribution<'_>,
     since_ts: Option<u64>,
 ) -> QuiescenceVerdict {
     let min_ts = since_ts.unwrap_or(0);
@@ -220,12 +282,8 @@ pub fn evaluate_quiescence(
                             });
                             tracker.observe(curr_sample, true);
                             if prev_sample.generation == curr_sample.generation {
-                                let attributed_to_target =
-                                    match (target_managers, &curr_sample.last_manager) {
-                                        (Some(targets), Some(mgr)) => targets.contains(mgr),
-                                        (Some(_), None) => false,
-                                        (None, _) => true,
-                                    };
+                                let attributed_to_target = attribution
+                                    .attributes_manager(key, curr_sample.last_manager.as_deref());
                                 if attributed_to_target {
                                     *non_gen_churn.entry(key.clone()).or_default() += 1;
                                     if let Some(m) = &curr_sample.last_manager {
@@ -267,9 +325,10 @@ pub fn evaluate_quiescence(
             if !tracker.path_state.is_empty() {
                 let mut managers = BTreeSet::new();
                 for ps in tracker.path_state.values() {
-                    let target_participates = target_managers.is_none_or(|targets| {
-                        ps.warring_writers.iter().any(|w| targets.contains(w))
-                    });
+                    let target_participates = ps
+                        .warring_writers
+                        .iter()
+                        .any(|w| attribution.attributes_manager(&key, Some(w)));
                     if ps.warring_writers.len() >= 2
                         && ps.true_bounces >= war_bounce_threshold
                         && target_participates
@@ -285,9 +344,10 @@ pub fn evaluate_quiescence(
                     };
                 }
             } else {
-                let target_participates = target_managers.is_none_or(|targets| {
-                    tracker.warring_writers.iter().any(|w| targets.contains(w))
-                });
+                let target_participates = tracker
+                    .warring_writers
+                    .iter()
+                    .any(|w| attribution.attributes_manager(&key, Some(w)));
                 if tracker.warring_writers.len() >= 2
                     && tracker.true_bounces >= war_bounce_threshold
                     && target_participates
@@ -795,5 +855,61 @@ mod tests {
             evaluate_quiescence(&idle_periodic, 30, 3, Some(&target), None),
             QuiescenceVerdict::Quiescent { quiet_secs: 330 }
         );
+    }
+
+    #[test]
+    fn scoped_generic_manager_detects_hot_loop_and_write_war_only_on_owned_keys() {
+        let owned_deploy = ObjectKey::namespaced(
+            GvrSelector::new("apps", "v1", "deployments"),
+            "apps",
+            "child-deploy",
+        );
+        let unrelated_cm =
+            ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "other-op-cm");
+        let empty_targets = BTreeSet::new();
+        let generics = BTreeSet::from(["manager".to_string()]);
+        let owned_keys = BTreeSet::from([owned_deploy.clone()]);
+        let attr = QuiescenceAttribution {
+            target_managers: Some(&empty_targets),
+            scoped_generic_managers: Some(&generics),
+            scoped_owned_keys: Some(&owned_keys),
+        };
+
+        // 1. Hot-loop by generic `manager` on strongly-owned child Deployment is detected.
+        let owned_hot = [
+            frame(0, &owned_deploy, Some(2), "1", Some("manager")),
+            frame(10, &owned_deploy, Some(2), "2", Some("manager")),
+            frame(20, &owned_deploy, Some(2), "3", Some("manager")),
+            frame(30, &owned_deploy, Some(2), "4", Some("manager")),
+        ];
+        assert!(matches!(
+            evaluate_quiescence_with_attribution(&owned_hot, 30, 3, &attr, None),
+            QuiescenceVerdict::SingleControllerHotLoop { key, manager, .. }
+                if key == owned_deploy && manager.as_deref() == Some("manager")
+        ));
+
+        // 2. Alternating write-war between generic `manager` and a rival on owned child is detected.
+        let owned_war = [
+            frame(0, &owned_deploy, Some(2), "1", Some("manager")),
+            frame(10, &owned_deploy, Some(2), "2", Some("rival-op")),
+            frame(20, &owned_deploy, Some(2), "3", Some("manager")),
+            frame(30, &owned_deploy, Some(2), "4", Some("rival-op")),
+        ];
+        assert!(matches!(
+            evaluate_quiescence_with_attribution(&owned_war, 30, 3, &attr, None),
+            QuiescenceVerdict::TwoControllerWriteWar { key, .. } if key == owned_deploy
+        ));
+
+        // 3. Churn or write-war by another operator's `manager` on an unowned ConfigMap stays Settling.
+        let unrelated_war = [
+            frame(0, &unrelated_cm, Some(1), "1", Some("manager")),
+            frame(10, &unrelated_cm, Some(1), "2", Some("other-rival")),
+            frame(20, &unrelated_cm, Some(1), "3", Some("manager")),
+            frame(30, &unrelated_cm, Some(1), "4", Some("other-rival")),
+        ];
+        assert!(matches!(
+            evaluate_quiescence_with_attribution(&unrelated_war, 30, 3, &attr, None),
+            QuiescenceVerdict::Settling { .. }
+        ));
     }
 }
