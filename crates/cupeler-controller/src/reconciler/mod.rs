@@ -36,8 +36,9 @@ use cupeler_types::{
 pub use crate::port::{CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION};
 use crate::port::{ClusterPort, FENCE_PLAN_ANNOTATION, PortError};
 use shadow_assay::{
-    ProvisionSandboxParams, QuiescentShadowCtx, handle_quiescent_shadow, handle_terminal_poll,
-    poll_active_assay, provision_sandbox, teardown_all_sandboxes, teardown_stale_sandboxes,
+    ProvisionSandboxParams, QuiescentShadowCtx, collect_observable_gvrs, handle_quiescent_shadow,
+    handle_terminal_poll, poll_active_assay, provision_sandbox, teardown_all_sandboxes,
+    teardown_stale_sandboxes,
 };
 pub use status::build_assay_id;
 use status::{
@@ -325,7 +326,7 @@ pub fn reconcile_cupel(
 
     let now = cluster.now_secs();
     let max_active_run_seq = sandboxes
-        .active_sandboxes(ns, name)
+        .active_sandboxes(ns, name)?
         .into_iter()
         .map(|sb| sb.run_seq)
         .max()
@@ -476,7 +477,7 @@ pub fn reconcile_cupel(
     //    succeeds (`PostRemediationTargetUnavailable`), so both one-shot and
     //    periodic Cupels recover immediately on watch events without self-clearing
     //    a post-remediation timeout while pods remain unavailable.
-    let active_sandboxes = sandboxes.active_sandboxes(ns, name);
+    let active_sandboxes = sandboxes.active_sandboxes(ns, name)?;
     if !target_changed
         && let Some(st) = ctx.prev_status
         && st.observed_generation == Some(ctx.generation)
@@ -695,7 +696,7 @@ pub fn reconcile_cupel(
             let confirmed_field_managers: Vec<String> =
                 footprint.confirmed_field_managers.iter().cloned().collect();
 
-            let active_sandboxes = sandboxes.active_sandboxes(ns, name);
+            let active_sandboxes = sandboxes.active_sandboxes(ns, name)?;
             let existing_match = active_sandboxes.into_iter().find(|sb| {
                 sb.started_generation == ctx.generation
                     && sb.snapshot_digest == snapshot_digest
@@ -720,6 +721,7 @@ pub fn reconcile_cupel(
                         target_st: &target_st,
                         snapshot_digest: &snapshot_digest,
                         seed: Arc::clone(&seed),
+                        observable_gvrs: collect_observable_gvrs(&footprint),
                         rv: ctx.rv,
                         has_wildcard_rbac: footprint.has_wildcard_rbac,
                         has_unversioned_crd: footprint.has_unversioned_custom_resources,

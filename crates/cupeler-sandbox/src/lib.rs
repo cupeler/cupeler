@@ -5,5 +5,7 @@
 
 pub mod backend;
 pub mod kine;
+pub mod kube_backend;
 pub mod manifests;
+pub mod pki;
 pub mod replay;

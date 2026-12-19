@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cupeler_types::{PodOverrides, SandboxImages};
+use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{
     Affinity, Capabilities, Container, EmptyDirVolumeSource, EnvVar, KeyToPath,
     LocalObjectReference, Namespace, Pod, PodSecurityContext, PodSpec, ProjectedVolumeSource,
-    ResourceRequirements, SeccompProfile, SecretProjection, SecurityContext, Volume, VolumeMount,
-    VolumeProjection,
+    ResourceRequirements, SeccompProfile, Secret, SecretProjection, SecurityContext, Service,
+    ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -21,7 +22,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
-use crate::backend::SandboxError;
+use crate::backend::{ActiveSandboxInfo, SandboxError, SandboxRequest};
 
 const LEADER_ELECT_FLAG_NAMES: &[&str] = &["leader-elect", "enable-leader-election"];
 const KUBECONFIG_FLAG_NAMES: &[&str] = &["kubeconfig", "master"];
@@ -187,6 +188,150 @@ pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str)
         },
         ..Default::default()
     }
+}
+
+/// Name of the ClusterIP `Service` exposing the scratch `kube-apiserver`.
+pub const SCRATCH_APISERVER_SERVICE_NAME: &str = "scratch-apiserver";
+/// Name of the scratch `kine` + `kube-apiserver` `Pod`.
+pub const SCRATCH_APISERVER_POD_NAME: &str = "scratch-apiserver";
+/// Name of the `Secret` holding scratch TLS and `ServiceAccount` signing keys.
+pub const SCRATCH_TLS_SECRET_NAME: &str = "cupeler-scratch-tls";
+/// Name of the `Secret` holding the scratch admin kubeconfig YAML.
+pub const SCRATCH_KUBECONFIG_SECRET_NAME: &str = "cupeler-scratch-kubeconfig";
+/// Name of the `Secret` holding serialized durable sandbox recovery metadata.
+pub const SANDBOX_META_SECRET_NAME: &str = "cupeler-sandbox-meta";
+
+/// Namespace annotation storing the monotonic `assayRunCounter`.
+pub const ANN_RUN_SEQ: &str = "cupeler.org/run-seq";
+/// Namespace annotation storing `Cupel.metadata.generation` at assay start.
+pub const ANN_STARTED_GENERATION: &str = "cupeler.org/started-generation";
+/// Namespace annotation storing the target `Deployment` UID.
+pub const ANN_TARGET_UID: &str = "cupeler.org/target-uid";
+/// Namespace annotation storing the target `Deployment` generation.
+pub const ANN_TARGET_GENERATION: &str = "cupeler.org/target-generation";
+/// Namespace annotation storing the `SanitizedSeed::digest()` value.
+pub const ANN_SNAPSHOT_DIGEST: &str = "cupeler.org/snapshot-digest";
+/// Namespace annotation storing `oracleQuietPeriodSeconds`.
+pub const ANN_ORACLE_QUIET_SECS: &str = "cupeler.org/oracle-quiet-period-secs";
+/// Namespace annotation storing `maxSettleTimeoutSeconds`.
+pub const ANN_MAX_SETTLE_TIMEOUT_SECS: &str = "cupeler.org/max-settle-timeout-secs";
+/// Namespace annotation storing the sandbox creation timestamp (epoch seconds).
+pub const ANN_STARTED_AT_SECS: &str = "cupeler.org/started-at-secs";
+
+/// Builds the isolated assay [`Namespace`] enriched with durable annotations so
+/// [`parse_active_sandbox_info`] recovers exact [`ActiveSandboxInfo`] across
+/// controller restarts.
+#[must_use]
+pub fn build_sandbox_namespace_for_request(
+    req: &SandboxRequest,
+    started_at_secs: u64,
+) -> Namespace {
+    let mut ns = build_sandbox_namespace(&req.assay_id, &req.cupel_ns, &req.cupel_name);
+    ns.metadata.name = Some(req.sandbox_namespace.clone());
+    let anns = ns.metadata.annotations.get_or_insert_with(BTreeMap::new);
+    anns.insert(ANN_RUN_SEQ.into(), req.run_seq.to_string());
+    anns.insert(
+        ANN_STARTED_GENERATION.into(),
+        req.started_generation.to_string(),
+    );
+    anns.insert(ANN_TARGET_UID.into(), req.target_uid.clone());
+    anns.insert(
+        ANN_TARGET_GENERATION.into(),
+        req.target_generation.to_string(),
+    );
+    anns.insert(ANN_SNAPSHOT_DIGEST.into(), req.snapshot_digest.clone());
+    anns.insert(
+        ANN_ORACLE_QUIET_SECS.into(),
+        req.oracle_quiet_period_secs.to_string(),
+    );
+    anns.insert(
+        ANN_MAX_SETTLE_TIMEOUT_SECS.into(),
+        req.max_settle_timeout_secs.to_string(),
+    );
+    anns.insert(ANN_STARTED_AT_SECS.into(), started_at_secs.to_string());
+    ns
+}
+
+/// Reconstructs [`ActiveSandboxInfo`] from a live, non-terminating sandbox
+/// [`Namespace`], returning `None` when terminating or missing required metadata.
+#[must_use]
+pub fn parse_active_sandbox_info(ns: &Namespace) -> Option<ActiveSandboxInfo> {
+    if ns.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let sandbox_namespace = ns.metadata.name.clone()?;
+    let anns = ns.metadata.annotations.as_ref()?;
+    Some(ActiveSandboxInfo {
+        assay_id: anns.get("cupeler.org/assay-id")?.clone(),
+        run_seq: anns.get(ANN_RUN_SEQ)?.parse().ok()?,
+        sandbox_namespace,
+        cupel_ns: anns.get("cupeler.org/cupel-namespace")?.clone(),
+        cupel_name: anns.get("cupeler.org/cupel-name")?.clone(),
+        started_generation: anns.get(ANN_STARTED_GENERATION)?.parse().ok()?,
+        target_uid: anns.get(ANN_TARGET_UID)?.clone(),
+        target_generation: anns.get(ANN_TARGET_GENERATION)?.parse().ok()?,
+        snapshot_digest: anns.get(ANN_SNAPSHOT_DIGEST)?.clone(),
+    })
+}
+
+/// Builds the ClusterIP [`Service`] routing TCP `6443` to the scratch
+/// `kube-apiserver` Pod inside `sandbox_ns`.
+#[must_use]
+pub fn build_scratch_apiserver_service(sandbox_ns: &str) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            name: Some(SCRATCH_APISERVER_SERVICE_NAME.into()),
+            namespace: Some(sandbox_ns.into()),
+            labels: Some(BTreeMap::from([
+                ("app.kubernetes.io/managed-by".into(), "cupeler".into()),
+                (
+                    "app.kubernetes.io/component".into(),
+                    "scratch-apiserver".into(),
+                ),
+            ])),
+            ..Default::default()
+        },
+        spec: Some(ServiceSpec {
+            type_: Some("ClusterIP".into()),
+            selector: Some(BTreeMap::from([(
+                "app.kubernetes.io/component".into(),
+                "scratch-apiserver".into(),
+            )])),
+            ports: Some(vec![ServicePort {
+                name: Some("https".into()),
+                protocol: Some("TCP".into()),
+                port: 6443,
+                target_port: Some(IntOrString::Int(6443)),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Splits raw `kine` SQLite database bytes into Secret objects named
+/// `cupeler-kine-seed-0000`, `cupeler-kine-seed-0001`, ... each carrying key
+/// `"part"` bounded by [`MAX_SEED_SECRET_CHUNK_BYTES`].
+#[must_use]
+pub fn build_seed_chunk_secrets(sandbox_ns: &str, seed_bytes: &[u8]) -> Vec<Secret> {
+    chunk_seed_bytes(seed_bytes, MAX_SEED_SECRET_CHUNK_BYTES)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| Secret {
+            metadata: ObjectMeta {
+                name: Some(format!("cupeler-kine-seed-{idx:04}")),
+                namespace: Some(sandbox_ns.into()),
+                labels: Some(BTreeMap::from([(
+                    "app.kubernetes.io/managed-by".into(),
+                    "cupeler".into(),
+                )])),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([("part".into(), ByteString(chunk))])),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// Builds strict default-deny `NetworkPolicy` manifests confining the shadow
@@ -2124,5 +2269,87 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn live_sandbox_service_seed_secrets_and_namespace_roundtrip() {
+        use std::sync::Arc;
+
+        let req = SandboxRequest {
+            assay_id: "assay-live-42".into(),
+            run_seq: 7,
+            sandbox_namespace: sandbox_namespace_name("assay-live-42"),
+            cupel_ns: "apps".into(),
+            cupel_name: "demo".into(),
+            started_generation: 3,
+            target_uid: "uid-dep-42".into(),
+            target_generation: 5,
+            snapshot_digest: "0123456789abcdef".into(),
+            seed: Arc::new(cupeler_core::sanitize::SanitizedSeed::default()),
+            observable_gvrs: BTreeSet::new(),
+            images: SandboxImages::default(),
+            pod_overrides: PodOverrides::default(),
+            target_deployment: None,
+            crds: Vec::new(),
+            oracle_quiet_period_secs: 15,
+            max_settle_timeout_secs: 180,
+        };
+        let ns = build_sandbox_namespace_for_request(&req, 1_797_700_000);
+        assert_eq!(
+            ns.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("pod-security.kubernetes.io/enforce"))
+                .map(String::as_str),
+            Some("restricted")
+        );
+        let parsed = parse_active_sandbox_info(&ns).expect("parse active info");
+        assert_eq!(parsed.assay_id, "assay-live-42");
+        assert_eq!(parsed.run_seq, 7);
+        assert_eq!(parsed.cupel_ns, "apps");
+        assert_eq!(parsed.cupel_name, "demo");
+        assert_eq!(parsed.started_generation, 3);
+        assert_eq!(parsed.target_uid, "uid-dep-42");
+        assert_eq!(parsed.target_generation, 5);
+        assert_eq!(parsed.snapshot_digest, "0123456789abcdef");
+
+        let mut terminating = ns.clone();
+        terminating.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+            ));
+        assert!(parse_active_sandbox_info(&terminating).is_none());
+
+        let svc = build_scratch_apiserver_service(&req.sandbox_namespace);
+        assert_eq!(
+            svc.metadata.name.as_deref(),
+            Some(SCRATCH_APISERVER_SERVICE_NAME)
+        );
+        let spec = svc.spec.expect("service spec");
+        assert_eq!(spec.type_.as_deref(), Some("ClusterIP"));
+        assert_eq!(
+            spec.selector
+                .expect("selector")
+                .get("app.kubernetes.io/component"),
+            Some(&"scratch-apiserver".to_string())
+        );
+        let ports = spec.ports.expect("ports");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 6443);
+
+        let payload = vec![0xABu8; MAX_SEED_SECRET_CHUNK_BYTES + 128];
+        let secrets = build_seed_chunk_secrets(&req.sandbox_namespace, &payload);
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(
+            secrets[0].metadata.name.as_deref(),
+            Some("cupeler-kine-seed-0000")
+        );
+        assert_eq!(
+            secrets[1].metadata.name.as_deref(),
+            Some("cupeler-kine-seed-0001")
+        );
+        let mut reassembled = secrets[0].data.as_ref().expect("d0")["part"].0.clone();
+        reassembled.extend_from_slice(&secrets[1].data.as_ref().expect("d1")["part"].0);
+        assert_eq!(reassembled, payload);
     }
 }
