@@ -26,7 +26,7 @@ use cupeler_core::quiescence::{
     evaluate_quiescence_with_attribution,
 };
 use cupeler_core::sanitize::sanitize_snapshot;
-use cupeler_sandbox::backend::{SandboxBackend, ShadowPollStatus};
+use cupeler_sandbox::backend::{SandboxBackend, SandboxError, ShadowPollStatus};
 use cupeler_sandbox::manifests::sandbox_namespace_name;
 use cupeler_types::{
     ActiveAssayStatus, AssayMode, AssayVerdict, CupelPhase, CupelSpec, CupelStatus,
@@ -37,8 +37,8 @@ pub use crate::port::{CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION};
 use crate::port::{ClusterPort, FENCE_PLAN_ANNOTATION, PortError};
 use shadow_assay::{
     ProvisionSandboxParams, QuiescentShadowCtx, collect_observable_gvrs, handle_quiescent_shadow,
-    handle_terminal_poll, list_active_sandboxes_with_cleanup, poll_active_assay, provision_sandbox,
-    teardown_all_sandboxes, teardown_stale_sandboxes,
+    handle_terminal_poll, poll_active_assay, provision_sandbox, teardown_all_sandboxes,
+    teardown_stale_sandboxes_from_list,
 };
 pub use status::build_assay_id;
 use status::{
@@ -325,20 +325,49 @@ pub fn reconcile_cupel(
     };
 
     let now = cluster.now_secs();
-    let (active_list, cleanup_max_run_seq) =
-        list_active_sandboxes_with_cleanup(sandboxes, ns, name)?;
-    let max_active_run_seq = active_list
-        .into_iter()
-        .map(|sb| sb.run_seq)
-        .max()
-        .unwrap_or(0)
-        .max(cleanup_max_run_seq.unwrap_or(0));
-    let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now, max_active_run_seq);
 
     // 1. Finalizer deletion path: guarantee zero leaked sandboxes, fences, or circuit-breakers.
     if cupel.metadata.deletion_timestamp.is_some() {
+        let ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now, 0);
         return finalize_cupel(&ctx, cluster, sandboxes);
     }
+
+    // 1b. Discover active sandboxes once for this reconcile. If an owned namespace
+    //     is incomplete or malformed, persist the highest readable run_seq to
+    //     status.assay_run_counter BEFORE deleting its only durable record.
+    let mut active_list = match sandboxes.active_sandboxes(ns, name) {
+        Ok(list) => list,
+        Err(err @ SandboxError::MalformedNamespace { max_run_seq, .. }) => {
+            let prev_counter = cupel.status.as_ref().map_or(0, |s| s.assay_run_counter);
+            if let Some(seq) = max_run_seq
+                && seq > prev_counter
+            {
+                let mut status = cupel.status.clone().unwrap_or_default();
+                status.assay_run_counter = seq;
+                cluster.update_cupel_status(
+                    ns,
+                    name,
+                    cupel.metadata.resource_version.as_deref(),
+                    status,
+                )?;
+                let report = sandboxes.cleanup_unusable_sandboxes(ns, name)?;
+                if report.deleted == 0 {
+                    return Err(PortError::Sandbox(err));
+                }
+                let _ = sandboxes.active_sandboxes(ns, name)?;
+                return Ok(ReconcileOutcome::RequeueImmediate);
+            }
+            let report = sandboxes.cleanup_unusable_sandboxes(ns, name)?;
+            if report.deleted == 0 {
+                return Err(PortError::Sandbox(err));
+            }
+            sandboxes.active_sandboxes(ns, name)?
+        }
+        Err(err) => return Err(PortError::Sandbox(err)),
+    };
+
+    let max_active_run_seq = active_list.iter().map(|sb| sb.run_seq).max().unwrap_or(0);
+    let mut ctx = ReconcileCtx::from_cupel(&cupel, ns, name, now, max_active_run_seq);
 
     // 2. Ensure our finalizer is present before touching external state.
     let mut finalizers = cupel.metadata.finalizers.clone().unwrap_or_default();
@@ -383,10 +412,11 @@ pub fn reconcile_cupel(
             &format!("retarget-g{}", ctx.generation),
         )?;
         teardown_all_sandboxes(sandboxes, ns, name)?;
+        active_list.clear();
     }
 
     // 4. Tear down sandboxes belonging to older Cupel generations.
-    teardown_stale_sandboxes(sandboxes, ns, name, ctx.generation)?;
+    teardown_stale_sandboxes_from_list(sandboxes, &mut active_list, ctx.generation)?;
 
     let target_st = match cluster.target_workload_status(ctx.target_ns, &cupel.spec.target_ref) {
         Ok(st) => st,
@@ -479,12 +509,11 @@ pub fn reconcile_cupel(
     //    succeeds (`PostRemediationTargetUnavailable`), so both one-shot and
     //    periodic Cupels recover immediately on watch events without self-clearing
     //    a post-remediation timeout while pods remain unavailable.
-    let active_sandboxes = sandboxes.active_sandboxes(ns, name)?;
     if !target_changed
         && let Some(st) = ctx.prev_status
         && st.observed_generation == Some(ctx.generation)
         && st.active_assay.is_none()
-        && active_sandboxes.is_empty()
+        && active_list.is_empty()
         && is_settled_for_generation(st, &cupel.spec, ctx.generation)
     {
         let recovered_target = has_ready_reason(st, &["TargetNotFound"])
@@ -507,7 +536,7 @@ pub fn reconcile_cupel(
     }
 
     // 8. Active-assay fast-path: poll sandbox without snapshotting prod until settled.
-    if let Some(outcome) = poll_active_assay(&ctx, &target_st, cluster, sandboxes)? {
+    if let Some(outcome) = poll_active_assay(&ctx, &active_list, &target_st, cluster, sandboxes)? {
         return Ok(outcome);
     }
 
@@ -698,8 +727,7 @@ pub fn reconcile_cupel(
             let confirmed_field_managers: Vec<String> =
                 footprint.confirmed_field_managers.iter().cloned().collect();
 
-            let active_sandboxes = sandboxes.active_sandboxes(ns, name)?;
-            let existing_match = active_sandboxes.into_iter().find(|sb| {
+            let existing_match = active_list.iter().find(|sb| {
                 sb.started_generation == ctx.generation
                     && sb.snapshot_digest == snapshot_digest
                     && sb.target_uid == target_st.uid
@@ -708,9 +736,15 @@ pub fn reconcile_cupel(
 
             let (assay_id, sandbox_namespace, run_seq) = if let Some(sb) = existing_match {
                 let recovered_seq = sb.run_seq.max(ctx.floor_run_seq).max(1);
-                (sb.assay_id, sb.sandbox_namespace, recovered_seq)
+                (
+                    sb.assay_id.clone(),
+                    sb.sandbox_namespace.clone(),
+                    recovered_seq,
+                )
             } else {
-                teardown_all_sandboxes(sandboxes, ns, name)?;
+                if !active_list.is_empty() {
+                    teardown_all_sandboxes(sandboxes, ns, name)?;
+                }
                 let run_seq = ctx.floor_run_seq.saturating_add(1);
                 let assay_id = build_assay_id(&cupel, ns, name, ctx.generation, run_seq);
                 let sandbox_namespace = sandbox_namespace_name(&assay_id);

@@ -348,6 +348,12 @@ pub fn parse_sandbox_namespace(ns: &Namespace) -> ParsedSandboxNamespace {
     let Some(assay_id) = anns.get(ANN_ASSAY_ID).filter(|v| !v.is_empty()).cloned() else {
         return malformed(format!("missing or empty annotation `{ANN_ASSAY_ID}`"));
     };
+    let expected_ns = sandbox_namespace_name(&assay_id);
+    if expected_ns != sandbox_namespace {
+        return malformed(format!(
+            "annotation `{ANN_ASSAY_ID}`=`{assay_id}` expects namespace `{expected_ns}`, found `{sandbox_namespace}`"
+        ));
+    }
     let Some(run_seq) = run_seq_opt else {
         return malformed(format!(
             "missing or invalid integer annotation `{ANN_RUN_SEQ}`"
@@ -2539,6 +2545,23 @@ mod tests {
             } if reason.contains(ANN_RUN_SEQ)
         ));
         assert!(parse_active_sandbox_info(&bad_seq).is_none());
+
+        let mut mismatched_id = ns.clone();
+        mismatched_id
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("anns")
+            .insert(ANN_ASSAY_ID.into(), "other-assay-id".into());
+        assert!(matches!(
+            parse_sandbox_namespace(&mismatched_id),
+            ParsedSandboxNamespace::Malformed {
+                run_seq: Some(7),
+                ref reason,
+                ..
+            } if reason.contains(ANN_ASSAY_ID)
+        ));
+        assert!(parse_active_sandbox_info(&mismatched_id).is_none());
 
         let mut unmanaged = ns.clone();
         unmanaged

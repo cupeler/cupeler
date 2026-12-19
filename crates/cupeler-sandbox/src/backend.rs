@@ -45,6 +45,8 @@ pub enum SandboxError {
         namespace: String,
         /// Human-readable description of the missing or unparseable metadata.
         reason: String,
+        /// Highest readable `cupeler.org/run-seq` seen across unusable owned namespaces.
+        max_run_seq: Option<u64>,
     },
 }
 

@@ -73,18 +73,22 @@ pub(super) fn teardown_all_sandboxes(
     Ok(())
 }
 
-pub(super) fn teardown_stale_sandboxes(
+/// Tears down any sandboxes in `active` belonging to a `Cupel` generation
+/// other than `current_gen` and retains the rest without re-listing.
+pub(super) fn teardown_stale_sandboxes_from_list(
     sandboxes: &mut impl SandboxBackend,
-    ns: &str,
-    name: &str,
+    active: &mut Vec<ActiveSandboxInfo>,
     current_gen: i64,
 ) -> Result<(), PortError> {
-    let (active, _) = list_active_sandboxes_with_cleanup(sandboxes, ns, name)?;
-    for sb in active {
-        if sb.started_generation != current_gen {
-            sandboxes.teardown_sandbox(&sb.assay_id)?;
-        }
+    let stale_ids: Vec<String> = active
+        .iter()
+        .filter(|sb| sb.started_generation != current_gen)
+        .map(|sb| sb.assay_id.clone())
+        .collect();
+    for id in stale_ids {
+        sandboxes.teardown_sandbox(&id)?;
     }
+    active.retain(|sb| sb.started_generation == current_gen);
     Ok(())
 }
 
@@ -891,6 +895,7 @@ pub(super) fn handle_terminal_poll(
 
 pub(super) fn poll_active_assay(
     ctx: &ReconcileCtx<'_>,
+    active_sandboxes: &[ActiveSandboxInfo],
     target_st: &TargetWorkloadStatus,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
@@ -901,9 +906,8 @@ pub(super) fn poll_active_assay(
     if active.started_generation != ctx.generation {
         return Ok(None);
     }
-    let Some(live_sb) = sandboxes
-        .active_sandboxes(ctx.ns, ctx.name)?
-        .into_iter()
+    let Some(live_sb) = active_sandboxes
+        .iter()
         .find(|sb| sb.assay_id == active.assay_id)
     else {
         return Ok(None);

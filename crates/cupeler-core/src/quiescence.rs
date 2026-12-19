@@ -261,34 +261,51 @@ impl BoundedQuiescenceTracker {
         self.last_change_ts = None;
     }
 
-    /// Incorporates `frame` and returns the current [`QuiescenceVerdict`].
-    pub fn observe(
+    /// Incorporates `frame` sampled over `[scan_started_at, scan_finished_at]`.
+    /// Baseline changes record `scan_finished_at`, while unchanged confirmations
+    /// measure quiet time up to `scan_started_at`, excluding collection latency.
+    pub fn observe_interval(
         &mut self,
         frame: ObservationFrame,
+        scan_started_at: u64,
+        scan_finished_at: u64,
         quiet_period_secs: u64,
     ) -> QuiescenceVerdict {
+        let change_ts = scan_finished_at.max(scan_started_at);
         let Some(prev) = &self.last_frame else {
-            self.last_change_ts = Some(frame.timestamp_secs);
+            self.last_change_ts = Some(change_ts);
             self.last_frame = Some(frame);
             return QuiescenceVerdict::InsufficientSamples;
         };
 
-        let mut last_change_ts = self.last_change_ts.unwrap_or(prev.timestamp_secs);
         if frames_differ(prev, &frame) {
-            last_change_ts = frame.timestamp_secs;
+            self.last_change_ts = Some(change_ts);
+            self.last_frame = Some(frame);
+            return QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 0,
+            };
         }
-        let latest_ts = frame.timestamp_secs;
-        self.last_change_ts = Some(last_change_ts);
-        self.last_frame = Some(frame);
 
-        let quiet_secs = latest_ts.saturating_sub(last_change_ts);
-        if quiet_secs >= quiet_period_secs && last_change_ts < latest_ts {
+        let last_change_ts = self.last_change_ts.unwrap_or(prev.timestamp_secs);
+        self.last_frame = Some(frame);
+        let quiet_secs = scan_started_at.saturating_sub(last_change_ts);
+        if quiet_secs >= quiet_period_secs && last_change_ts < scan_started_at {
             QuiescenceVerdict::Quiescent { quiet_secs }
         } else {
             QuiescenceVerdict::Settling {
                 elapsed_quiet_secs: quiet_secs,
             }
         }
+    }
+
+    /// Incorporates `frame` and returns the current [`QuiescenceVerdict`].
+    pub fn observe(
+        &mut self,
+        frame: ObservationFrame,
+        quiet_period_secs: u64,
+    ) -> QuiescenceVerdict {
+        let ts = frame.timestamp_secs;
+        self.observe_interval(frame, ts, ts, quiet_period_secs)
     }
 }
 
@@ -1043,6 +1060,24 @@ mod tests {
         assert_eq!(
             tracker.observe(mk_frame(201, &[(&a, "1")]), 0),
             QuiescenceVerdict::Quiescent { quiet_secs: 1 }
+        );
+
+        // Collection latency exclusion: changed scan [100, 112] followed by unchanged
+        // [119, 119] has only 7s quiet (not 19s); [127, 127] reaches 15s quiet.
+        tracker.reset();
+        assert_eq!(
+            tracker.observe_interval(mk_frame(112, &[(&a, "1")]), 100, 112, 15),
+            QuiescenceVerdict::InsufficientSamples
+        );
+        assert_eq!(
+            tracker.observe_interval(mk_frame(119, &[(&a, "1")]), 119, 119, 15),
+            QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 7
+            }
+        );
+        assert_eq!(
+            tracker.observe_interval(mk_frame(127, &[(&a, "1")]), 127, 127, 15),
+            QuiescenceVerdict::Quiescent { quiet_secs: 15 }
         );
     }
 }

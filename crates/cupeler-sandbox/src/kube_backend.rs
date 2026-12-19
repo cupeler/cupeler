@@ -189,13 +189,12 @@ enum ScratchSnapshotResult {
 struct LocalAssayState {
     sandbox_ns: String,
     boot_seed: Option<Arc<SanitizedSeed>>,
-    meta: RecoveredMeta,
+    meta: Arc<RecoveredMeta>,
     scratch_client: kube::Client,
     canary_verified: bool,
     quiet_tracker: BoundedQuiescenceTracker,
     apiserver_instance: Option<PodInstanceIdentity>,
     shadow_instance: Option<PodInstanceIdentity>,
-    last_unavailable_gvrs: Vec<GvrSelector>,
 }
 
 /// Live Kubernetes implementation of [`SandboxBackend`].
@@ -278,11 +277,17 @@ impl KubeSandboxBackend {
             Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| self.handle.block_on(fut))
             }
-            Ok(_) => std::thread::scope(|s| {
-                s.spawn(|| self.handle.block_on(fut))
-                    .join()
-                    .expect("KubeSandboxBackend sync bridge thread panicked")
-            }),
+            Ok(current) => {
+                assert_ne!(
+                    current.id(),
+                    self.handle.id(),
+                    "KubeSandboxBackend cannot synchronously bridge onto the same CurrentThread Tokio runtime; pass a MultiThread or separate runtime Handle"
+                );
+                std::thread::scope(|s| match s.spawn(|| self.handle.block_on(fut)).join() {
+                    Ok(out) => out,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+            }
             Err(_) => self.handle.block_on(fut),
         }
     }
@@ -292,11 +297,21 @@ impl KubeSandboxBackend {
     }
 
     fn is_already_exists(err: &kube::Error) -> bool {
-        matches!(err, kube::Error::Api(status) if status.code == 409)
+        matches!(
+            err,
+            kube::Error::Api(status)
+                if status.code == 409
+                    && (status.reason.is_empty() || status.reason == "AlreadyExists")
+        )
     }
 
     fn is_conflict(err: &kube::Error) -> bool {
-        matches!(err, kube::Error::Api(status) if status.code == 409)
+        matches!(
+            err,
+            kube::Error::Api(status)
+                if status.code == 409
+                    && (status.reason.is_empty() || status.reason == "Conflict")
+        )
     }
 
     async fn create_secret_idempotent(
@@ -597,13 +612,12 @@ impl KubeSandboxBackend {
         let state = LocalAssayState {
             sandbox_ns: req.sandbox_namespace.clone(),
             boot_seed: Some(Arc::clone(&req.seed)),
-            meta: persisted.into_recovered(),
+            meta: Arc::new(persisted.into_recovered()),
             scratch_client,
             canary_verified: false,
             quiet_tracker: BoundedQuiescenceTracker::new(),
             apiserver_instance: None,
             shadow_instance: None,
-            last_unavailable_gvrs: Vec::new(),
         };
         Ok((info, state))
     }
@@ -712,13 +726,12 @@ impl KubeSandboxBackend {
         Ok(LocalAssayState {
             sandbox_ns: sandbox_ns.to_string(),
             boot_seed: None,
-            meta: persisted.into_recovered(),
+            meta: Arc::new(persisted.into_recovered()),
             scratch_client,
             canary_verified: false,
             quiet_tracker: BoundedQuiescenceTracker::new(),
             apiserver_instance: None,
             shadow_instance: None,
-            last_unavailable_gvrs: Vec::new(),
         })
     }
 
@@ -896,41 +909,71 @@ impl KubeSandboxBackend {
         };
 
         let namespaces: Api<Namespace> = Api::all(self.host_client.clone());
-        let ns_obj = namespaces.get_opt(&sandbox_ns).await.map_err(|err| {
+        let Some(ns_obj) = namespaces.get_opt(&sandbox_ns).await.map_err(|err| {
             SandboxError::Api(format!("get Namespace `{sandbox_ns}` failed: {err}"))
-        })?;
-        if ns_obj
-            .as_ref()
-            .is_none_or(|n| n.metadata.deletion_timestamp.is_some())
-        {
+        })?
+        else {
             if let Ok(mut guard) = self.local.lock() {
                 guard.remove(assay_id);
             }
             return Err(SandboxError::NotFound(assay_id.to_string()));
+        };
+        match parse_sandbox_namespace(&ns_obj) {
+            ParsedSandboxNamespace::Active(info) if info.assay_id == assay_id => {}
+            ParsedSandboxNamespace::Ignored | ParsedSandboxNamespace::Active(_) => {
+                if let Ok(mut guard) = self.local.lock() {
+                    guard.remove(assay_id);
+                }
+                return Err(SandboxError::NotFound(assay_id.to_string()));
+            }
+            ParsedSandboxNamespace::Incomplete {
+                sandbox_namespace,
+                run_seq,
+                ..
+            } => {
+                return Err(SandboxError::MalformedNamespace {
+                    namespace: sandbox_namespace,
+                    reason: format!("missing `{ANN_PROVISIONED}=true` commit marker"),
+                    max_run_seq: run_seq,
+                });
+            }
+            ParsedSandboxNamespace::Malformed {
+                sandbox_namespace,
+                run_seq,
+                reason,
+                ..
+            } => {
+                return Err(SandboxError::MalformedNamespace {
+                    namespace: sandbox_namespace,
+                    reason,
+                    max_run_seq: run_seq,
+                });
+            }
         }
 
         let has_local = self.local.lock().is_ok_and(|g| g.contains_key(assay_id));
         if !has_local {
-            let recovered = self.recover_state(assay_id, &sandbox_ns).await?;
-            if let Ok(mut guard) = self.local.lock() {
-                guard.insert(assay_id.to_string(), recovered);
+            match self.recover_state(assay_id, &sandbox_ns).await {
+                Ok(recovered) => {
+                    if let Ok(mut guard) = self.local.lock() {
+                        guard.insert(assay_id.to_string(), recovered);
+                    }
+                }
+                Err(
+                    err @ (SandboxError::NotFound(_)
+                    | SandboxError::Serialization(_)
+                    | SandboxError::Crypto(_)),
+                ) => {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!("committed sandbox recovery data unrecoverable: {err}"),
+                    });
+                }
+                Err(err) => return Err(err),
             }
         }
 
-        // Snapshot metadata and scratch client handle without holding Mutex across await points.
-        let (
-            started_at_secs,
-            max_settle_timeout_secs,
-            oracle_quiet_period_secs,
-            images,
-            shadow_pod,
-            observable_gvrs,
-            replay_map,
-            slice_keys_map,
-            scratch_client,
-            canary_verified,
-            prev_unavailable_gvrs,
-        ) = {
+        // Clone only Arc<RecoveredMeta> and lightweight client handle under the lock.
+        let (meta, scratch_client, canary_verified) = {
             let guard = self
                 .local
                 .lock()
@@ -939,48 +982,16 @@ impl KubeSandboxBackend {
                 .get(assay_id)
                 .ok_or_else(|| SandboxError::NotFound(assay_id.to_string()))?;
             (
-                state.meta.started_at_secs,
-                state.meta.max_settle_timeout_secs,
-                state.meta.oracle_quiet_period_secs,
-                state.meta.images.clone(),
-                state.meta.shadow_pod.clone(),
-                state.meta.observable_gvrs.clone(),
-                state.meta.external_status_replay_map.clone(),
-                state.meta.external_status_slice_keys.clone(),
+                Arc::clone(&state.meta),
                 state.scratch_client.clone(),
                 state.canary_verified,
-                state.last_unavailable_gvrs.clone(),
             )
         };
 
-        let now = (self.clock)();
-        let elapsed_secs = now.saturating_sub(started_at_secs);
+        let poll_started_at = (self.clock)();
+        let elapsed_secs = poll_started_at.saturating_sub(meta.started_at_secs);
+        let timed_out = elapsed_secs >= meta.max_settle_timeout_secs;
         let pods: Api<Pod> = Api::namespaced(self.host_client.clone(), &sandbox_ns);
-
-        if elapsed_secs >= max_settle_timeout_secs {
-            if !prev_unavailable_gvrs.is_empty() {
-                return Ok(ShadowPollStatus::Failed {
-                    reason: format_unavailable_gvrs_reason(&prev_unavailable_gvrs, elapsed_secs),
-                });
-            }
-            // Even after a controller restart, distinguish persistent 404 APIs
-            // (inconclusive) from genuine operator settle timeouts when ready.
-            let apiserver_ready = match pods.get_opt(SCRATCH_APISERVER_POD_NAME).await {
-                Ok(Some(p)) => is_pod_ready(&p) && Self::scratch_readyz(&scratch_client).await,
-                _ => false,
-            };
-            if apiserver_ready
-                && let Some(shadow_name) = shadow_pod.metadata.name.as_deref()
-                && matches!(pods.get_opt(shadow_name).await, Ok(Some(ref p)) if has_shadow_pod_started(p))
-                && let Ok(ScratchSnapshotResult::ApisUnavailable(missing)) =
-                    Self::list_scratch_snapshot(&scratch_client, &observable_gvrs).await
-            {
-                return Ok(ShadowPollStatus::Failed {
-                    reason: format_unavailable_gvrs_reason(&missing, elapsed_secs),
-                });
-            }
-            return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
-        }
 
         // 1. Wait for scratch kine + kube-apiserver Pod readiness and /readyz.
         let apiserver_pod = pods
@@ -1006,6 +1017,11 @@ impl KubeSandboxBackend {
         let current_apiserver_instance = PodInstanceIdentity::from_pod(&apiserver_pod);
         if !is_pod_ready(&apiserver_pod) || !Self::scratch_readyz(&scratch_client).await {
             self.reset_quiet_baseline(assay_id);
+            if timed_out {
+                return Ok(ShadowPollStatus::Failed {
+                    reason: format!("scratch-apiserver was not ready within {elapsed_secs}s"),
+                });
+            }
             return Ok(ShadowPollStatus::Settling { elapsed_secs });
         }
         if let Ok(mut guard) = self.local.lock()
@@ -1030,14 +1046,44 @@ impl KubeSandboxBackend {
                 &sandbox_ns,
                 &canary.probe_host,
                 canary.probe_port,
-                &images,
+                &meta.images,
             )?;
-            let (control_pod, _) = Self::ensure_pod_created(&pods, &control_manifest).await?;
-            let (blocked_pod, _) = Self::ensure_pod_created(&pods, &blocked_manifest).await?;
+            let (control_pod, blocked_pod) = if timed_out {
+                let ctrl_name = control_manifest.metadata.name.as_deref().unwrap_or("");
+                let blk_name = blocked_manifest.metadata.name.as_deref().unwrap_or("");
+                let ctrl = pods.get_opt(ctrl_name).await.map_err(|err| {
+                    SandboxError::Api(format!("get Pod `{ctrl_name}` failed: {err}"))
+                })?;
+                let blk = pods.get_opt(blk_name).await.map_err(|err| {
+                    SandboxError::Api(format!("get Pod `{blk_name}` failed: {err}"))
+                })?;
+                match (ctrl, blk) {
+                    (Some(c), Some(b)) => (c, b),
+                    _ => {
+                        return Ok(ShadowPollStatus::Failed {
+                            reason: format!(
+                                "egress canary verification did not complete within {elapsed_secs}s"
+                            ),
+                        });
+                    }
+                }
+            } else {
+                (
+                    Self::ensure_pod_created(&pods, &control_manifest).await?.0,
+                    Self::ensure_pod_created(&pods, &blocked_manifest).await?.0,
+                )
+            };
             let Some(ctrl_code) = terminated_exit_code(&control_pod) else {
                 if let Some(reason) = fatal_waiting_failure(&control_pod) {
                     return Ok(ShadowPollStatus::Failed {
                         reason: format!("egress canary control failed: {reason}"),
+                    });
+                }
+                if timed_out {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!(
+                            "egress canary positive control did not finish within {elapsed_secs}s"
+                        ),
                     });
                 }
                 return Ok(ShadowPollStatus::Settling { elapsed_secs });
@@ -1046,6 +1092,13 @@ impl KubeSandboxBackend {
                 if let Some(reason) = fatal_waiting_failure(&blocked_pod) {
                     return Ok(ShadowPollStatus::Failed {
                         reason: format!("egress canary blocked pod failed: {reason}"),
+                    });
+                }
+                if timed_out {
+                    return Ok(ShadowPollStatus::Failed {
+                        reason: format!(
+                            "egress canary blocked pod did not finish within {elapsed_secs}s"
+                        ),
                     });
                 }
                 return Ok(ShadowPollStatus::Settling { elapsed_secs });
@@ -1070,7 +1123,21 @@ impl KubeSandboxBackend {
         }
 
         // 3. Ensure shadow operator Pod exists and has actually started before sampling frames.
-        let (live_shadow, shadow_created) = Self::ensure_pod_created(&pods, &shadow_pod).await?;
+        let (live_shadow, shadow_created) = if timed_out {
+            let shadow_name = meta.shadow_pod.metadata.name.as_deref().unwrap_or("");
+            let Some(existing) = pods.get_opt(shadow_name).await.map_err(|err| {
+                SandboxError::Api(format!("get Pod `{shadow_name}` failed: {err}"))
+            })?
+            else {
+                self.reset_quiet_baseline(assay_id);
+                return Ok(ShadowPollStatus::Failed {
+                    reason: format!("shadow-operator Pod was not created within {elapsed_secs}s"),
+                });
+            };
+            (existing, false)
+        } else {
+            Self::ensure_pod_created(&pods, &meta.shadow_pod).await?
+        };
         if shadow_created {
             self.reset_quiet_baseline(assay_id);
         }
@@ -1082,40 +1149,49 @@ impl KubeSandboxBackend {
         }
         if !has_shadow_pod_started(&live_shadow) {
             self.reset_quiet_baseline(assay_id);
+            if timed_out {
+                return Ok(ShadowPollStatus::Failed {
+                    reason: format!("shadow-operator Pod did not start within {elapsed_secs}s"),
+                });
+            }
             return Ok(ShadowPollStatus::Settling { elapsed_secs });
         }
         let current_shadow_instance = PodInstanceIdentity::from_pod(&live_shadow);
 
         // 4. List scratch snapshot across observable GVRs; 404 is treated as unavailable, not empty.
+        let scan_started_at = (self.clock)();
         let scratch_snap =
-            match Self::list_scratch_snapshot(&scratch_client, &observable_gvrs).await? {
-                ScratchSnapshotResult::Ready(snap) => {
-                    if let Ok(mut guard) = self.local.lock()
-                        && let Some(state) = guard.get_mut(assay_id)
-                    {
-                        state.last_unavailable_gvrs.clear();
-                    }
-                    snap
-                }
+            match Self::list_scratch_snapshot(&scratch_client, &meta.observable_gvrs).await? {
+                ScratchSnapshotResult::Ready(snap) => snap,
                 ScratchSnapshotResult::ApisUnavailable(missing) => {
-                    if let Ok(mut guard) = self.local.lock()
-                        && let Some(state) = guard.get_mut(assay_id)
-                    {
-                        state.last_unavailable_gvrs = missing;
-                        state.quiet_tracker.reset();
-                        state.shadow_instance = None;
+                    self.reset_quiet_baseline(assay_id);
+                    if timed_out {
+                        return Ok(ShadowPollStatus::Failed {
+                            reason: format_unavailable_gvrs_reason(&missing, elapsed_secs),
+                        });
                     }
                     return Ok(ShadowPollStatus::Settling { elapsed_secs });
                 }
             };
+        let scan_finished_at = (self.clock)();
+
+        // Reserve TimedOut strictly for started shadow operators that failed to
+        // settle against a healthy scratch control plane serving all required GVRs.
+        if timed_out {
+            return Ok(ShadowPollStatus::TimedOut { elapsed_secs });
+        }
 
         // 5. Replay any missing environment-owned external `.status` fragments with RV precondition.
-        let replay_patches = compute_status_replays(&scratch_snap, &replay_map);
+        let replay_patches =
+            compute_status_replays(&scratch_snap, &meta.external_status_replay_map);
         let empty_keys = BTreeMap::new();
         let mut applied_replay = false;
         for patch in &replay_patches {
             if let Some(obj) = scratch_snap.get(&patch.key) {
-                let slice_keys = slice_keys_map.get(&patch.key.gvr).unwrap_or(&empty_keys);
+                let slice_keys = meta
+                    .external_status_slice_keys
+                    .get(&patch.key.gvr)
+                    .unwrap_or(&empty_keys);
                 let _conflicted = Self::patch_scratch_status(
                     &scratch_client,
                     obj,
@@ -1140,7 +1216,7 @@ impl KubeSandboxBackend {
             return Ok(ShadowPollStatus::Settling { elapsed_secs });
         }
 
-        let frame = observation_frame_from_snapshot(now, &scratch_snap);
+        let frame = observation_frame_from_snapshot(scan_finished_at, &scratch_snap);
         let verdict = {
             let mut guard = self
                 .local
@@ -1160,7 +1236,12 @@ impl KubeSandboxBackend {
                 state.quiet_tracker.reset();
             }
             state.shadow_instance = Some(current_shadow_instance);
-            state.quiet_tracker.observe(frame, oracle_quiet_period_secs)
+            state.quiet_tracker.observe_interval(
+                frame,
+                scan_started_at,
+                scan_finished_at,
+                meta.oracle_quiet_period_secs,
+            )
         };
 
         if matches!(verdict, QuiescenceVerdict::Quiescent { .. }) {
@@ -1209,6 +1290,8 @@ impl KubeSandboxBackend {
             .map_err(|err| SandboxError::Api(format!("list sandbox Namespaces failed: {err}")))?;
         self.prune_local_against_namespaces(&list.items);
         let mut out = Vec::new();
+        let mut first_malformed: Option<(String, String)> = None;
+        let mut max_unusable_run_seq: Option<u64> = None;
         for ns in &list.items {
             match parse_sandbox_namespace(ns) {
                 ParsedSandboxNamespace::Active(info)
@@ -1220,27 +1303,43 @@ impl KubeSandboxBackend {
                     sandbox_namespace,
                     cupel_ns: ns_cupel_ns,
                     cupel_name: ns_cupel_name,
-                    ..
+                    run_seq,
                 } if ns_cupel_ns == cupel_ns && ns_cupel_name == cupel_name => {
-                    return Err(SandboxError::MalformedNamespace {
-                        namespace: sandbox_namespace,
-                        reason: format!("missing `{ANN_PROVISIONED}=true` commit marker"),
-                    });
+                    if let Some(seq) = run_seq {
+                        max_unusable_run_seq =
+                            Some(max_unusable_run_seq.map_or(seq, |prev| prev.max(seq)));
+                    }
+                    if first_malformed.is_none() {
+                        first_malformed = Some((
+                            sandbox_namespace,
+                            format!("missing `{ANN_PROVISIONED}=true` commit marker"),
+                        ));
+                    }
                 }
                 ParsedSandboxNamespace::Malformed {
                     sandbox_namespace,
                     cupel_ns: ns_cupel_ns,
                     cupel_name: ns_cupel_name,
+                    run_seq,
                     reason,
-                    ..
                 } if ns_cupel_ns == cupel_ns && ns_cupel_name == cupel_name => {
-                    return Err(SandboxError::MalformedNamespace {
-                        namespace: sandbox_namespace,
-                        reason,
-                    });
+                    if let Some(seq) = run_seq {
+                        max_unusable_run_seq =
+                            Some(max_unusable_run_seq.map_or(seq, |prev| prev.max(seq)));
+                    }
+                    if first_malformed.is_none() {
+                        first_malformed = Some((sandbox_namespace, reason));
+                    }
                 }
                 _ => {}
             }
+        }
+        if let Some((namespace, reason)) = first_malformed {
+            return Err(SandboxError::MalformedNamespace {
+                namespace,
+                reason,
+                max_run_seq: max_unusable_run_seq,
+            });
         }
         Ok(out)
     }
@@ -1524,6 +1623,7 @@ mod tests {
         creation_log: Vec<String>,
         fail_ns_list: bool,
         fail_ns_delete: bool,
+        fail_secret_get: bool,
         next_pod_uid: u64,
     }
 
@@ -1538,6 +1638,7 @@ mod tests {
                 creation_log: Vec::new(),
                 fail_ns_list: false,
                 fail_ns_delete: false,
+                fail_secret_get: false,
                 next_pod_uid: 1,
             }
         }
@@ -1702,6 +1803,9 @@ mod tests {
                 (StatusCode::CREATED, v)
             }
             ("GET", ["api", "v1", "namespaces", ns, "secrets", name]) => {
+                if st.fail_secret_get {
+                    return status_err(500, "InternalError", "injected secret get failure");
+                }
                 match st.secrets.get(&((*ns).into(), (*name).into())) {
                     Some(v) => (StatusCode::OK, v.clone()),
                     None => status_err(404, "NotFound", "secret not found"),
@@ -2212,6 +2316,34 @@ mod tests {
                 .len(),
             1
         );
+        // Deadline with unready scratch-apiserver MUST return Failed (Inconclusive), not TimedOut.
+        now.store(1_200, Ordering::SeqCst);
+        assert!(matches!(
+            b2.poll_sandbox("assay-recover").expect("unready deadline poll"),
+            ShadowPollStatus::Failed { reason } if reason.contains("scratch-apiserver was not ready")
+        ));
+
+        // Once scratch-apiserver is ready and shadow Pod has started against healthy 200 APIs,
+        // exceeding maxSettleTimeoutSeconds returns TimedOut.
+        scratch.lock().expect("lock").ready = true;
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_name.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+            .expect("api")["status"] = json!({
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+        now.store(1_040, Ordering::SeqCst);
+        let _ = b2.poll_sandbox("assay-recover").expect("spawn shadow");
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_name.clone(), "shadow-demo-op".into()))
+            .expect("shadow")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-1", "restartCount": 0, "state": {"running": {}}}]
+        });
         now.store(1_200, Ordering::SeqCst);
         assert_eq!(
             b2.poll_sandbox("assay-recover").expect("timeout poll"),
@@ -2909,5 +3041,284 @@ mod tests {
             ))
             .expect("conflict handled");
         assert!(conflicted, "409 Conflict must return Ok(true)");
+    }
+
+    #[test]
+    #[should_panic(expected = "same CurrentThread Tokio runtime")]
+    fn run_sync_panics_fast_on_same_current_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let scratch = Arc::new(Mutex::new(MockScratchState {
+            ready: true,
+            objects: BTreeMap::new(),
+            status_patches: Vec::new(),
+            not_found_paths: BTreeSet::new(),
+        }));
+        let backend = KubeSandboxBackend::with_hooks(
+            make_host_client(host, rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            make_scratch_factory(scratch),
+            Arc::new(|| 1_000),
+        );
+        rt.block_on(async {
+            let _ = backend.active_sandboxes("apps", "demo");
+        });
+    }
+
+    #[test]
+    fn mismatched_assay_id_classified_malformed_and_only_owned_ns_deleted_on_restart() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let scratch = Arc::new(Mutex::new(MockScratchState {
+            ready: true,
+            objects: BTreeMap::new(),
+            status_patches: Vec::new(),
+            not_found_paths: BTreeSet::new(),
+        }));
+        let req_a = sample_request("a", sample_seed());
+        let mut req_b = sample_request("b", sample_seed());
+        req_b.cupel_ns = "other".into();
+        req_b.cupel_name = "other-cpl".into();
+
+        // Provision valid namespace cupeler-assay-b owned by other/other-cpl.
+        let mut b_ns = crate::manifests::build_sandbox_namespace_for_request(&req_b, 1_000);
+        b_ns.metadata
+            .annotations
+            .as_mut()
+            .expect("anns")
+            .insert(ANN_PROVISIONED.into(), "true".into());
+        // Seed cupeler-assay-a owned by apps/demo with stale/mismatched ANN_ASSAY_ID="b".
+        let mut a_ns = crate::manifests::build_sandbox_namespace_for_request(&req_a, 1_000);
+        let a_anns = a_ns.metadata.annotations.as_mut().expect("anns");
+        a_anns.insert(ANN_PROVISIONED.into(), "true".into());
+        a_anns.insert(crate::manifests::ANN_ASSAY_ID.into(), "b".into());
+
+        {
+            let mut h = host.lock().expect("lock");
+            h.namespaces.insert(
+                "cupeler-assay-a".into(),
+                serde_json::to_value(&a_ns).expect("json"),
+            );
+            h.namespaces.insert(
+                "cupeler-assay-b".into(),
+                serde_json::to_value(&b_ns).expect("json"),
+            );
+        }
+
+        // Fresh backend (empty self.local) MUST classify cupeler-assay-a as Malformed
+        // and cleanup MUST delete ONLY cupeler-assay-a, never cupeler-assay-b.
+        let mut backend = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            make_scratch_factory(scratch),
+            Arc::new(|| 1_000),
+        );
+        assert!(matches!(
+            backend.active_sandboxes("apps", "demo"),
+            Err(SandboxError::MalformedNamespace { ref namespace, max_run_seq: Some(1), .. })
+                if namespace == "cupeler-assay-a"
+        ));
+        let report = backend
+            .cleanup_unusable_sandboxes("apps", "demo")
+            .expect("cleanup");
+        assert_eq!(report.deleted, 1);
+        let h = host.lock().expect("lock");
+        assert!(!h.namespaces.contains_key("cupeler-assay-a"));
+        assert!(h.namespaces.contains_key("cupeler-assay-b"));
+    }
+
+    #[test]
+    fn committed_sandbox_missing_recovery_chunk_returns_failed_while_api_error_retries() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let scratch = Arc::new(Mutex::new(MockScratchState {
+            ready: true,
+            objects: BTreeMap::new(),
+            status_patches: Vec::new(),
+            not_found_paths: BTreeSet::new(),
+        }));
+        let cfg = KubeSandboxConfig {
+            controller_namespace: "cupeler-system".into(),
+            egress_canary: None,
+        };
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "httproutes");
+        let mut seed = (*sample_seed()).clone();
+        let large_pad = "y".repeat(crate::manifests::MAX_SEED_SECRET_CHUNK_BYTES + 1024);
+        seed.external_status_replay_map.insert(
+            ObjectKey::namespaced(route_gvr, "apps", "r1"),
+            json!({"pad": large_pad}),
+        );
+        let mut b1 = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            cfg.clone(),
+            make_scratch_factory(Arc::clone(&scratch)),
+            Arc::new(|| 1_000),
+        );
+        let req = sample_request("assay-missing-chunk", Arc::new(seed));
+        let ns_name = req.sandbox_namespace.clone();
+        b1.ensure_sandbox(req).expect("ensure");
+
+        // Fresh backend: transient HTTP 500 on Secret GET remains retryable Err(Api).
+        let b2 = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            cfg.clone(),
+            make_scratch_factory(Arc::clone(&scratch)),
+            Arc::new(|| 1_300),
+        );
+        host.lock().expect("lock").fail_secret_get = true;
+        assert!(matches!(
+            b2.poll_sandbox("assay-missing-chunk"),
+            Err(SandboxError::Api(_))
+        ));
+
+        // Remove chunk 0001: unrecoverable recovery data MUST return terminal Failed (Inconclusive).
+        {
+            let mut h = host.lock().expect("lock");
+            h.fail_secret_get = false;
+            h.secrets
+                .remove(&(ns_name.clone(), "cupeler-sandbox-meta-0001".into()));
+        }
+        assert!(matches!(
+            b2.poll_sandbox("assay-missing-chunk").expect("terminal failed"),
+            ShadowPollStatus::Failed { reason } if reason.contains("unrecoverable")
+        ));
+
+        // Direct poll_sandbox on an Incomplete namespace returns Err(MalformedNamespace).
+        host.lock()
+            .expect("lock")
+            .namespaces
+            .get_mut(&ns_name)
+            .expect("ns")["metadata"]["annotations"]
+            .as_object_mut()
+            .expect("anns")
+            .remove(ANN_PROVISIONED);
+        assert!(matches!(
+            b2.poll_sandbox("assay-missing-chunk"),
+            Err(SandboxError::MalformedNamespace { ref namespace, .. }) if namespace == &ns_name
+        ));
+    }
+
+    #[test]
+    fn collection_latency_excluded_from_quiet_window() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let host = Arc::new(Mutex::new(MockHostState::new()));
+        let now = Arc::new(AtomicU64::new(1_000));
+        let advance_on_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scratch_factory: ScratchClientFactory = {
+            let now = Arc::clone(&now);
+            let advance_on_list = Arc::clone(&advance_on_list);
+            Arc::new(move |_ns, _cfg| {
+                let now = Arc::clone(&now);
+                let advance_on_list = Arc::clone(&advance_on_list);
+                let svc = service_fn(move |req: Request<Body>| {
+                    let now = Arc::clone(&now);
+                    let advance_on_list = Arc::clone(&advance_on_list);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/readyz" {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Body::from(Bytes::from_static(b"ok")))
+                                    .expect("ok"),
+                            );
+                        }
+                        if path == "/api/v1/services"
+                            && advance_on_list.swap(false, Ordering::SeqCst)
+                        {
+                            now.store(1_012, Ordering::SeqCst);
+                        }
+                        Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({"apiVersion": "v1", "kind": "List", "items": []}),
+                        ))
+                    }
+                });
+                Ok(kube::Client::new(svc, "default"))
+            })
+        };
+        let clock: ClockFn = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let mut backend = KubeSandboxBackend::with_hooks(
+            make_host_client(Arc::clone(&host), rt.handle()),
+            rt.handle().clone(),
+            KubeSandboxConfig {
+                controller_namespace: "cupeler-system".into(),
+                egress_canary: None,
+            },
+            scratch_factory,
+            clock,
+        );
+        let req = sample_request("assay-latency", sample_seed());
+        let ns_name = req.sandbox_namespace.clone();
+        backend.ensure_sandbox(req).expect("ensure");
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_name.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+            .expect("api")["status"] = json!({
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+        let _ = backend.poll_sandbox("assay-latency").expect("spawn");
+        host.lock()
+            .expect("lock")
+            .pods
+            .get_mut(&(ns_name, "shadow-demo-op".into()))
+            .expect("shadow")["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-1", "restartCount": 0, "state": {"running": {}}}]
+        });
+
+        // Baseline scan starts at t=1000 and finishes at t=1012 (slow LIST).
+        now.store(1_000, Ordering::SeqCst);
+        advance_on_list.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-latency")
+                .expect("slow baseline"),
+            ShadowPollStatus::Settling { elapsed_secs: 0 }
+        );
+        // Unchanged scan starting at t=1019 has only 7s elapsed since t=1012 (< 15s) -> Settling!
+        now.store(1_019, Ordering::SeqCst);
+        assert_eq!(
+            backend
+                .poll_sandbox("assay-latency")
+                .expect("still settling"),
+            ShadowPollStatus::Settling { elapsed_secs: 19 }
+        );
+        // Unchanged scan starting at t=1027 has 15s elapsed since t=1012 -> Quiescent!
+        now.store(1_027, Ordering::SeqCst);
+        assert!(matches!(
+            backend.poll_sandbox("assay-latency").expect("quiescent"),
+            ShadowPollStatus::Quiescent(_)
+        ));
     }
 }

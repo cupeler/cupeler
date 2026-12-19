@@ -35,7 +35,7 @@ const VALIDITY_LIFETIME_SECS: u64 = 24 * 3600;
 /// Ephemeral ECDSA P-256 certificate authority, scratch `kube-apiserver`
 /// server keypair, `system:masters` admin client keypair, and `ServiceAccount`
 /// signing keypair for a single isolated assay sandbox.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ScratchPki {
     /// DER-encoded self-signed CA certificate.
     pub ca_cert_der: Vec<u8>,
@@ -53,6 +53,21 @@ pub struct ScratchPki {
     pub sa_pub_pem: String,
     /// PEM-encoded `ServiceAccount` signing PKCS#8 private key (`sa.key`).
     pub sa_key_pem: String,
+}
+
+impl std::fmt::Debug for ScratchPki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchPki")
+            .field("ca_cert_der_len", &self.ca_cert_der.len())
+            .field("ca_cert_pem_len", &self.ca_cert_pem.len())
+            .field("server_cert_pem_len", &self.server_cert_pem.len())
+            .field("server_key_pem", &"<redacted>")
+            .field("client_cert_pem_len", &self.client_cert_pem.len())
+            .field("client_key_pem", &"<redacted>")
+            .field("sa_pub_pem_len", &self.sa_pub_pem.len())
+            .field("sa_key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ScratchPki {
@@ -724,6 +739,13 @@ mod tests {
         let _ = parse_first_pem(&pki.server_key_pem, "PRIVATE KEY");
         let _ = parse_first_pem(&pki.client_cert_pem, "CERTIFICATE");
         let _ = parse_first_pem(&pki.client_key_pem, "PRIVATE KEY");
+
+        let dbg = format!("{pki:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("PRIVATE KEY"));
+        assert!(!dbg.contains(&pki.server_key_pem));
+        assert!(!dbg.contains(&pki.client_key_pem));
+        assert!(!dbg.contains(&pki.sa_key_pem));
         let _ = parse_first_pem(&pki.sa_pub_pem, "PUBLIC KEY");
         let _ = parse_first_pem(&pki.sa_key_pem, "PRIVATE KEY");
 

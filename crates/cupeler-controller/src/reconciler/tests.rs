@@ -11222,6 +11222,7 @@ fn finalize_retains_finalizer_until_malformed_namespace_cleanup_succeeds() {
                 Err(SandboxError::MalformedNamespace {
                     namespace: "cupeler-assay-legacy-custom".into(),
                     reason: "missing or invalid integer annotation `cupeler.org/run-seq`".into(),
+                    max_run_seq: Some(4),
                 })
             } else {
                 Ok(Vec::new())
@@ -11293,5 +11294,199 @@ fn finalize_retains_finalizer_until_malformed_namespace_cleanup_succeeds() {
                 .unwrap_or_default()
                 .contains(&FINALIZER_NAME.to_string())),
         "finalizer must be removed (and terminating Cupel deleted) once malformed sandbox namespace is deleted"
+    );
+}
+
+#[test]
+fn incomplete_namespace_persists_run_seq_before_cleanup_even_if_relist_fails() {
+    use cupeler_sandbox::backend::{
+        ActiveSandboxInfo, SandboxError, SandboxRequest, ShadowPollStatus, UnusableCleanupReport,
+    };
+
+    struct PersistBeforeDeleteSandbox {
+        incomplete_present: bool,
+        fail_relist_once: bool,
+        saw_post_delete_list: bool,
+        allocated_seqs: Vec<u64>,
+    }
+
+    impl SandboxBackend for PersistBeforeDeleteSandbox {
+        fn ensure_sandbox(
+            &mut self,
+            req: SandboxRequest,
+        ) -> Result<ActiveSandboxInfo, SandboxError> {
+            self.allocated_seqs.push(req.run_seq);
+            Ok(ActiveSandboxInfo {
+                assay_id: req.assay_id,
+                run_seq: req.run_seq,
+                sandbox_namespace: req.sandbox_namespace,
+                cupel_ns: req.cupel_ns,
+                cupel_name: req.cupel_name,
+                started_generation: req.started_generation,
+                target_uid: req.target_uid,
+                target_generation: req.target_generation,
+                snapshot_digest: req.snapshot_digest,
+            })
+        }
+
+        fn poll_sandbox(&self, _assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
+            Ok(ShadowPollStatus::Settling { elapsed_secs: 0 })
+        }
+
+        fn teardown_sandbox(&mut self, _assay_id: &str) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        fn active_sandboxes(
+            &self,
+            _cupel_ns: &str,
+            _cupel_name: &str,
+        ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+            if self.incomplete_present {
+                return Err(SandboxError::MalformedNamespace {
+                    namespace: "cupeler-assay-r4".into(),
+                    reason: "missing `cupeler.org/provisioned=true` commit marker".into(),
+                    max_run_seq: Some(4),
+                });
+            }
+            if self.fail_relist_once && self.saw_post_delete_list {
+                return Err(SandboxError::Api("injected re-list failure".into()));
+            }
+            Ok(Vec::new())
+        }
+
+        fn cleanup_unusable_sandboxes(
+            &mut self,
+            _cupel_ns: &str,
+            _cupel_name: &str,
+        ) -> Result<UnusableCleanupReport, SandboxError> {
+            self.incomplete_present = false;
+            self.saw_post_delete_list = true;
+            Ok(UnusableCleanupReport {
+                deleted: 1,
+                max_run_seq: Some(4),
+            })
+        }
+    }
+
+    let mut port = setup_cluster(AssayMode::Audit);
+    let mut cupel = port.get_cupel("minkgw-system", "cpl").unwrap().unwrap();
+    cupel.metadata.finalizers = Some(vec![FINALIZER_NAME.to_string()]);
+    let mut st = cupel.status.unwrap_or_default();
+    st.assay_run_counter = 3;
+    cupel.status = Some(st);
+    port.upsert_cupel(cupel);
+
+    let mut sb = PersistBeforeDeleteSandbox {
+        incomplete_present: true,
+        fail_relist_once: true,
+        saw_post_delete_list: false,
+        allocated_seqs: Vec::new(),
+    };
+
+    // Re-list fails AFTER deletion, yet status.assay_run_counter MUST already be persisted as 4.
+    assert!(reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).is_err());
+    assert_eq!(
+        port.get_cupel("minkgw-system", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .assay_run_counter,
+        4
+    );
+
+    // Retry succeeds and allocates run_seq == 5 (never reusing -r4).
+    sb.fail_relist_once = false;
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("retry");
+    assert_eq!(sb.allocated_seqs, vec![5]);
+}
+
+#[test]
+fn steady_state_reconcile_calls_active_sandboxes_once() {
+    use cupeler_sandbox::backend::{
+        ActiveSandboxInfo, SandboxError, SandboxRequest, ShadowPollStatus,
+    };
+    use std::cell::Cell;
+
+    struct CountingSandbox {
+        inner: InMemorySandboxBackend,
+        list_calls: Cell<usize>,
+    }
+
+    impl SandboxBackend for CountingSandbox {
+        fn ensure_sandbox(
+            &mut self,
+            req: SandboxRequest,
+        ) -> Result<ActiveSandboxInfo, SandboxError> {
+            self.inner.ensure_sandbox(req)
+        }
+
+        fn poll_sandbox(&self, assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
+            self.inner.poll_sandbox(assay_id)
+        }
+
+        fn teardown_sandbox(&mut self, assay_id: &str) -> Result<(), SandboxError> {
+            self.inner.teardown_sandbox(assay_id)
+        }
+
+        fn active_sandboxes(
+            &self,
+            cupel_ns: &str,
+            cupel_name: &str,
+        ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+            self.list_calls.set(self.list_calls.get() + 1);
+            self.inner.active_sandboxes(cupel_ns, cupel_name)
+        }
+
+        fn boot_seed(&self, assay_id: &str) -> Option<Arc<cupeler_core::sanitize::SanitizedSeed>> {
+            self.inner.boot_seed(assay_id)
+        }
+    }
+
+    let mut port = setup_cluster(AssayMode::Audit);
+    let inner = InMemorySandboxBackend {
+        start_settling: true,
+        ..Default::default()
+    };
+    let mut sb = CountingSandbox {
+        inner,
+        list_calls: Cell::new(0),
+    };
+
+    // Add finalizer, then provision an active settling assay.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("finalizer"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    sb.list_calls.set(0);
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("provision");
+    assert_eq!(
+        sb.list_calls.get(),
+        1,
+        "provisioning reconcile must list active sandboxes at most once"
+    );
+
+    // Steady-state polling of an active settling assay must list once.
+    sb.list_calls.set(0);
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("poll settling");
+    assert_eq!(
+        sb.list_calls.get(),
+        1,
+        "steady-state active assay poll must list active sandboxes once"
+    );
+
+    // Advance sandbox to quiescent; settled idle Cupel must list once.
+    sb.inner.advance_all();
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("converge");
+    sb.list_calls.set(0);
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("idle"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    assert_eq!(
+        sb.list_calls.get(),
+        1,
+        "settled idle reconcile must list active sandboxes once"
     );
 }
