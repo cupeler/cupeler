@@ -362,13 +362,24 @@ fn abort_fence_scrub(
         summary.message = Some(summary_detail);
         summary
     });
-    let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
+    let carried_managers = cluster
+        .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+        .ok()
+        .and_then(|pre_st| {
+            preserved_managers_across_restart(
+                &ctx.prev_observed_managers,
+                ctx.prev_observed_managers_target_uid.as_deref(),
+                ctx.prev_observed_managers_target_gen,
+                &pre_st,
+            )
+        });
+    let (accounted_attempts, _accounted_rem_at, next_rv) = persist_remediation_receipt(
         ctx,
         receipt_assay_id,
         RemediationReceiptOutcome::Aborted,
         next_attempts,
         updated_assay.clone(),
-        None,
+        carried_managers.clone(),
         cluster,
     )?;
     cluster.unfence_and_restart_target(
@@ -378,6 +389,14 @@ fn abort_fence_scrub(
         Some(&ctx.owner_tag),
         restart_token,
     )?;
+    let post_abort_managers = carried_managers.and_then(|(mgrs, uid, gen_n)| {
+        cluster
+            .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+            .ok()
+            .and_then(|post_st| {
+                preserved_managers_across_restart(&mgrs, Some(uid.as_str()), Some(gen_n), &post_st)
+            })
+    });
     finish_periodic(
         ctx,
         next_rv.as_deref(),
@@ -386,8 +405,8 @@ fn abort_fence_scrub(
             .last_assay(updated_assay)
             .target_lock(None)
             .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
-            .last_remediation_at(Some(accounted_rem_at))
+            .observed_field_managers_preserved(post_abort_managers)
+            .last_remediation_at(None)
             .remediation_generation(Some(ctx.generation))
             .remediation_attempts(accounted_attempts)
             .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
@@ -418,6 +437,17 @@ pub(super) fn finish_interrupted_abort(
         .last_assay()
         .and_then(|a| a.message)
         .unwrap_or_else(|| "scrub plan aborted and target unfenced".into());
+    let preserved_managers = cluster
+        .target_workload_status(ctx.target_ns, &ctx.cupel.spec.target_ref)
+        .ok()
+        .and_then(|post_st| {
+            preserved_managers_across_restart(
+                &ctx.prev_observed_managers,
+                ctx.prev_observed_managers_target_uid.as_deref(),
+                ctx.prev_observed_managers_target_gen,
+                &post_st,
+            )
+        });
     finish_periodic(
         ctx,
         ctx.rv,
@@ -425,7 +455,8 @@ pub(super) fn finish_interrupted_abort(
             .observed_generation(Some(ctx.generation))
             .target_lock(None)
             .snapshot_invalidations(0)
-            .observed_field_managers(Vec::new())
+            .observed_field_managers_preserved(preserved_managers)
+            .last_remediation_at(None)
             .ready(
                 "False",
                 "ScrubAbandoned",
@@ -1029,7 +1060,6 @@ pub(super) fn handle_oscillation(
                 ctx.status(CupelPhase::Oscillating)
                     .observed_generation(Some(ctx.generation))
                     .snapshot_invalidations(0)
-                    .observed_field_managers(Vec::new())
                     .last_assay(Some(summary))
                     .last_remediation_at(None)
                     .wildcard_rbac(has_wildcard_rbac)
@@ -1163,7 +1193,6 @@ pub(super) fn handle_oscillation(
                     ctx.status(CupelPhase::Oscillating)
                         .observed_generation(Some(ctx.generation))
                         .snapshot_invalidations(0)
-                        .observed_field_managers(Vec::new())
                         .last_assay(Some(summary))
                         .last_remediation_at(None)
                         .wildcard_rbac(has_wildcard_rbac)

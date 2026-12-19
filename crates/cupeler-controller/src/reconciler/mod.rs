@@ -13,12 +13,14 @@ mod target_control;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cupeler_core::discovery::{
-    ControllerTargetInfo, DiscoveredFootprint, discover_footprint, validate_discovery_rbac,
+    ControllerTargetInfo, DiscoveredFootprint, discover_footprint, is_generic_controller_manager,
+    validate_discovery_rbac,
 };
-use cupeler_core::ownership::quiescence_owned_keys;
+use cupeler_core::ownership::{quiescence_owned_keys, strong_child_keys};
 use cupeler_core::quiescence::{
     ObservationFrame, QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence,
     evaluate_quiescence_with_attribution,
@@ -125,13 +127,18 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
 
 /// Evaluates production quiescence, hot-loops, and two-controller write wars.
 ///
-/// Unambiguous `footprint.target_managers` are attributed across the entire
-/// footprint. When non-quiescent churn is observed and the operator has a
-/// shadow-learned generic manager name (such as kubebuilder's `"manager"`),
-/// attribution is scoped to objects demonstrably owned by the target
-/// (`ChildOwnership::Strong` children plus keys inside `status_output_scopes`)
-/// so write wars on the operator's own resources are still caught without
-/// attributing unrelated operators' `"manager"` writes.
+/// - Unambiguous `footprint.target_managers` are attributed across the entire
+///   footprint.
+/// - When the operator has a shadow-learned generic manager name (such as
+///   kubebuilder's `"manager"`), attribution is scoped to objects demonstrably
+///   owned by the target (`ChildOwnership::Strong` children plus keys inside
+///   `status_output_scopes`).
+/// - When no shadow assay has confirmed a manager yet (brand-new `Cupel` or
+///   fresh target generation) and `spec.discovery.fieldManagers` is empty,
+///   generic controller runtime manager names (excluding `kubectl`/`helm`) are
+///   attributed strictly on `ChildOwnership::Strong` children so already-active
+///   `"manager"` hot-loops/write wars do not deadlock before the first shadow
+///   run, while keeping `status_output_scopes` gated on shadow confirmation.
 fn evaluate_prod_quiescence(
     ctx: &ReconcileCtx<'_>,
     footprint: &DiscoveredFootprint,
@@ -162,6 +169,40 @@ fn evaluate_prod_quiescence(
                 },
                 ctx.prev_last_rem_at,
             ));
+        }
+        if !footprint.has_confirmed_managers() && footprint.explicit_field_managers.is_empty() {
+            let mut unconfirmed_generics = BTreeSet::new();
+            for frame in frames {
+                for sample in frame.versions.values() {
+                    if let Some(m) = sample.last_manager.as_deref()
+                        && is_generic_controller_manager(m)
+                    {
+                        unconfirmed_generics.insert(m.to_string());
+                    }
+                    for m in sample.field_owners.values() {
+                        if is_generic_controller_manager(m) {
+                            unconfirmed_generics.insert(m.clone());
+                        }
+                    }
+                }
+            }
+            if !unconfirmed_generics.is_empty() {
+                let prod = cluster.snapshot_cluster(footprint, ctx.target_ns)?;
+                let strong_keys = strong_child_keys(&prod, footprint, &ctx.cupel.spec);
+                if !strong_keys.is_empty() {
+                    return Ok(evaluate_quiescence_with_attribution(
+                        frames,
+                        ctx.cupel.spec.prod_quiet_period_seconds,
+                        PROD_OSCILLATION_CHURN_THRESHOLD,
+                        &QuiescenceAttribution {
+                            target_managers: Some(&footprint.target_managers),
+                            scoped_generic_managers: Some(&unconfirmed_generics),
+                            scoped_owned_keys: Some(&strong_keys),
+                        },
+                        ctx.prev_last_rem_at,
+                    ));
+                }
+            }
         }
     }
     Ok(verdict)
@@ -434,7 +475,7 @@ pub fn reconcile_cupel(
             ctx.prev_ready_reason(),
             Some(
                 "WaitingPostRemediationSettle"
-                    | "WaitingTargetRollout"
+                    | "WaitingPostRemediationRollout"
                     | "CircuitBreakerRearmed"
                     | "FenceCancelled"
             )
@@ -470,16 +511,21 @@ pub fn reconcile_cupel(
                 sandboxes,
             );
         }
+        let rollout_reason = if in_post_remediation_rollout {
+            "WaitingPostRemediationRollout"
+        } else {
+            "WaitingTargetRollout"
+        };
         let mut builder = ctx
             .status(CupelPhase::WaitingProdQuiescent)
             .snapshot_invalidations(ctx.prev_snapshot_invalidations)
             .rollout_wait_started_at(Some(wait_started))
             .ready(
                 "False",
-                "WaitingTargetRollout",
+                rollout_reason,
                 "waiting for target Deployment rollout and old pod termination to finish",
             );
-        if ctx.prev_last_rem_at.is_some() {
+        if in_post_remediation_rollout {
             builder = builder.last_remediation_at(Some(now));
         }
         let remaining = wait_started.saturating_add(wait_budget).saturating_sub(now);

@@ -1948,7 +1948,7 @@ fn post_remediation_waits_for_rollout_completion_and_quiet_period() {
         .expect("cpl")
         .status
         .expect("st");
-    assert_eq!(st1.conditions[0].reason, "WaitingTargetRollout");
+    assert_eq!(st1.conditions[0].reason, "WaitingPostRemediationRollout");
     assert_eq!(st1.remediation_attempts, 1);
 
     // Rollout completes at t=1015 -> starts a fresh full quiet window (30s until t=1045).
@@ -5608,7 +5608,10 @@ fn post_remediation_slow_rollout_manager_preservation_and_stale_poll_invalidatio
         .expect("cpl")
         .status
         .expect("st");
-    assert_eq!(st_slow.conditions[0].reason, "WaitingTargetRollout");
+    assert_eq!(
+        st_slow.conditions[0].reason,
+        "WaitingPostRemediationRollout"
+    );
     assert_eq!(st_slow.last_remediation_at_secs, Some(1_040));
 
     // Rollout completes, but old pod is STILL terminating (terminatingReplicas == Some(1)).
@@ -5629,7 +5632,10 @@ fn post_remediation_slow_rollout_manager_preservation_and_stale_poll_invalidatio
         .expect("cpl")
         .status
         .expect("st");
-    assert_eq!(st_term.conditions[0].reason, "WaitingTargetRollout");
+    assert_eq!(
+        st_term.conditions[0].reason,
+        "WaitingPostRemediationRollout"
+    );
     assert_eq!(st_term.last_remediation_at_secs, Some(1_050));
 
     // Old pod terminates at t=1060 -> transitions to WaitingPostRemediationQuiet for a FULL 30s.
@@ -9224,7 +9230,10 @@ fn degraded_progressed_target_is_assayed_while_stuck_rollout_times_out_to_target
         .expect("cpl")
         .status
         .expect("st");
-    assert_eq!(st_pr_wait.conditions[0].reason, "WaitingTargetRollout");
+    assert_eq!(
+        st_pr_wait.conditions[0].reason,
+        "WaitingPostRemediationRollout"
+    );
     assert_eq!(st_pr_wait.rollout_wait_started_at_secs, Some(2000));
 
     cluster.now_secs = 2060;
@@ -9421,4 +9430,593 @@ fn shared_generic_field_manager_emits_coverage_reduced_condition_unless_explicit
             .any(|c| c.type_ == "CoverageReduced"),
         "unique operator field manager must not emit CoverageReduced"
     );
+}
+
+#[test]
+fn audit_oscillation_preserves_observed_managers_for_repeat_polls_and_remediate_circuit_break() {
+    let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+    let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+    let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
+    let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+
+    let mut cluster = InMemoryCluster {
+        now_secs: 100,
+        ..Default::default()
+    };
+    let mut cupel = sample_cupel(AssayMode::Audit);
+    cupel.metadata.namespace = Some("apps".into());
+    cupel.spec.target_ref.name = "myapp-operator".into();
+    cupel.spec.status_strip.clear();
+    cupel.spec.schedule_interval_seconds = 300;
+    cluster.upsert_cupel(cupel);
+
+    cluster.workloads.insert(
+        ("apps".into(), "myapp-operator".into()),
+        TargetWorkloadState {
+            info: ControllerTargetInfo {
+                deployment_name: "myapp-operator".into(),
+                namespace: "apps".into(),
+                service_account: "myapp-sa".into(),
+                served_versions: BTreeMap::from([(
+                    ("example.io".into(), "myapps".into()),
+                    "v1".into(),
+                )]),
+                rbac_rules: vec![
+                    RbacRule {
+                        api_groups: vec!["example.io".into()],
+                        resources: vec!["myapps".into()],
+                        verbs: vec!["get".into(), "list".into(), "watch".into()],
+                        ..Default::default()
+                    },
+                    RbacRule {
+                        api_groups: vec!["example.io".into()],
+                        resources: vec!["myapps/status".into()],
+                        verbs: vec!["get".into(), "patch".into(), "update".into()],
+                        ..Default::default()
+                    },
+                    RbacRule {
+                        api_groups: vec!["apps".into()],
+                        resources: vec!["deployments".into()],
+                        verbs: vec![
+                            "get".into(),
+                            "list".into(),
+                            "watch".into(),
+                            "create".into(),
+                            "patch".into(),
+                            "delete".into(),
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            uid: "myapp-deploy-uid".into(),
+            generation: 1,
+            replicas: 1,
+            fence_drain_pending: false,
+            terminating_replicas: None,
+            annotations: BTreeMap::new(),
+            template_annotations: BTreeMap::new(),
+            write_war_active: false,
+            contested_key: None,
+            rollout_pending: false,
+            surge_replicas: 0,
+            unavailable_replicas: 0,
+        },
+    );
+    cluster.objects.insert(StoredObject::new(
+        myapp_key.clone(),
+        json!({
+            "apiVersion": "example.io/v1",
+            "kind": "MyApp",
+            "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1", "generation": 1}
+        }),
+    ));
+    cluster.objects.insert(StoredObject::new(
+        dep_key.clone(),
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "web-dep",
+                "namespace": "apps",
+                "uid": "dep-1",
+                "generation": 1,
+                "ownerReferences": [{
+                    "apiVersion": "example.io/v1",
+                    "kind": "MyApp",
+                    "name": "web",
+                    "uid": "myapp-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"replicas": 1}
+        }),
+    ));
+
+    let mut sb = InMemorySandboxBackend::with_simulator(|req| {
+        let dep_key = ObjectKey::namespaced(
+            GvrSelector::new("apps", "v1", "deployments"),
+            "apps",
+            "web-dep",
+        );
+        let mut shadow = ClusterSnapshot {
+            objects: req.seed.objects.clone(),
+        };
+        shadow.insert(StoredObject::new(
+            dep_key,
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "web-dep",
+                    "namespace": "apps",
+                    "uid": "shadow-dep-1",
+                    "ownerReferences": [{
+                        "apiVersion": "example.io/v1",
+                        "kind": "MyApp",
+                        "name": "web",
+                        "uid": "myapp-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                },
+                "spec": {"replicas": 1}
+            }),
+        ));
+        ShadowPollStatus::Quiescent(shadow)
+    });
+
+    // Initial calm assay learns generic "manager" bound to (myapp-deploy-uid, gen 1).
+    reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("learn"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+
+    // A write war starts on status-output CR MyApp/web (which requires shadow-confirmed "manager").
+    let status_war_frames = |base_ts: u64| -> Vec<cupeler_core::quiescence::ObservationFrame> {
+        (0u64..4)
+            .map(|i| {
+                let mgr = if i % 2 == 0 {
+                    "manager"
+                } else {
+                    "rival-controller"
+                };
+                cupeler_core::quiescence::ObservationFrame {
+                    timestamp_secs: base_ts + i,
+                    versions: BTreeMap::from([(
+                        myapp_key.clone(),
+                        cupeler_core::quiescence::ObjectVersionSample {
+                            generation: Some(1),
+                            resource_version: format!("{}", 100 + base_ts + i),
+                            last_manager: Some(mgr.into()),
+                            field_owners: BTreeMap::from([("f:status".into(), mgr.into())]),
+                        },
+                    )]),
+                }
+            })
+            .collect()
+    };
+
+    // Poll 1 in Audit mode detects Oscillating AND preserves observedFieldManagers = ["manager"].
+    cluster.now_secs = 450;
+    cluster.custom_frames = Some(status_war_frames(450));
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("audit osc 1"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    let st_osc1 = cluster
+        .get_cupel("apps", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_osc1.phase, CupelPhase::Oscillating);
+    assert_eq!(st_osc1.conditions[0].reason, "Oscillating");
+    assert_eq!(
+        st_osc1.observed_field_managers,
+        vec!["manager".to_string()],
+        "Audit-mode Oscillating must preserve learned managers for unchanged target"
+    );
+
+    // Next scheduled poll while write war continues still detects Oscillating (no blindness!).
+    cluster.now_secs = 800;
+    cluster.custom_frames = Some(status_war_frames(800));
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("audit osc 2"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    let st_osc2 = cluster
+        .get_cupel("apps", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_osc2.phase, CupelPhase::Oscillating);
+    assert_eq!(st_osc2.observed_field_managers, vec!["manager".to_string()]);
+
+    // Operator switches mode Audit -> Remediate while write war is STILL active (no calm re-learn):
+    // MUST immediately circuit-break the target Deployment!
+    {
+        let cpl = cluster
+            .cupels
+            .get_mut(&("apps".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.spec.mode = AssayMode::Remediate;
+        cpl.metadata.generation = Some(2);
+    }
+    cluster.now_secs = 810;
+    cluster.custom_frames = Some(status_war_frames(810));
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("immediate breaker"),
+        ReconcileOutcome::AwaitChange
+    );
+    let st_cb = cluster
+        .get_cupel("apps", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_cb.phase, CupelPhase::CircuitBroken);
+    assert_eq!(
+        cluster.workloads[&("apps".into(), "myapp-operator".into())].replicas,
+        0
+    );
+}
+
+#[test]
+fn fresh_cupel_detects_active_generic_manager_oscillation_on_strong_children_only() {
+    let myapp_gvr = GvrSelector::new("example.io", "v1", "myapps");
+    let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let myapp_key = ObjectKey::namespaced(myapp_gvr, "apps", "web");
+    let dep_key = ObjectKey::namespaced(dep_gvr, "apps", "web-dep");
+    let unowned_cm_key = ObjectKey::namespaced(cm_gvr, "apps", "other-cm");
+
+    let mut cluster = InMemoryCluster {
+        now_secs: 100,
+        ..Default::default()
+    };
+    let mut cupel = sample_cupel(AssayMode::Audit);
+    cupel.metadata.namespace = Some("apps".into());
+    cupel.spec.target_ref.name = "myapp-operator".into();
+    cupel.spec.status_strip.clear();
+    cluster.upsert_cupel(cupel);
+
+    cluster.workloads.insert(
+        ("apps".into(), "myapp-operator".into()),
+        TargetWorkloadState {
+            info: ControllerTargetInfo {
+                deployment_name: "myapp-operator".into(),
+                namespace: "apps".into(),
+                service_account: "myapp-sa".into(),
+                served_versions: BTreeMap::from([(
+                    ("example.io".into(), "myapps".into()),
+                    "v1".into(),
+                )]),
+                rbac_rules: vec![
+                    RbacRule {
+                        api_groups: vec!["example.io".into()],
+                        resources: vec!["myapps".into()],
+                        verbs: vec!["get".into(), "list".into(), "watch".into()],
+                        ..Default::default()
+                    },
+                    RbacRule {
+                        api_groups: vec!["example.io".into()],
+                        resources: vec!["myapps/status".into()],
+                        verbs: vec!["get".into(), "patch".into(), "update".into()],
+                        ..Default::default()
+                    },
+                    RbacRule {
+                        api_groups: vec!["apps".into()],
+                        resources: vec!["deployments".into()],
+                        verbs: vec![
+                            "get".into(),
+                            "list".into(),
+                            "watch".into(),
+                            "create".into(),
+                            "patch".into(),
+                            "delete".into(),
+                        ],
+                        ..Default::default()
+                    },
+                    RbacRule {
+                        api_groups: vec!["".into()],
+                        resources: vec!["configmaps".into()],
+                        verbs: vec![
+                            "get".into(),
+                            "list".into(),
+                            "watch".into(),
+                            "create".into(),
+                            "patch".into(),
+                            "delete".into(),
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            uid: "myapp-deploy-uid".into(),
+            generation: 1,
+            replicas: 1,
+            fence_drain_pending: false,
+            terminating_replicas: None,
+            annotations: BTreeMap::new(),
+            template_annotations: BTreeMap::new(),
+            write_war_active: false,
+            contested_key: None,
+            rollout_pending: false,
+            surge_replicas: 0,
+            unavailable_replicas: 0,
+        },
+    );
+    cluster.objects.insert(StoredObject::new(
+        myapp_key.clone(),
+        json!({
+            "apiVersion": "example.io/v1",
+            "kind": "MyApp",
+            "metadata": {"name": "web", "namespace": "apps", "uid": "myapp-1", "generation": 1}
+        }),
+    ));
+    cluster.objects.insert(StoredObject::new(
+        dep_key.clone(),
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "web-dep",
+                "namespace": "apps",
+                "uid": "dep-1",
+                "generation": 1,
+                "ownerReferences": [{
+                    "apiVersion": "example.io/v1",
+                    "kind": "MyApp",
+                    "name": "web",
+                    "uid": "myapp-1",
+                    "controller": true
+                }]
+            },
+            "spec": {"replicas": 1}
+        }),
+    ));
+    cluster.objects.insert(StoredObject::new(
+        unowned_cm_key.clone(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "other-cm", "namespace": "apps", "uid": "cm-1", "generation": 1}
+        }),
+    ));
+
+    let mut sb = InMemorySandboxBackend::default();
+    reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fin");
+
+    let make_churn = |key: &ObjectKey, mgr: &str, field: &str| {
+        (0u64..5)
+            .map(|i| cupeler_core::quiescence::ObservationFrame {
+                timestamp_secs: 100 + i,
+                versions: BTreeMap::from([(
+                    key.clone(),
+                    cupeler_core::quiescence::ObjectVersionSample {
+                        generation: Some(1),
+                        resource_version: format!("{}", 10 + i),
+                        last_manager: Some(mgr.into()),
+                        field_owners: BTreeMap::from([(field.into(), mgr.into())]),
+                    },
+                )]),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Unowned ConfigMap churn by "manager" before confirmation stays WaitingProdQuiescent.
+    cluster.custom_frames = Some(make_churn(&unowned_cm_key, "manager", "f:data"));
+    reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("unowned");
+    assert_eq!(
+        cluster
+            .get_cupel("apps", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        CupelPhase::WaitingProdQuiescent
+    );
+
+    // Status-output CR churn by "manager" before shadow confirmation stays WaitingProdQuiescent
+    // so third-party shared-status wars are never misattributed.
+    cluster.custom_frames = Some(make_churn(&myapp_key, "manager", "f:status"));
+    reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("status unconfirmed");
+    assert_eq!(
+        cluster
+            .get_cupel("apps", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        CupelPhase::WaitingProdQuiescent
+    );
+
+    // Interactive CLI ("kubectl") churning a Strong child before confirmation is NOT attributed.
+    cluster.custom_frames = Some(make_churn(&dep_key, "kubectl", "f:spec"));
+    reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("kubectl");
+    assert_eq!(
+        cluster
+            .get_cupel("apps", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        CupelPhase::WaitingProdQuiescent
+    );
+
+    // Generic controller "manager" hot-looping on Strong child Deployment/web-dep IS caught
+    // immediately on a brand-new Cupel with zero prior shadow assays!
+    cluster.custom_frames = Some(make_churn(&dep_key, "manager", "f:spec"));
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("strong child hot loop"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    let st_hot = cluster
+        .get_cupel("apps", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_hot.phase, CupelPhase::Oscillating);
+    assert_eq!(st_hot.conditions[0].reason, "SingleControllerHotLoop");
+
+    // In Remediate mode on a fresh generation, an active "manager" vs "rival" write war on
+    // Strong child Deployment/web-dep immediately triggers CircuitBroken without deadlocking.
+    {
+        let cpl = cluster
+            .cupels
+            .get_mut(&("apps".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.spec.mode = AssayMode::Remediate;
+        cpl.metadata.generation = Some(2);
+    }
+    let war_frames: Vec<cupeler_core::quiescence::ObservationFrame> = (0u64..4)
+        .map(|i| {
+            let mgr = if i % 2 == 0 { "manager" } else { "rival" };
+            cupeler_core::quiescence::ObservationFrame {
+                timestamp_secs: 200 + i,
+                versions: BTreeMap::from([(
+                    dep_key.clone(),
+                    cupeler_core::quiescence::ObjectVersionSample {
+                        generation: Some(1),
+                        resource_version: format!("{}", 50 + i),
+                        last_manager: Some(mgr.into()),
+                        field_owners: BTreeMap::from([("f:spec".into(), mgr.into())]),
+                    },
+                )]),
+            }
+        })
+        .collect();
+    cluster.now_secs = 205;
+    cluster.custom_frames = Some(war_frames);
+    assert_eq!(
+        reconcile_cupel("apps", "cpl", &mut cluster, &mut sb).expect("fresh breaker"),
+        ReconcileOutcome::AwaitChange
+    );
+    assert_eq!(
+        cluster
+            .get_cupel("apps", "cpl")
+            .unwrap()
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        CupelPhase::CircuitBroken
+    );
+    assert_eq!(
+        cluster.workloads[&("apps".into(), "myapp-operator".into())].replicas,
+        0
+    );
+}
+
+#[test]
+fn ordinary_rollout_after_prior_remediation_does_not_upgrade_to_post_remediation_rollout() {
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let route_key = ObjectKey::namespaced(route_gvr, "apps", "r");
+
+    let mut cluster = setup_cluster(AssayMode::Remediate);
+    cluster.now_secs = 1_500;
+    cluster.objects.insert(StoredObject::new(
+        route_key.clone(),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-1", "generation": 1}
+        }),
+    ));
+    let mut clean_shadow = ClusterSnapshot::default();
+    clean_shadow.insert(StoredObject::new(
+        route_key,
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-1", "generation": 1}
+        }),
+    ));
+    let mut sb = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(clean_shadow)),
+        ..Default::default()
+    };
+
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("fin");
+
+    // Seed a prior CupelStatus that still holds an old `last_remediation_at_secs`
+    // (e.g. while in WaitingProdQuiescent after a previous post-remediation window elapsed).
+    {
+        let cpl = cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::WaitingProdQuiescent,
+            last_remediation_at_secs: Some(1_010),
+            conditions: vec![cupeler_types::CupelCondition {
+                type_: "Ready".into(),
+                status: "False".into(),
+                reason: "WaitingProdQuiescent".into(),
+                message: "waiting".into(),
+                observed_generation: None,
+                last_transition_time: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                ),
+            }],
+            ..Default::default()
+        });
+    }
+
+    // External v2 rollout starts: Poll 1 sees an old pod still terminating (not progressed yet).
+    {
+        let w = cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.generation = 2;
+        w.replicas = 3;
+        w.terminating_replicas = Some(1);
+        w.unavailable_replicas = 1;
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("poll 1");
+    let st1 = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st1.conditions[0].reason, "WaitingTargetRollout");
+    assert_eq!(
+        st1.last_remediation_at_secs,
+        Some(1_010),
+        "ordinary rollout wait must NOT refresh last_remediation_at_secs to now"
+    );
+
+    // Poll 2: old pod finished terminating (is_rollout_progressed() == true), while 1 of 3
+    // v2 pods stays crash-looping (unavailable_replicas == 1, is_rollout_complete() == false).
+    // Must NOT upgrade into post-remediation rollout wait or inject WaitingPostRemediationQuiet!
+    cluster
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .terminating_replicas = Some(0);
+    cluster.now_secs = 1_510;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("poll 2 assay"),
+        ReconcileOutcome::RequeueAfterSecs(300)
+    );
+    let st2 = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st2.phase, CupelPhase::Converged);
+    assert_eq!(st2.last_remediation_at_secs, None);
 }

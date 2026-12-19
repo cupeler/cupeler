@@ -435,12 +435,13 @@ pub fn is_reserved_system_manager(manager: &str) -> bool {
         || lower.starts_with("kube-apiserver-")
 }
 
-/// Returns `true` for generic binary/client default `managedFields[].manager`
-/// names (e.g. kubebuilder `"manager"`, `"helm"`, `"kubectl"`) that are shared
-/// across unrelated operators and therefore cannot act as cluster-wide co-managed
-/// pre-seed stripping identities without explicit opt-in.
+/// Returns `true` for generic controller runtime field manager names (such as
+/// kubebuilder's `"manager"` or `"controller"`), excluding interactive/deploy
+/// CLIs (`kubectl`, `kubectl-*`, `helm`). Used as a fallback on
+/// `ChildOwnership::Strong` children when no shadow assay has confirmed a
+/// manager yet.
 #[must_use]
-pub fn is_generic_field_manager(manager: &str) -> bool {
+pub fn is_generic_controller_manager(manager: &str) -> bool {
     let lower = manager.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -454,9 +455,20 @@ pub fn is_generic_field_manager(manager: &str) -> bool {
             | "go-http-client"
             | "okhttp"
             | "python-requests"
-            | "kubectl"
-            | "helm"
-    ) || lower.starts_with("kubectl-")
+    )
+}
+
+/// Returns `true` for generic/shared field manager names (such as kubebuilder's
+/// default `"manager"` or `kubectl`) that multiple unrelated controllers/tools
+/// may reuse across a cluster and therefore must not be promoted into
+/// `target_managers` without explicit `spec.discovery.fieldManagers` opt-in.
+#[must_use]
+pub fn is_generic_field_manager(manager: &str) -> bool {
+    if is_generic_controller_manager(manager) {
+        return true;
+    }
+    let lower = manager.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "kubectl" | "helm") || lower.starts_with("kubectl-")
 }
 
 impl DiscoveredFootprint {
@@ -1643,5 +1655,18 @@ mod tests {
         assert!(fp_partial.allows_status_output(&key_b));
         assert!(!fp_partial.allows_status_output(&key_c));
         assert!(!fp_partial.allows_any(&key_c));
+    }
+
+    #[test]
+    fn generic_controller_managers_exclude_interactive_clis() {
+        assert!(is_generic_controller_manager("manager"));
+        assert!(is_generic_controller_manager("controller"));
+        assert!(is_generic_controller_manager("Go-http-client"));
+        assert!(!is_generic_controller_manager("kubectl"));
+        assert!(!is_generic_controller_manager("kubectl-patch"));
+        assert!(!is_generic_controller_manager("helm"));
+        assert!(is_generic_field_manager("kubectl"));
+        assert!(is_generic_field_manager("kubectl-patch"));
+        assert!(is_generic_field_manager("helm"));
     }
 }

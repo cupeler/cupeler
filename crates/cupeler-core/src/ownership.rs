@@ -809,16 +809,15 @@ pub fn classify_all_children(
     classifications
 }
 
-/// Returns all object keys in `prod` (and any `extra_keys` from observation
-/// frames) demonstrably owned by the target operator for scoped generic
-/// field-manager quiescence and write-war attribution: keys classified as
-/// [`ChildOwnership::Strong`] plus any key inside `footprint.status_output_scopes`.
+/// Returns all object keys in `prod` classified as [`ChildOwnership::Strong`]
+/// (carrying an explicit `controller: true` `ownerReference` to a watched root
+/// input CR within `footprint.allows_create`, or matching explicit
+/// `extraChildSelectors`).
 #[must_use]
-pub fn quiescence_owned_keys<'a>(
+pub fn strong_child_keys(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     spec: &CupelSpec,
-    extra_keys: impl IntoIterator<Item = &'a ObjectKey>,
 ) -> BTreeSet<ObjectKey> {
     let (_, root_input_uids) = crate::sanitize::collect_input_uid_sets(
         prod,
@@ -835,10 +834,24 @@ pub fn quiescence_owned_keys<'a>(
         &spec.discovery.extra_child_selectors,
         &spec.discovery.recovery_evidence,
     );
-    let mut owned: BTreeSet<ObjectKey> = classifications
+    classifications
         .into_iter()
         .filter_map(|(key, class)| (class == ChildOwnership::Strong).then_some(key))
-        .collect();
+        .collect()
+}
+
+/// Returns all object keys in `prod` (and any `extra_keys` from observation
+/// frames) demonstrably owned by the target operator for scoped generic
+/// field-manager quiescence and write-war attribution: keys classified as
+/// [`ChildOwnership::Strong`] plus any key inside `footprint.status_output_scopes`.
+#[must_use]
+pub fn quiescence_owned_keys<'a>(
+    prod: &ClusterSnapshot,
+    footprint: &DiscoveredFootprint,
+    spec: &CupelSpec,
+    extra_keys: impl IntoIterator<Item = &'a ObjectKey>,
+) -> BTreeSet<ObjectKey> {
+    let mut owned = strong_child_keys(prod, footprint, spec);
     for key in prod.objects.keys() {
         if footprint.allows_status_output(key) {
             owned.insert(key.clone());
