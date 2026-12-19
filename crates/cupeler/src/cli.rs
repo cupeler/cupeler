@@ -134,6 +134,21 @@ impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
     }
 }
 
+fn with_tracked_seg<'de, R, E>(
+    path: &mut Vec<PathSeg<'de>>,
+    error_path: &mut Option<String>,
+    seg: PathSeg<'de>,
+    f: impl FnOnce(&mut Vec<PathSeg<'de>>, &mut Option<String>) -> Result<R, E>,
+) -> Result<R, E> {
+    path.push(seg);
+    let res = f(path, error_path);
+    if res.is_err() && error_path.is_none() {
+        *error_path = Some(format_path(path));
+    }
+    path.pop();
+    res
+}
+
 struct TrackingSeqAccess<'de, 'a> {
     items: &'de [serde_json::Value],
     idx: usize,
@@ -154,18 +169,20 @@ impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
         };
         let idx = self.idx;
         self.idx += 1;
-        self.path.push(PathSeg::Index(idx));
-        let res = seed.deserialize(TrackingDeserializer {
-            value: item,
-            path: self.path,
-            ignored: self.ignored,
-            error_path: self.error_path,
-        });
-        if res.is_err() && self.error_path.is_none() {
-            *self.error_path = Some(format_path(self.path));
-        }
-        self.path.pop();
-        res.map(Some)
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Index(idx),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: item,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
+        .map(Some)
     }
 }
 
@@ -188,13 +205,13 @@ impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
             return Ok(None);
         };
         self.pending = Some((k.as_str(), v));
-        let res = seed.deserialize(k.as_str().into_deserializer());
-        if res.is_err() && self.error_path.is_none() {
-            self.path.push(PathSeg::Key(k.as_str()));
-            *self.error_path = Some(format_path(self.path));
-            self.path.pop();
-        }
-        res.map(Some)
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(k.as_str()),
+            |_, _| seed.deserialize(k.as_str().into_deserializer()),
+        )
+        .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -205,18 +222,19 @@ impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
             .pending
             .take()
             .ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
-        self.path.push(PathSeg::Key(k));
-        let res = seed.deserialize(TrackingDeserializer {
-            value: v,
-            path: self.path,
-            ignored: self.ignored,
-            error_path: self.error_path,
-        });
-        if res.is_err() && self.error_path.is_none() {
-            *self.error_path = Some(format_path(self.path));
-        }
-        self.path.pop();
-        res
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(k),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: v,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
     }
 }
 
@@ -269,18 +287,19 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
         self,
         seed: T,
     ) -> Result<T::Value, Self::Error> {
-        self.path.push(PathSeg::Key(self.variant));
-        let res = seed.deserialize(TrackingDeserializer {
-            value: self.value,
-            path: self.path,
-            ignored: self.ignored,
-            error_path: self.error_path,
-        });
-        if res.is_err() && self.error_path.is_none() {
-            *self.error_path = Some(format_path(self.path));
-        }
-        self.path.pop();
-        res
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                seed.deserialize(TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                })
+            },
+        )
     }
 
     fn tuple_variant<V: Visitor<'de>>(
@@ -288,19 +307,20 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
         _len: usize,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.path.push(PathSeg::Key(self.variant));
-        let res = TrackingDeserializer {
-            value: self.value,
-            path: self.path,
-            ignored: self.ignored,
-            error_path: self.error_path,
-        }
-        .deserialize_seq(visitor);
-        if res.is_err() && self.error_path.is_none() {
-            *self.error_path = Some(format_path(self.path));
-        }
-        self.path.pop();
-        res
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                }
+                .deserialize_seq(visitor)
+            },
+        )
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -308,19 +328,20 @@ impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.path.push(PathSeg::Key(self.variant));
-        let res = TrackingDeserializer {
-            value: self.value,
-            path: self.path,
-            ignored: self.ignored,
-            error_path: self.error_path,
-        }
-        .deserialize_map(visitor);
-        if res.is_err() && self.error_path.is_none() {
-            *self.error_path = Some(format_path(self.path));
-        }
-        self.path.pop();
-        res
+        with_tracked_seg(
+            self.path,
+            self.error_path,
+            PathSeg::Key(self.variant),
+            |path, error_path| {
+                TrackingDeserializer {
+                    value: self.value,
+                    path,
+                    ignored: self.ignored,
+                    error_path,
+                }
+                .deserialize_map(visitor)
+            },
+        )
     }
 }
 

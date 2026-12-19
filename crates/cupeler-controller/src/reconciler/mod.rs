@@ -100,6 +100,7 @@ fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64
                         "InvalidSpec",
                         "TargetNotFound",
                         "TargetUnavailable",
+                        "PostRemediationTargetUnavailable",
                         "UnauthorizedDiscoveryPolicy",
                         "DiscoveryIncomplete",
                         "MaxScrubOpsExceeded",
@@ -470,9 +471,11 @@ pub fn reconcile_cupel(
 
     // 7. Terminal state idempotency while waiting for periodic re-assay deadline.
     //    Never short-circuit transient target-availability `Inconclusive` states
-    //    once the target Deployment exists (`TargetNotFound`) or its rollout now
-    //    passes readiness (`TargetUnavailable`), so both one-shot and periodic
-    //    Cupels recover immediately on watch events.
+    //    once the target Deployment exists (`TargetNotFound`), its rollout now
+    //    progresses (`TargetUnavailable`), or post-remediation full availability
+    //    succeeds (`PostRemediationTargetUnavailable`), so both one-shot and
+    //    periodic Cupels recover immediately on watch events without self-clearing
+    //    a post-remediation timeout while pods remain unavailable.
     let active_sandboxes = sandboxes.active_sandboxes(ns, name);
     if !target_changed
         && let Some(st) = ctx.prev_status
@@ -482,7 +485,9 @@ pub fn reconcile_cupel(
         && is_settled_for_generation(st, &cupel.spec, ctx.generation)
     {
         let recovered_target = has_ready_reason(st, &["TargetNotFound"])
-            || (has_ready_reason(st, &["TargetUnavailable"]) && target_st.is_rollout_progressed());
+            || (has_ready_reason(st, &["TargetUnavailable"]) && target_st.is_rollout_progressed())
+            || (has_ready_reason(st, &["PostRemediationTargetUnavailable"])
+                && target_st.is_rollout_complete());
         if !recovered_target {
             if cupel.spec.schedule_interval_seconds == 0 || has_ready_reason(st, &["InvalidSpec"]) {
                 return Ok(ReconcileOutcome::AwaitChange);
@@ -512,10 +517,11 @@ pub fn reconcile_cupel(
     //      no surge/terminating pods) so a partially degraded or crash-looping
     //      operator can still be assayed.
     //    - Bound any rollout wait by `maxSettleTimeoutSeconds`, emitting
-    //      `Inconclusive` (`TargetUnavailable`) with a periodic deadline if exceeded.
-    //      On subsequent periodic re-checks while the target is still unavailable,
-    //      stay in `TargetUnavailable` instead of flapping back into a fresh
-    //      `WaitingTargetRollout` window.
+    //      `Inconclusive` (`PostRemediationTargetUnavailable` for post-remediation
+    //      availability timeouts, `TargetUnavailable` otherwise) with a periodic
+    //      deadline if exceeded. On subsequent periodic re-checks while the target
+    //      still fails `is_rollout_progressed()`, stay in `TargetUnavailable`
+    //      instead of flapping back into a fresh `WaitingTargetRollout` window.
     let in_post_remediation_rollout = ctx.prev_last_rem_at.is_some()
         && matches!(
             ctx.prev_ready_reason(),
@@ -537,15 +543,24 @@ pub fn reconcile_cupel(
         let already_unavailable = !in_post_remediation_rollout
             && !target_changed
             && ctx.prev_status.and_then(|s| s.observed_generation) == Some(ctx.generation)
-            && ctx.prev_ready_reason() == Some("TargetUnavailable");
+            && matches!(
+                ctx.prev_ready_reason(),
+                Some("TargetUnavailable" | "PostRemediationTargetUnavailable")
+            );
         if already_unavailable || now.saturating_sub(wait_started) >= wait_budget {
-            let msg = if in_post_remediation_rollout {
-                format!(
-                    "target Deployment did not become fully available within {wait_budget}s after remediation"
+            let (reason, msg) = if in_post_remediation_rollout {
+                (
+                    "PostRemediationTargetUnavailable",
+                    format!(
+                        "target Deployment did not become fully available within {wait_budget}s after remediation"
+                    ),
                 )
             } else {
-                format!(
-                    "target Deployment rollout did not finish progressing within {wait_budget}s"
+                (
+                    "TargetUnavailable",
+                    format!(
+                        "target Deployment rollout did not finish progressing within {wait_budget}s"
+                    ),
                 )
             };
             return finish_periodic(
@@ -556,7 +571,7 @@ pub fn reconcile_cupel(
                     .snapshot_invalidations(0)
                     .last_remediation_at(None)
                     .rollout_wait_started_at(None)
-                    .ready("False", "TargetUnavailable", msg),
+                    .ready("False", reason, msg),
                 cluster,
                 sandboxes,
             );

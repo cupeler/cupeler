@@ -9248,9 +9248,69 @@ fn degraded_progressed_target_is_assayed_while_stuck_rollout_times_out_to_target
         .status
         .expect("st");
     assert_eq!(st_pr_unavail.phase, CupelPhase::Inconclusive);
-    assert_eq!(st_pr_unavail.conditions[0].reason, "TargetUnavailable");
+    assert_eq!(
+        st_pr_unavail.conditions[0].reason,
+        "PostRemediationTargetUnavailable"
+    );
     assert_eq!(st_pr_unavail.last_remediation_at_secs, None);
     assert_eq!(st_pr_unavail.rollout_wait_started_at_secs, None);
+
+    // A watch event 1s later while `unavailable_replicas == 1` (`is_rollout_progressed() == true`
+    // but `is_rollout_complete() == false`) MUST NOT bypass `scheduleIntervalSeconds` or self-clear!
+    cluster.now_secs = 2061;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("still unavailable"),
+        ReconcileOutcome::RequeueAfterSecs(299)
+    );
+    let st_still = cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_still.phase, CupelPhase::Inconclusive);
+    assert_eq!(
+        st_still.conditions[0].reason,
+        "PostRemediationTargetUnavailable"
+    );
+
+    // Same in one-shot mode (`scheduleIntervalSeconds = 0`): stays AwaitChange until full
+    // availability (`unavailable_replicas == 0`), then immediately recovers on watch event!
+    let mut one_shot_pr = cluster.clone();
+    one_shot_pr
+        .cupels
+        .get_mut(&("minkgw-system".into(), "cpl".into()))
+        .expect("cpl")
+        .spec
+        .schedule_interval_seconds = 0;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut one_shot_pr, &mut sb)
+            .expect("one-shot still unavailable"),
+        ReconcileOutcome::AwaitChange
+    );
+    one_shot_pr
+        .workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .unavailable_replicas = 0;
+    one_shot_pr.now_secs = 2070;
+    let mut sb_clean = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+        ..Default::default()
+    };
+    reconcile_cupel("minkgw-system", "cpl", &mut one_shot_pr, &mut sb_clean)
+        .expect("one-shot recovered");
+    let st_pr_rec = one_shot_pr
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_ne!(
+        st_pr_rec.phase,
+        CupelPhase::Inconclusive,
+        "full availability after PostRemediationTargetUnavailable must trigger immediate recovery"
+    );
 }
 
 #[test]
