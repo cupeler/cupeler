@@ -115,7 +115,10 @@ pub(crate) fn is_builtin_subcontroller_edge(
         ("apps/v1", "Deployment", "apps", "replicasets")
             | ("apps/v1", "ReplicaSet", "", "pods")
             | ("apps/v1", "StatefulSet", "", "pods")
+            | ("apps/v1", "StatefulSet", "", "persistentvolumeclaims")
             | ("apps/v1", "DaemonSet", "", "pods")
+            | ("v1", "ReplicationController", "", "pods")
+            | ("v1", "Node", "", "pods")
             | ("batch/v1", "Job", "", "pods")
             | ("apps/v1", "StatefulSet", "apps", "controllerrevisions")
             | ("apps/v1", "DaemonSet", "apps", "controllerrevisions")
@@ -542,6 +545,76 @@ pub fn classify_child_ownership(
     ChildOwnership::None
 }
 
+/// Classifies all objects in `prod` with transitive `ChildOwnership::Strong`
+/// resolution across multi-hop operator hierarchies (`RootCR -> Child1 -> Child2`)
+/// while unconditionally excluding built-in subcontroller edges, namespaces,
+/// noise resources, and `recovery_evidence` objects.
+#[must_use]
+pub fn classify_all_children(
+    prod: &ClusterSnapshot,
+    root_input_uids: &BTreeSet<String>,
+    all_live_uids: &BTreeSet<String>,
+    footprint: &DiscoveredFootprint,
+    extra_selectors: &[ChildSelector],
+    recovery_evidence: &[ChildSelector],
+) -> BTreeMap<ObjectKey, ChildOwnership> {
+    let mut strong_parent_uids = root_input_uids.clone();
+    let mut classifications: BTreeMap<ObjectKey, ChildOwnership> = BTreeMap::new();
+
+    loop {
+        let mut added_strong = false;
+        for (key, obj) in &prod.objects {
+            if classifications.get(key) == Some(&ChildOwnership::Strong)
+                || is_namespace_gvr(&key.gvr)
+                || is_noise_gvr(&key.gvr)
+                || matches_child_selector(obj, recovery_evidence)
+            {
+                continue;
+            }
+            if classify_child_ownership(
+                obj,
+                &strong_parent_uids,
+                all_live_uids,
+                footprint,
+                extra_selectors,
+            ) == ChildOwnership::Strong
+            {
+                classifications.insert(key.clone(), ChildOwnership::Strong);
+                if let Some(uid) = obj.uid()
+                    && strong_parent_uids.insert(uid.to_string())
+                {
+                    added_strong = true;
+                }
+            }
+        }
+        if !added_strong {
+            break;
+        }
+    }
+
+    for (key, obj) in &prod.objects {
+        if classifications.contains_key(key)
+            || is_namespace_gvr(&key.gvr)
+            || is_noise_gvr(&key.gvr)
+            || matches_child_selector(obj, recovery_evidence)
+        {
+            continue;
+        }
+        let ownership = classify_child_ownership(
+            obj,
+            &strong_parent_uids,
+            all_live_uids,
+            footprint,
+            extra_selectors,
+        );
+        if ownership != ChildOwnership::None {
+            classifications.insert(key.clone(), ownership);
+        }
+    }
+
+    classifications
+}
+
 /// Walks `path` inside a JSON [`Value`], returning the target reference if present.
 #[must_use]
 pub fn get_path<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -552,7 +625,8 @@ pub fn get_path<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// Walks a `FieldsV1` path supporting object fields and keyed list elements (`k:{...}`).
+/// Walks a `FieldsV1` path supporting object fields, keyed list elements
+/// (`k:{...}`), and set-list scalar values (`v:...`).
 #[must_use]
 pub fn get_managed_path<'a>(v: &'a Value, path: &[FieldPathSegment]) -> Option<&'a Value> {
     let mut cur = v;
@@ -567,15 +641,20 @@ pub fn get_managed_path<'a>(v: &'a Value, path: &[FieldPathSegment]) -> Option<&
                     .iter()
                     .find(|item| FieldPathSegment::matches_list_item(keys, item))?;
             }
+            FieldPathSegment::SetValue(scalar) => {
+                let arr = cur.as_array()?;
+                cur = arr.iter().find(|item| scalar.matches_json(item))?;
+            }
         }
     }
     Some(cur)
 }
 
 /// Parses a `spec.diff.ignorePaths[].path` entry into [`FieldPathSegment`]s,
-/// supporting `k:{...}` associative list selectors as well as field names.
+/// supporting `k:{...}` associative list selectors and `v:...` set-value selectors
+/// as well as field names.
 ///
-/// Returns `None` for empty paths or malformed `k:` selectors so callers fail
+/// Returns `None` for empty paths or malformed `k:`/`v:` selectors so callers fail
 /// closed rather than ignoring unintended sibling items.
 #[must_use]
 pub fn parse_ignore_path(raw_path: &[String]) -> Option<Vec<FieldPathSegment>> {
@@ -590,6 +669,12 @@ pub fn parse_ignore_path(raw_path: &[String]) -> Option<Vec<FieldPathSegment>> {
                 return None;
             }
             out.push(parsed);
+        } else if seg.starts_with("v:") {
+            let parsed = FieldPathSegment::parse_fields_v1_key(seg)?;
+            if !matches!(parsed, FieldPathSegment::SetValue(_)) {
+                return None;
+            }
+            out.push(parsed);
         } else if let Some(name) = seg.strip_prefix("f:") {
             out.push(FieldPathSegment::Field(name.to_string()));
         } else {
@@ -600,8 +685,9 @@ pub fn parse_ignore_path(raw_path: &[String]) -> Option<Vec<FieldPathSegment>> {
 }
 
 /// Removes `steps` from `v`, traversing associative lists either across all
-/// elements (when a [`FieldPathSegment::Field`] hits a JSON array) or by
-/// matching a [`FieldPathSegment::ListKey`] (`k:{...}`) selector.
+/// elements (when a [`FieldPathSegment::Field`] hits a JSON array), by matching
+/// a [`FieldPathSegment::ListKey`] (`k:{...}`) selector, or by matching a
+/// [`FieldPathSegment::SetValue`] (`v:...`) scalar element.
 pub fn remove_ignored_path(v: &mut Value, steps: &[FieldPathSegment]) {
     let Some((first, rest)) = steps.split_first() else {
         return;
@@ -629,6 +715,9 @@ pub fn remove_ignored_path(v: &mut Value, steps: &[FieldPathSegment]) {
                     }
                 }
             }
+        }
+        (Value::Array(arr), FieldPathSegment::SetValue(scalar)) if rest.is_empty() => {
+            arr.retain(|item| !scalar.matches_json(item));
         }
         _ => {}
     }
@@ -664,6 +753,9 @@ pub fn match_ignore_path<'a>(
         {
             match_ignore_path(&path[1..], &ignore_steps[1..])
         }
+        (FieldPathSegment::SetValue(a), FieldPathSegment::SetValue(b)) if a == b => {
+            match_ignore_path(&path[1..], &ignore_steps[1..])
+        }
         _ => None,
     }
 }
@@ -674,7 +766,7 @@ pub fn match_ignore_path<'a>(
 pub struct ParsedIgnorePathRule {
     /// Optional GVR scope (`None` matches every resource).
     pub gvr: Option<GvrSelector>,
-    /// Pre-parsed path steps (`Field` and `ListKey` segments).
+    /// Pre-parsed path steps (`Field`, `ListKey`, and `SetValue` segments).
     pub steps: Vec<FieldPathSegment>,
 }
 
@@ -687,7 +779,7 @@ impl ParsedIgnorePathRule {
 }
 
 /// Pre-parses valid [`IgnorePathRule`](cupeler_types::IgnorePathRule) entries once
-/// per diff pass, dropping empty paths or malformed `k:` selectors.
+/// per diff pass, dropping empty paths or malformed `k:`/`v:` selectors.
 #[must_use]
 pub fn parse_ignore_rules(rules: &[cupeler_types::IgnorePathRule]) -> Vec<ParsedIgnorePathRule> {
     rules
@@ -714,9 +806,16 @@ fn owned_slice_entries(
     let Some(arr) = get_path(&obj.raw, slice_path).and_then(Value::as_array) else {
         return Vec::new();
     };
+    let in_conditions = slice_path.last().map(String::as_str) == Some("conditions");
     arr.iter()
         .filter(|item| item.get(field).and_then(Value::as_str) == Some(value))
-        .map(|item| canonicalize_status(item, extra_volatile_keys))
+        .map(|item| {
+            crate::canonical::canonicalize_status_in_conditions(
+                item,
+                in_conditions,
+                extra_volatile_keys,
+            )
+        })
         .collect()
 }
 
@@ -763,6 +862,46 @@ impl StatusOwnership {
                 .or_insert_with(|| vec![StatusStripRule::whole_status(gvr.clone())]);
         }
         Self { rules_by_gvr }
+    }
+
+    /// Returns the explicit `spec.status_strip` rules matching `gvr`, falling back
+    /// to a single [`StatusStripRule::whole_status`] rule when none are configured.
+    #[must_use]
+    pub fn rules_for_spec(spec: &CupelSpec, gvr: &GvrSelector) -> Vec<StatusStripRule> {
+        let rules: Vec<StatusStripRule> = spec
+            .status_strip
+            .iter()
+            .filter(|rule| &rule.gvr == gvr)
+            .cloned()
+            .collect();
+        if rules.is_empty() {
+            vec![StatusStripRule::whole_status(gvr.clone())]
+        } else {
+            rules
+        }
+    }
+
+    /// Returns `true` if `obj` currently contains non-empty controller-owned
+    /// `.status` matched by `rule`.
+    #[must_use]
+    pub fn rule_present_in_object(obj: &StoredObject, rule: &StatusStripRule) -> bool {
+        match rule.kind {
+            StatusStripKind::WholeStatus => obj.raw.get("status").is_some_and(|s| {
+                !s.is_null() && !s.as_object().is_some_and(serde_json::Map::is_empty)
+            }),
+            StatusStripKind::SharedSliceByField => {
+                let (Some(field), Some(value)) = (&rule.field, &rule.value) else {
+                    return false;
+                };
+                get_path(&obj.raw, &rule.slice_path)
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|item| {
+                            item.get(field.as_str()).and_then(Value::as_str) == Some(value)
+                        })
+                    })
+            }
+        }
     }
 
     /// Returns all effective [`StatusStripRule`]s for `gvr`.

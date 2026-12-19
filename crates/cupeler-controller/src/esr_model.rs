@@ -2,10 +2,10 @@
 //! explorer verifying `cupeler`'s own [`reconcile_cupel`] loop.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cupeler_core::canonical::canonicalize_value;
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint, RbacRule};
+use cupeler_core::hash::DeterministicHasher;
 use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
@@ -25,11 +25,12 @@ use crate::esr_checker::{
 use crate::port::{
     CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION, ClusterPort,
     DEFAULT_PAUSE_ANNOTATION, FENCE_PLAN_ANNOTATION, InMemoryCluster, ObjectPreconditions,
-    PRE_FENCE_REPLICAS_ANNOTATION, PortError, RESTARTED_GEN_ANNOTATION, TargetWorkloadState,
-    TargetWorkloadStatus, WatchDelta,
+    PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan, PortError, RESTARTED_GEN_ANNOTATION,
+    TargetExpectedRevision, TargetWorkloadState, TargetWorkloadStatus, WatchDelta,
 };
 use crate::reconciler::{
-    CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION, ReconcileOutcome, reconcile_cupel,
+    CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome,
+    reconcile_cupel,
 };
 
 const TEST_NS: &str = "minkgw-system";
@@ -58,14 +59,13 @@ enum UserAction {
     SwitchToRemediate,
     InjectInvalidSpec,
     RetargetMissingDeployment,
-    AdvanceScheduleClock,
     DeleteCupel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Step {
     User(UserAction),
-    InjectNextWriteFault,
+    InjectWriteFault(u8),
     ControllerRestart,
     WatchCupel,
     ReconcileCupel,
@@ -77,7 +77,7 @@ enum Step {
 impl Step {
     fn edge_kind(&self) -> EdgeKind {
         match self {
-            Self::User(_) | Self::InjectNextWriteFault | Self::ControllerRestart => EdgeKind::User,
+            Self::User(_) | Self::InjectWriteFault(_) | Self::ControllerRestart => EdgeKind::User,
             Self::TimerRequeue => EdgeKind::SystemTimer,
             Self::WatchCupel
             | Self::ReconcileCupel
@@ -118,6 +118,13 @@ fn simulate_shadow(seed: &SanitizedSeed) -> ClusterSnapshot {
                         "name": "gw",
                         "uid": gw_uid,
                         "controller": true
+                    }],
+                    "managedFields": [{
+                        "manager": TEST_TARGET,
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:spec": {"f:type": {}, "f:ports": {}}}
                     }]
                 },
                 "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
@@ -150,12 +157,45 @@ fn simulate_shadow(seed: &SanitizedSeed) -> ClusterSnapshot {
     out
 }
 
-/// Sandbox backend wrapper plugging [`simulate_shadow`] into
-/// [`SandboxBackend::ensure_sandbox`] and supporting [`MutantMode::SkipSandboxTeardown`].
-#[derive(Clone, Debug, Default)]
+/// Thin sandbox backend wrapper delegating provisioning (including
+/// [`cupeler_sandbox::kine::validate_seed_namespaces`]) to
+/// [`InMemorySandboxBackend::with_simulator`] while supporting
+/// [`MutantMode::SkipSandboxTeardown`].
+#[derive(Clone, Debug)]
 struct ModelSandboxBackend {
     inner: InMemorySandboxBackend,
     mutant: MutantMode,
+}
+
+impl Default for ModelSandboxBackend {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl ModelSandboxBackend {
+    fn new(start_settling: bool) -> Self {
+        let mut inner = InMemorySandboxBackend::with_simulator(|req| {
+            ShadowPollStatus::Quiescent(simulate_shadow(&req.seed))
+        });
+        inner.start_settling = start_settling;
+        Self {
+            inner,
+            mutant: MutantMode::None,
+        }
+    }
+
+    fn with_simulator<F>(start_settling: bool, sim: F) -> Self
+    where
+        F: Fn(&SandboxRequest) -> ShadowPollStatus + Send + Sync + 'static,
+    {
+        let mut inner = InMemorySandboxBackend::with_simulator(sim);
+        inner.start_settling = start_settling;
+        Self {
+            inner,
+            mutant: MutantMode::None,
+        }
+    }
 }
 
 impl SandboxBackend for ModelSandboxBackend {
@@ -163,31 +203,7 @@ impl SandboxBackend for ModelSandboxBackend {
         &mut self,
         req: SandboxRequest,
     ) -> Result<cupeler_sandbox::backend::ActiveSandboxInfo, SandboxError> {
-        if let Some(existing) = self.inner.entries.get(&req.assay_id) {
-            return Ok(existing.info.clone());
-        }
-        let shadow_out = simulate_shadow(&req.seed);
-        let info = cupeler_sandbox::backend::ActiveSandboxInfo {
-            assay_id: req.assay_id.clone(),
-            run_seq: req.run_seq,
-            sandbox_namespace: req.sandbox_namespace,
-            cupel_ns: req.cupel_ns,
-            cupel_name: req.cupel_name,
-            started_generation: req.started_generation,
-            target_uid: req.target_uid,
-            target_generation: req.target_generation,
-            snapshot_digest: req.snapshot_digest,
-        };
-        self.inner.entries.insert(
-            req.assay_id,
-            cupeler_sandbox::backend::InMemorySandboxEntry {
-                info: info.clone(),
-                boot_seed: std::sync::Arc::clone(&req.seed),
-                target_status: ShadowPollStatus::Quiescent(shadow_out),
-                settling: self.inner.start_settling,
-            },
-        );
-        Ok(info)
+        self.inner.ensure_sandbox(req)
     }
 
     fn poll_sandbox(&self, assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
@@ -217,23 +233,28 @@ impl SandboxBackend for ModelSandboxBackend {
     }
 }
 
-/// Model cluster wrapper adding generalized port write-fault injection, sticky
-/// scrub faults, and [`MutantMode::DropDurableFenceOwner`] on top of [`InMemoryCluster`].
+/// Model cluster wrapper adding multi-write port fault countdown injection,
+/// sticky scrub faults, simulated fence pod-drain lag, and
+/// [`MutantMode::DropDurableFenceOwner`] on top of [`InMemoryCluster`].
 #[derive(Clone, Debug, Default)]
 struct ModelClusterPort {
     inner: InMemoryCluster,
-    fail_next_write: bool,
+    fail_on_write_nth: Option<u8>,
     sticky_scrub_fault: Option<StickyScrubFault>,
+    drain_on_fence: bool,
     mutant: MutantMode,
 }
 
 impl ModelClusterPort {
     fn consume_fault(&mut self) -> Result<(), PortError> {
-        if self.fail_next_write {
-            self.fail_next_write = false;
-            return Err(PortError::Transport(
-                "injected transient port write fault".into(),
-            ));
+        if let Some(remaining) = self.fail_on_write_nth {
+            if remaining <= 1 {
+                self.fail_on_write_nth = None;
+                return Err(PortError::Transport(
+                    "injected transient port write fault".into(),
+                ));
+            }
+            self.fail_on_write_nth = Some(remaining - 1);
         }
         Ok(())
     }
@@ -325,13 +346,36 @@ impl ClusterPort for ModelClusterPort {
         &mut self,
         ns: &str,
         target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
         pause_annotation: &str,
         fenced_by: Option<&str>,
         fence_plan_json: Option<&str>,
     ) -> Result<(), PortError> {
         self.consume_fault()?;
-        self.inner
-            .apply_target_fence(ns, target_ref, pause_annotation, fenced_by, fence_plan_json)
+        let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
+        let prev_replicas = self
+            .inner
+            .workloads
+            .get(&(target_ns.to_string(), target_ref.name.clone()))
+            .map_or(0, |w| w.replicas);
+        self.inner.apply_target_fence(
+            ns,
+            target_ref,
+            expected,
+            pause_annotation,
+            fenced_by,
+            fence_plan_json,
+        )?;
+        if self.drain_on_fence
+            && prev_replicas > 0
+            && let Some(w) = self
+                .inner
+                .workloads
+                .get_mut(&(target_ns.to_string(), target_ref.name.clone()))
+        {
+            w.fence_drain_pending = true;
+        }
+        Ok(())
     }
 
     fn mark_target_scrub_completed(
@@ -378,16 +422,19 @@ impl ClusterPort for ModelClusterPort {
         &mut self,
         ns: &str,
         target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
         restart_token: &str,
     ) -> Result<(), PortError> {
         self.consume_fault()?;
-        self.inner.bounce_target_pods(ns, target_ref, restart_token)
+        self.inner
+            .bounce_target_pods(ns, target_ref, expected, restart_token)
     }
 
     fn circuit_break_target(
         &mut self,
         ns: &str,
         target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
         pause_annotation: &str,
         owner: &str,
         generation: i64,
@@ -397,6 +444,7 @@ impl ClusterPort for ModelClusterPort {
         self.inner.circuit_break_target(
             ns,
             target_ref,
+            expected,
             pause_annotation,
             owner,
             generation,
@@ -452,7 +500,6 @@ impl ClusterPort for ModelClusterPort {
 
 #[derive(Clone, Debug, Default)]
 struct ControllerState {
-    cache: Option<Cupel>,
     queued: bool,
     timer_pending: Option<u64>,
 }
@@ -467,37 +514,11 @@ struct Sim {
     user_budget: u8,
     restart_budget: u8,
     fault_budget: u8,
-}
-
-struct TwinHasher(DefaultHasher, DefaultHasher);
-
-impl Default for TwinHasher {
-    fn default() -> Self {
-        let mut second = DefaultHasher::new();
-        second.write_u8(0x5a);
-        Self(DefaultHasher::new(), second)
-    }
-}
-
-impl Hasher for TwinHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
-        self.1.write(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.finish()
-    }
-}
-
-impl TwinHasher {
-    fn finish_u128(&self) -> u128 {
-        ((u128::from(self.0.finish())) << 64) | u128::from(self.1.finish())
-    }
-}
-
-fn hash_canonical_json(v: &Value, h: &mut impl Hasher) {
-    canonicalize_value(v, false).to_string().hash(h);
+    schedule_ticks_remaining: u8,
+    shadow_poll_budget: u8,
+    drain_poll_budget: u8,
+    sticky_shadow_timeout: bool,
+    sticky_drain_stall: bool,
 }
 
 fn strip_run_seq_suffix(s: &str) -> String {
@@ -529,6 +550,18 @@ fn canonical_cupel_json(c: &Cupel) -> Value {
         if st.get("lastRemediationAtSecs").is_some_and(Value::is_u64) {
             st.insert("lastRemediationAtSecs".into(), Value::from(0));
         }
+        if let Some(rem_id) = st.get("lastRemediationAssayId").and_then(Value::as_str) {
+            st.insert(
+                "lastRemediationAssayId".into(),
+                Value::String(strip_run_seq_suffix(rem_id)),
+            );
+        }
+        if st
+            .get("observedManagersTargetGeneration")
+            .is_some_and(Value::is_i64)
+        {
+            st.insert("observedManagersTargetGeneration".into(), Value::from(0));
+        }
         if let Some(active) = st.get_mut("activeAssay").and_then(Value::as_object_mut) {
             normalize_summary_json(active);
             if active.contains_key("runSeq") {
@@ -548,103 +581,132 @@ fn canonical_cupel_json(c: &Cupel) -> Value {
     v
 }
 
+fn hash_raw_json(v: &Value, h: &mut DeterministicHasher) {
+    h.write_json(v);
+}
+
 impl Sim {
     fn digest(&self) -> u128 {
-        let mut h = TwinHasher::default();
+        let mut h = DeterministicHasher::new();
 
-        self.cluster.inner.now_secs.hash(&mut h);
-        self.cluster.fail_next_write.hash(&mut h);
-        self.cluster.sticky_scrub_fault.hash(&mut h);
-        self.initial_replicas.hash(&mut h);
+        h.write_u64(self.cluster.inner.now_secs);
+        h.write_u8(self.cluster.fail_on_write_nth.unwrap_or(0));
+        h.write_u8(match self.cluster.sticky_scrub_fault {
+            None => 0,
+            Some(StickyScrubFault::Forbidden) => 1,
+            Some(StickyScrubFault::Conflict) => 2,
+        });
+        h.write_bool(self.cluster.drain_on_fence);
+        h.write_i32(self.initial_replicas);
 
-        for (k, cupel) in &self.cluster.inner.cupels {
-            k.hash(&mut h);
-            hash_canonical_json(&serde_json::to_value(cupel).expect("cupel"), &mut h);
+        for ((ns, name), cupel) in &self.cluster.inner.cupels {
+            h.write_str(ns);
+            h.write_str(name);
+            hash_raw_json(&serde_json::to_value(cupel).expect("cupel"), &mut h);
         }
-        0xa1u8.hash(&mut h);
+        h.write_u8(0xa1);
 
-        for (k, w) in &self.cluster.inner.workloads {
-            k.hash(&mut h);
-            w.uid.hash(&mut h);
-            w.generation.hash(&mut h);
-            w.replicas.hash(&mut h);
-            w.fence_drain_pending.hash(&mut h);
-            w.terminating_replicas.hash(&mut h);
-            w.write_war_active.hash(&mut h);
-            w.rollout_pending.hash(&mut h);
-            w.surge_replicas.hash(&mut h);
-            w.annotations.hash(&mut h);
+        for ((ns, name), w) in &self.cluster.inner.workloads {
+            h.write_str(ns);
+            h.write_str(name);
+            h.write_str(&w.uid);
+            h.write_i64(w.generation);
+            h.write_i32(w.replicas);
+            h.write_bool(w.fence_drain_pending);
+            h.write_i32(w.terminating_replicas.unwrap_or(-1));
+            h.write_bool(w.write_war_active);
+            h.write_bool(w.rollout_pending);
+            h.write_i32(w.surge_replicas);
+            h.write_usize(w.annotations.len());
+            for (ak, av) in &w.annotations {
+                h.write_str(ak);
+                h.write_str(av);
+            }
             // Only preserve whether a restart was requested, not transient assay id strings
-            w.template_annotations
-                .contains_key(RESTARTED_GEN_ANNOTATION)
-                .hash(&mut h);
+            h.write_bool(
+                w.template_annotations
+                    .contains_key(RESTARTED_GEN_ANNOTATION),
+            );
         }
-        0xa2u8.hash(&mut h);
+        h.write_u8(0xa2);
 
         for (k, obj) in &self.cluster.inner.objects.objects {
-            k.hash(&mut h);
-            hash_canonical_json(&obj.raw, &mut h);
+            h.write_object_key(k);
+            hash_raw_json(&obj.raw, &mut h);
         }
-        0xa3u8.hash(&mut h);
+        h.write_u8(0xa3);
 
         for delta in &self.cluster.inner.watch_queue {
             match delta {
                 WatchDelta::Upsert(c) => {
-                    1u8.hash(&mut h);
-                    hash_canonical_json(&serde_json::to_value(c).expect("delta"), &mut h);
+                    h.write_u8(1);
+                    hash_raw_json(&serde_json::to_value(c).expect("delta"), &mut h);
                 }
                 WatchDelta::Deleted { namespace, name } => {
-                    2u8.hash(&mut h);
-                    namespace.hash(&mut h);
-                    name.hash(&mut h);
+                    h.write_u8(2);
+                    h.write_str(namespace);
+                    h.write_str(name);
                 }
             }
         }
-        0xa4u8.hash(&mut h);
+        h.write_u8(0xa4);
 
         for (id, entry) in &self.sandboxes.inner.entries {
-            id.hash(&mut h);
-            entry.info.hash(&mut h);
+            h.write_str(id);
+            h.write_str(&entry.info.assay_id);
+            h.write_u64(entry.info.run_seq);
+            h.write_str(&entry.info.sandbox_namespace);
+            h.write_str(&entry.info.cupel_ns);
+            h.write_str(&entry.info.cupel_name);
+            h.write_i64(entry.info.started_generation);
+            h.write_str(&entry.info.target_uid);
+            h.write_i64(entry.info.target_generation);
+            h.write_str(&entry.info.snapshot_digest);
             for (k, obj) in &entry.boot_seed.objects {
-                k.hash(&mut h);
-                hash_canonical_json(&obj.raw, &mut h);
+                h.write_object_key(k);
+                hash_raw_json(&obj.raw, &mut h);
             }
-            entry.settling.hash(&mut h);
+            h.write_bool(entry.settling);
             match &entry.target_status {
                 ShadowPollStatus::Settling { elapsed_secs } => {
-                    1u8.hash(&mut h);
-                    elapsed_secs.hash(&mut h);
+                    h.write_u8(1);
+                    h.write_u64(*elapsed_secs);
                 }
                 ShadowPollStatus::TimedOut { elapsed_secs } => {
-                    2u8.hash(&mut h);
-                    elapsed_secs.hash(&mut h);
+                    h.write_u8(2);
+                    h.write_u64(*elapsed_secs);
                 }
                 ShadowPollStatus::Failed { reason } => {
-                    4u8.hash(&mut h);
-                    reason.hash(&mut h);
+                    h.write_u8(4);
+                    h.write_str(reason);
                 }
                 ShadowPollStatus::Quiescent(snap) => {
-                    3u8.hash(&mut h);
+                    h.write_u8(3);
                     for (k, obj) in &snap.objects {
-                        k.hash(&mut h);
-                        hash_canonical_json(&obj.raw, &mut h);
+                        h.write_object_key(k);
+                        hash_raw_json(&obj.raw, &mut h);
                     }
                 }
             }
         }
-        0xa5u8.hash(&mut h);
+        h.write_u8(0xa5);
 
-        if let Some(c) = &self.controller.cache {
-            1u8.hash(&mut h);
-            hash_canonical_json(&serde_json::to_value(c).expect("cache"), &mut h);
-        } else {
-            0u8.hash(&mut h);
+        h.write_bool(self.controller.queued);
+        match self.controller.timer_pending {
+            Some(ts) => {
+                h.write_u8(1);
+                h.write_u64(ts);
+            }
+            None => h.write_u8(0),
         }
-        self.controller.queued.hash(&mut h);
-        self.controller.timer_pending.hash(&mut h);
-        self.user_budget.hash(&mut h);
-        self.restart_budget.hash(&mut h);
-        self.fault_budget.hash(&mut h);
+        h.write_u8(self.user_budget);
+        h.write_u8(self.restart_budget);
+        h.write_u8(self.fault_budget);
+        h.write_u8(self.schedule_ticks_remaining);
+        h.write_u8(self.shadow_poll_budget);
+        h.write_u8(self.drain_poll_budget);
+        h.write_bool(self.sticky_shadow_timeout);
+        h.write_bool(self.sticky_drain_stall);
 
         h.finish_u128()
     }
@@ -720,33 +782,43 @@ impl Sim {
             .inner
             .cupels
             .get(&(TEST_NS.into(), TEST_CUPEL.into()))?;
+        if cupel.metadata.deletion_timestamp.is_some() {
+            return Some("Cupel stuck terminating with deletionTimestamp at rest".into());
+        }
         let phase = cupel.status.as_ref().map(|s| s.phase);
-        if phase != Some(CupelPhase::RunningShadow) && !active_sandboxes.is_empty() {
+        if matches!(
+            phase,
+            Some(CupelPhase::RunningShadow | CupelPhase::Remediating)
+        ) {
+            return Some(format!("Cupel wedged in transient phase {phase:?} at rest"));
+        }
+        if !active_sandboxes.is_empty() {
             return Some(format!(
-                "active sandboxes present outside RunningShadow (phase={phase:?}): {}",
+                "active sandboxes leaked at rest (phase={phase:?}): {}",
                 active_sandboxes.join(", ")
             ));
         }
-        if !matches!(
-            phase,
-            Some(CupelPhase::Remediating | CupelPhase::CircuitBroken)
-        ) {
+        let custom_pause = cupel.spec.remediation.pause_annotation.as_str();
+        if phase != Some(CupelPhase::CircuitBroken) {
             if let Some(lock) = cupel
                 .status
                 .as_ref()
                 .and_then(|s| s.active_target_lock.as_ref())
             {
                 return Some(format!(
-                    "leaked activeTargetLock outside Remediating/CircuitBroken (phase={phase:?}): {lock:?}"
+                    "leaked activeTargetLock outside CircuitBroken (phase={phase:?}): {lock:?}"
                 ));
             }
             for ((ns, name), w) in &self.cluster.inner.workloads {
-                if w.replicas != self.initial_replicas
-                    || w.annotations.contains_key(FENCED_BY_ANNOTATION)
+                let has_leaked_ann = w.annotations.contains_key(FENCED_BY_ANNOTATION)
                     || w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION)
                     || w.annotations.contains_key(FENCE_PLAN_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION)
+                    || w.annotations.contains_key(CIRCUIT_BROKEN_GEN_ANNOTATION)
                     || w.annotations.contains_key(DEFAULT_PAUSE_ANNOTATION)
-                {
+                    || w.annotations.contains_key(custom_pause);
+                if w.replicas != self.initial_replicas || has_leaked_ann {
                     return Some(format!(
                         "workload {ns}/{name} left fenced/paused or wrong replica count at rest (phase={phase:?}): replicas={}, anns={:?}",
                         w.replicas, w.annotations
@@ -783,12 +855,6 @@ impl Sim {
                         c.metadata.deletion_timestamp.is_none()
                             && c.spec.target_ref.name != "missing-controller"
                     }),
-                    UserAction::AdvanceScheduleClock => live.is_some_and(|c| {
-                        c.metadata.deletion_timestamp.is_none()
-                            && c.status
-                                .as_ref()
-                                .is_some_and(|s| s.next_assay_at_secs.is_some())
-                    }),
                     UserAction::DeleteCupel => {
                         live.is_some_and(|c| c.metadata.deletion_timestamp.is_none())
                     }
@@ -800,14 +866,16 @@ impl Sim {
         }
 
         if self.fault_budget > 0
-            && !self.cluster.fail_next_write
+            && self.cluster.fail_on_write_nth.is_none()
             && (self.controller.queued || !self.cluster.inner.watch_queue.is_empty())
         {
-            steps.push(Step::InjectNextWriteFault);
+            for nth in 1..=3u8 {
+                steps.push(Step::InjectWriteFault(nth));
+            }
         }
 
         if self.restart_budget > 0
-            && (self.controller.cache.is_some()
+            && (!self.cluster.inner.cupels.is_empty()
                 || self.controller.queued
                 || self.controller.timer_pending.is_some())
         {
@@ -820,23 +888,27 @@ impl Sim {
         if self.controller.queued {
             steps.push(Step::ReconcileCupel);
         }
-        if self.sandboxes.inner.entries.values().any(|e| e.settling) {
+        let has_settling_sandbox = self.sandboxes.inner.entries.values().any(|e| e.settling);
+        if has_settling_sandbox && !self.sticky_shadow_timeout {
             steps.push(Step::SandboxAdvance);
         }
         let has_draining_pods = self.cluster.inner.workloads.values().any(|w| {
             w.replicas == 0
                 && (w.fence_drain_pending || w.terminating_replicas.is_some_and(|t| t > 0))
         });
-        if has_draining_pods {
+        if has_draining_pods && !self.sticky_drain_stall {
             steps.push(Step::DrainFencedPods);
         }
 
-        // Timed requeues come due only when no non-timer system step is ready.
-        let non_timer_ready = !self.cluster.inner.watch_queue.is_empty()
-            || self.controller.queued
-            || self.sandboxes.inner.entries.values().any(|e| e.settling)
-            || has_draining_pods;
-        if !non_timer_ready && self.controller.timer_pending.is_some() {
+        let watch_or_reconcile_ready =
+            !self.cluster.inner.watch_queue.is_empty() || self.controller.queued;
+        let timer_allowed = !watch_or_reconcile_ready
+            && self.controller.timer_pending.is_some()
+            && ((!has_settling_sandbox && !has_draining_pods)
+                || (has_settling_sandbox
+                    && (self.shadow_poll_budget > 0 || self.sticky_shadow_timeout))
+                || (has_draining_pods && (self.drain_poll_budget > 0 || self.sticky_drain_stall)));
+        if timer_allowed {
             steps.push(Step::TimerRequeue);
         }
 
@@ -890,19 +962,14 @@ impl Sim {
                         c.spec.target_ref.name = "missing-controller".into();
                         self.cluster.inner.upsert_cupel(c);
                     }
-                    UserAction::AdvanceScheduleClock => {
-                        self.cluster.inner.now_secs =
-                            self.cluster.inner.now_secs.saturating_add(300);
-                        self.controller.timer_pending = Some(self.cluster.inner.now_secs);
-                    }
                     UserAction::DeleteCupel => {
                         self.cluster.inner.request_delete_cupel(TEST_NS, TEST_CUPEL);
                     }
                 }
             }
-            Step::InjectNextWriteFault => {
+            Step::InjectWriteFault(nth) => {
                 self.fault_budget -= 1;
-                self.cluster.fail_next_write = true;
+                self.cluster.fail_on_write_nth = Some(*nth);
             }
             Step::ControllerRestart => {
                 self.restart_budget -= 1;
@@ -912,13 +979,13 @@ impl Sim {
             Step::WatchCupel => {
                 if let Some(delta) = self.cluster.inner.watch_queue.pop_front() {
                     match delta {
-                        WatchDelta::Upsert(cupel) => {
-                            self.controller.cache = Some(*cupel);
+                        WatchDelta::Upsert(_) => {
                             self.controller.queued = true;
                         }
                         WatchDelta::Deleted { .. } => {
-                            self.controller.cache = None;
-                            self.controller.queued = false;
+                            // Matches kube::runtime::Controller: deletion still queues a reconcile
+                            // so orphan sandboxes are cleaned up on missing objects.
+                            self.controller.queued = true;
                             self.controller.timer_pending = None;
                         }
                     }
@@ -956,17 +1023,66 @@ impl Sim {
                 self.controller.queued = true;
             }
             Step::TimerRequeue => {
-                let _due_hint = self.controller.timer_pending.take();
-                if let Some(c) = self
+                let due_hint = self.controller.timer_pending.take();
+                let has_settling = self.sandboxes.inner.entries.values().any(|e| e.settling);
+                let has_draining = self.cluster.inner.workloads.values().any(|w| {
+                    w.replicas == 0
+                        && (w.fence_drain_pending || w.terminating_replicas.is_some_and(|t| t > 0))
+                });
+
+                if has_settling {
+                    if self.sticky_shadow_timeout {
+                        for entry in self.sandboxes.inner.entries.values_mut() {
+                            if entry.settling {
+                                entry.settling = false;
+                                entry.target_status =
+                                    ShadowPollStatus::TimedOut { elapsed_secs: 180 };
+                            }
+                        }
+                    } else if self.shadow_poll_budget > 0 {
+                        self.shadow_poll_budget -= 1;
+                    }
+                } else if has_draining {
+                    if self.sticky_drain_stall {
+                        let max_fenced_at = self
+                            .cluster
+                            .inner
+                            .workloads
+                            .values()
+                            .filter_map(|w| w.annotations.get(FENCE_PLAN_ANNOTATION))
+                            .filter_map(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok())
+                            .filter_map(|p| p.fenced_at_secs)
+                            .max()
+                            .unwrap_or(self.cluster.inner.now_secs);
+                        let timeout_ts = max_fenced_at.saturating_add(MAX_FENCE_DRAIN_WAIT_SECS);
+                        if self.cluster.inner.now_secs < timeout_ts {
+                            self.cluster.inner.now_secs = timeout_ts;
+                        }
+                    } else if self.drain_poll_budget > 0 {
+                        self.drain_poll_budget -= 1;
+                        self.cluster.inner.now_secs = self.cluster.inner.now_secs.saturating_add(2);
+                    }
+                } else if let Some(c) = self
                     .cluster
                     .inner
                     .cupels
                     .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                    && let Some(rem_ts) = c.status.as_ref().and_then(|s| s.last_remediation_at_secs)
                 {
-                    let quiet_due = rem_ts.saturating_add(c.spec.prod_quiet_period_seconds);
-                    if self.cluster.inner.now_secs < quiet_due {
-                        self.cluster.inner.now_secs = quiet_due;
+                    if let Some(rem_ts) = c.status.as_ref().and_then(|s| s.last_remediation_at_secs)
+                    {
+                        let quiet_due = rem_ts.saturating_add(c.spec.prod_quiet_period_seconds);
+                        if self.cluster.inner.now_secs < quiet_due {
+                            self.cluster.inner.now_secs = quiet_due;
+                        }
+                    } else if let Some(next_deadline) =
+                        c.status.as_ref().and_then(|s| s.next_assay_at_secs)
+                        && due_hint == Some(next_deadline)
+                        && self.schedule_ticks_remaining > 0
+                    {
+                        self.schedule_ticks_remaining -= 1;
+                        if next_deadline > self.cluster.inner.now_secs {
+                            self.cluster.inner.now_secs = next_deadline;
+                        }
                     }
                 }
                 self.controller.queued = true;
@@ -974,18 +1090,29 @@ impl Sim {
         }
     }
 
-    fn clean_start_oracle(&self) -> String {
+    fn prepare_clean_start(&self) -> Sim {
         let mut fresh = self.clone();
         fresh.user_budget = 0;
         fresh.restart_budget = 0;
         fresh.fault_budget = 0;
-        fresh.cluster.fail_next_write = false;
+        fresh.schedule_ticks_remaining = 0;
+        fresh.shadow_poll_budget = 0;
+        fresh.drain_poll_budget = 0;
+        fresh.cluster.fail_on_write_nth = None;
         fresh.cluster.mutant = MutantMode::None;
         fresh.sandboxes.mutant = MutantMode::None;
         fresh.sandboxes.inner.entries.clear();
-        fresh.sandboxes.inner.start_settling = false;
+        fresh.sandboxes.inner.total_provisioned = 0;
+        fresh.sandboxes.inner.start_settling = fresh.sticky_shadow_timeout;
         fresh.controller = ControllerState::default();
 
+        let custom_pauses: Vec<String> = fresh
+            .cluster
+            .inner
+            .cupels
+            .values()
+            .map(|c| c.spec.remediation.pause_annotation.clone())
+            .collect();
         for cupel in fresh.cluster.inner.cupels.values_mut() {
             cupel.status = None;
         }
@@ -997,12 +1124,18 @@ impl Sim {
             w.annotations.remove(PRE_FENCE_REPLICAS_ANNOTATION);
             w.annotations.remove(FENCE_PLAN_ANNOTATION);
             w.annotations.remove(DEFAULT_PAUSE_ANNOTATION);
+            for pause in &custom_pauses {
+                w.annotations.remove(pause);
+            }
             w.fence_drain_pending = false;
             w.terminating_replicas = None;
             w.replicas = fresh.initial_replicas;
         }
         fresh.cluster.inner.enqueue_initial_list();
+        fresh
+    }
 
+    fn run_clean_start(mut fresh: Sim) -> String {
         for _ in 0..100 {
             let before = fresh.observable();
             let mut timers_left = 2usize;
@@ -1152,22 +1285,25 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
     );
     ModelClusterPort {
         inner: cluster,
-        fail_next_write: false,
+        fail_on_write_nth: None,
         sticky_scrub_fault: None,
+        drain_on_fence: false,
         mutant: MutantMode::None,
     }
 }
 
-fn explore(initial: Sim, max_states: usize) -> EsrReport {
+fn explore_with_states(initial: Sim, max_states: usize) -> (EsrReport, Vec<Sim>) {
     let mut ids: HashMap<u128, usize> = HashMap::new();
-    let mut states = vec![initial.clone()];
+    let initial_digest = initial.digest();
+    let mut states = vec![initial];
     let mut graph = TransitionGraph::new(1);
-    ids.insert(initial.digest(), 0);
+    ids.insert(initial_digest, 0);
 
-    let mut stack = vec![(0usize, initial)];
-    while let Some((id, sim)) = stack.pop() {
-        for step in sim.enabled() {
-            let mut next = sim.clone();
+    let mut stack = vec![0usize];
+    while let Some(id) = stack.pop() {
+        let enabled = states[id].enabled();
+        for step in enabled {
+            let mut next = states[id].clone();
             next.apply(&step);
             let digest = next.digest();
             let next_id = match ids.get(&digest) {
@@ -1179,8 +1315,8 @@ fn explore(initial: Sim, max_states: usize) -> EsrReport {
                         "INCONCLUSIVE: state space exceeded cap {max_states}"
                     );
                     ids.insert(digest, new_id);
-                    states.push(next.clone());
-                    stack.push((new_id, next));
+                    states.push(next);
+                    stack.push(new_id);
                     new_id
                 }
             };
@@ -1189,12 +1325,25 @@ fn explore(initial: Sim, max_states: usize) -> EsrReport {
         }
     }
 
-    verify_transition_graph_with_invariant(
+    let mut oracle_cache: HashMap<u128, String> = HashMap::new();
+    let report = verify_transition_graph_with_invariant(
         &mut graph,
         |id| states[id].observable(),
-        |id| states[id].clean_start_oracle(),
+        |id| {
+            let fresh = states[id].prepare_clean_start();
+            let key = fresh.digest();
+            oracle_cache
+                .entry(key)
+                .or_insert_with(|| Sim::run_clean_start(fresh))
+                .clone()
+        },
         |id| states[id].check_resting_invariant(),
-    )
+    );
+    (report, states)
+}
+
+fn explore(initial: Sim, max_states: usize) -> EsrReport {
+    explore_with_states(initial, max_states).0
 }
 
 #[test]
@@ -1279,13 +1428,7 @@ fn esr_clean_target_converges() {
     let report = explore(
         Sim {
             cluster,
-            sandboxes: ModelSandboxBackend {
-                inner: InMemorySandboxBackend {
-                    start_settling: true,
-                    ..Default::default()
-                },
-                mutant: MutantMode::None,
-            },
+            sandboxes: ModelSandboxBackend::new(true),
             controller: ControllerState::default(),
             allowed_actions: vec![
                 UserAction::CreateAudit,
@@ -1296,6 +1439,11 @@ fn esr_clean_target_converges() {
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 1,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         15_000,
     );
@@ -1353,13 +1501,7 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
     let report = explore(
         Sim {
             cluster,
-            sandboxes: ModelSandboxBackend {
-                inner: InMemorySandboxBackend {
-                    start_settling: false,
-                    ..Default::default()
-                },
-                mutant: MutantMode::None,
-            },
+            sandboxes: ModelSandboxBackend::new(false),
             controller: ControllerState::default(),
             allowed_actions: vec![
                 UserAction::CreateAudit,
@@ -1370,6 +1512,11 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         15_000,
     );
@@ -1403,6 +1550,11 @@ fn esr_oscillating_target_circuit_breaks_and_cleans_up_on_delete() {
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         10_000,
     );
@@ -1419,19 +1571,18 @@ fn esr_delete_cupel_mid_assay_leaves_zero_sandboxes() {
     let report = explore(
         Sim {
             cluster,
-            sandboxes: ModelSandboxBackend {
-                inner: InMemorySandboxBackend {
-                    start_settling: true,
-                    ..Default::default()
-                },
-                mutant: MutantMode::None,
-            },
+            sandboxes: ModelSandboxBackend::new(true),
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 1,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         10_000,
     );
@@ -1445,22 +1596,23 @@ fn esr_delete_cupel_mid_assay_leaves_zero_sandboxes() {
 #[test]
 fn esr_mutation_leaked_sandbox_detected() {
     let cluster = base_cluster(false);
+    let mut sandboxes = ModelSandboxBackend::new(true);
+    sandboxes.mutant = MutantMode::SkipSandboxTeardown;
     let report = explore(
         Sim {
             cluster,
-            sandboxes: ModelSandboxBackend {
-                inner: InMemorySandboxBackend {
-                    start_settling: true,
-                    ..Default::default()
-                },
-                mutant: MutantMode::SkipSandboxTeardown,
-            },
+            sandboxes,
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
             user_budget: 2,
             restart_budget: 0,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         10_000,
     );
@@ -1510,6 +1662,11 @@ fn esr_mutation_ephemeral_memory_detected() {
             user_budget: 1,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         10_000,
     );
@@ -1575,8 +1732,13 @@ fn esr_generalized_port_fault_and_non_unit_replicas_converges() {
                 user_budget: 2,
                 restart_budget: 1,
                 fault_budget: 1,
+                schedule_ticks_remaining: 0,
+                shadow_poll_budget: 0,
+                drain_poll_budget: 0,
+                sticky_shadow_timeout: false,
+                sticky_drain_stall: false,
             },
-            20_000,
+            30_000,
         );
         assert!(
             report.violations.is_empty(),
@@ -1594,7 +1756,8 @@ fn esr_persistent_spec_mismatch_terminates_and_converges() {
 
     // Prod carries Gateway + Service with spec.type=LoadBalancer, while
     // simulate_shadow produces Service with spec.type=ClusterIP -> persistent
-    // SpecMismatch that max_remediation_attempts must bound cleanly.
+    // SpecMismatch that max_remediation_attempts must bound cleanly even under
+    // multi-write fault injection across unfence + receipt status writes.
     let mut cluster = base_cluster(false);
     cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(gw_gvr, "infra", "gw"),
@@ -1649,9 +1812,14 @@ fn esr_persistent_spec_mismatch_terminates_and_converges() {
             initial_replicas: 1,
             user_budget: 2,
             restart_budget: 1,
-            fault_budget: 0,
+            fault_budget: 1,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
-        15_000,
+        25_000,
     );
     assert!(
         report.violations.is_empty(),
@@ -1711,20 +1879,23 @@ fn esr_periodic_timer_reassay_converges() {
         }),
     ));
 
-    let report = explore(
+    // Autonomous Step::TimerRequeue (with NO user clock-advance action) must
+    // reach the 300s scheduled deadline, run a second periodic assay, and converge.
+    let (report, states) = explore_with_states(
         Sim {
             cluster,
             sandboxes: ModelSandboxBackend::default(),
             controller: ControllerState::default(),
-            allowed_actions: vec![
-                UserAction::CreateAudit,
-                UserAction::AdvanceScheduleClock,
-                UserAction::DeleteCupel,
-            ],
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
-            user_budget: 3,
+            user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 1,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         15_000,
     );
@@ -1732,6 +1903,18 @@ fn esr_periodic_timer_reassay_converges() {
         report.violations.is_empty(),
         "ESR violations: {:#?}",
         report.violations
+    );
+    let ran_second_assay = states.iter().any(|s| {
+        s.cluster
+            .inner
+            .cupels
+            .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+            .and_then(|c| c.status.as_ref())
+            .is_some_and(|st| st.phase == CupelPhase::Converged && st.assay_run_counter >= 2)
+    });
+    assert!(
+        ran_second_assay,
+        "expected autonomous TimerRequeue to reach scheduled deadline and complete a 2nd assay without user clock advance"
     );
 }
 
@@ -1794,6 +1977,11 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
                 user_budget: 2,
                 restart_budget: 1,
                 fault_budget: 0,
+                schedule_ticks_remaining: 0,
+                shadow_poll_budget: 0,
+                drain_poll_budget: 0,
+                sticky_shadow_timeout: false,
+                sticky_drain_stall: false,
             },
             20_000,
         );
@@ -1829,8 +2017,13 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
             user_budget: 3,
             restart_budget: 1,
             fault_budget: 1,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
-        25_000,
+        35_000,
     );
     assert!(
         war_report.violations.is_empty(),
@@ -1845,12 +2038,7 @@ fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
     let svc_gvr = GvrSelector::core("v1", "services");
 
     let mut cluster = base_cluster_with(false, 3);
-    cluster
-        .inner
-        .workloads
-        .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
-        .expect("w")
-        .fence_drain_pending = true;
+    cluster.drain_on_fence = true;
     cluster.inner.objects.insert(StoredObject::new(
         ObjectKey::namespaced(route_gvr, "apps", "r"),
         json!({
@@ -1894,6 +2082,11 @@ fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 1,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
         },
         20_000,
     );
@@ -1901,5 +2094,255 @@ fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
         report.violations.is_empty(),
         "ESR violations during mid-drain mode switch: {:#?}",
         report.violations
+    );
+}
+
+#[test]
+fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    // Part A: ShadowTimedOut via settling timer requeue tears down sandbox and converges.
+    let mut timeout_cluster = base_cluster(false);
+    timeout_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr.clone(), "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1}
+        }),
+    ));
+    let (to_report, to_states) = explore_with_states(
+        Sim {
+            cluster: timeout_cluster,
+            sandboxes: ModelSandboxBackend::new(true),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: true,
+            sticky_drain_stall: false,
+        },
+        10_000,
+    );
+    assert!(
+        to_report.violations.is_empty(),
+        "ESR violations for ShadowTimedOut: {:#?}",
+        to_report.violations
+    );
+    assert!(
+        to_states.iter().any(|s| {
+            s.cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .and_then(|st| st.last_assay.as_ref())
+                .is_some_and(|a| a.verdict == cupeler_types::AssayVerdict::ShadowTimedOut)
+        }),
+        "expected ESR exploration to reach ShadowTimedOut"
+    );
+
+    // Part B: MAX_FENCE_DRAIN_WAIT_SECS drain timeout via TimerRequeue aborts scrub and restores 3 replicas.
+    let mut drain_cluster = base_cluster_with(false, 3);
+    drain_cluster.drain_on_fence = true;
+    drain_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr.clone(), "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
+        }),
+    ));
+    drain_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr.clone(), "infra", "leaked"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "leaked",
+                "namespace": "infra",
+                "uid": "svc-leaked-stall-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "deleted-gw-uid",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP"}
+        }),
+    ));
+    let (drain_report, drain_states) = explore_with_states(
+        Sim {
+            cluster: drain_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 3,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: true,
+        },
+        15_000,
+    );
+    assert!(
+        drain_report.violations.is_empty(),
+        "ESR violations for MAX_FENCE_DRAIN_WAIT_SECS timeout: {:#?}",
+        drain_report.violations
+    );
+    assert!(
+        drain_states.iter().any(|s| {
+            s.cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .is_some_and(|st| {
+                    st.conditions
+                        .iter()
+                        .any(|c| c.type_ == "Ready" && c.reason == "ScrubAbandoned")
+                })
+        }),
+        "expected ESR exploration to reach ScrubAbandoned on drain timeout"
+    );
+
+    // Part C: RefiningFieldManagers (learning generic Kubebuilder "manager" across Pass 1 -> Pass 2).
+    let mut refine_cluster = base_cluster(false);
+    refine_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1}
+        }),
+    ));
+    // Helm-managed Service owned by Gateway: Pass 1 strips it (no confirmed manager yet);
+    // once Pass 1 confirms "manager" from shadow's gw-svc, Pass 2 preserves helm-svc as input!
+    refine_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr.clone(), "infra", "helm-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "helm-svc",
+                "namespace": "infra",
+                "uid": "helm-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "helm", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 8080}]}
+        }),
+    ));
+    refine_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr.clone(), "infra", "gw-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "gw-svc-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }],
+                "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+        }),
+    ));
+    let refine_sb = ModelSandboxBackend::with_simulator(true, move |req| {
+        let mut out = ClusterSnapshot {
+            objects: req.seed.objects.clone(),
+        };
+        let gw_key = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+            "infra",
+            "gw",
+        );
+        if let Some(gw) = req.seed.objects.get(&gw_key) {
+            let gw_uid = gw.uid().unwrap_or("gw-uid-1");
+            out.insert(StoredObject::new(
+                ObjectKey::namespaced(svc_gvr.clone(), "infra", "gw-svc"),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": {
+                        "name": "gw-svc",
+                        "namespace": "infra",
+                        "ownerReferences": [{
+                            "apiVersion": "gateway.networking.k8s.io/v1",
+                            "kind": "Gateway",
+                            "name": "gw",
+                            "uid": gw_uid,
+                            "controller": true
+                        }],
+                        "managedFields": [{"manager": "manager", "fieldsV1": {"f:spec": {}}}]
+                    },
+                    "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+                }),
+            ));
+        }
+        ShadowPollStatus::Quiescent(out)
+    });
+    let (refine_report, refine_states) = explore_with_states(
+        Sim {
+            cluster: refine_cluster,
+            sandboxes: refine_sb,
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 1,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+        },
+        15_000,
+    );
+    assert!(
+        refine_report.violations.is_empty(),
+        "ESR violations for RefiningFieldManagers: {:#?}",
+        refine_report.violations
+    );
+    assert!(
+        refine_states.iter().any(|s| {
+            s.cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .is_some_and(|st| {
+                    st.conditions
+                        .iter()
+                        .any(|c| c.type_ == "Ready" && c.reason == "RefiningFieldManagers")
+                })
+        }),
+        "expected ESR exploration to traverse RefiningFieldManagers"
     );
 }

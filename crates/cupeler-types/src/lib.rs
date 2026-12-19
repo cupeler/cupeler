@@ -106,6 +106,16 @@ impl GvrSelector {
             format!("{}/{}", self.group, self.version)
         }
     }
+
+    /// Validates that `version` and `resource` are non-empty, appending any
+    /// diagnostic scoped to `field_path` into `errors`.
+    pub fn validate(&self, field_path: &str, errors: &mut Vec<String>) {
+        if self.version.trim().is_empty() || self.resource.trim().is_empty() {
+            errors.push(format!(
+                "{field_path} requires non-empty version and resource"
+            ));
+        }
+    }
 }
 
 impl fmt::Display for GvrSelector {
@@ -589,12 +599,35 @@ impl CupelSpec {
             errors.push("spec.remediation.maxScrubOps must be >= 1".into());
         }
 
+        if self.sandbox.apiserver_image.trim().is_empty() {
+            errors.push("spec.sandbox.apiserverImage must not be empty".into());
+        }
+        if self.sandbox.kine_image.trim().is_empty() {
+            errors.push("spec.sandbox.kineImage must not be empty".into());
+        }
+
+        for (i, gvr) in self.discovery.extra_input_gvrs.iter().enumerate() {
+            gvr.validate(&format!("spec.discovery.extraInputGvrs[{i}]"), &mut errors);
+        }
+        for (i, gvr) in self.discovery.extra_output_gvrs.iter().enumerate() {
+            gvr.validate(&format!("spec.discovery.extraOutputGvrs[{i}]"), &mut errors);
+        }
+        for (i, sel) in self.discovery.extra_child_selectors.iter().enumerate() {
+            sel.gvr.validate(
+                &format!("spec.discovery.extraChildSelectors[{i}].gvr"),
+                &mut errors,
+            );
+        }
+        for (i, sel) in self.discovery.recovery_evidence.iter().enumerate() {
+            sel.gvr.validate(
+                &format!("spec.discovery.recoveryEvidence[{i}].gvr"),
+                &mut errors,
+            );
+        }
+
         for (i, rule) in self.status_strip.iter().enumerate() {
-            if rule.gvr.version.trim().is_empty() || rule.gvr.resource.trim().is_empty() {
-                errors.push(format!(
-                    "spec.statusStrip[{i}].gvr requires non-empty version and resource"
-                ));
-            }
+            rule.gvr
+                .validate(&format!("spec.statusStrip[{i}].gvr"), &mut errors);
             match rule.kind {
                 StatusStripKind::WholeStatus => {
                     if !rule.slice_path.is_empty() || rule.field.is_some() || rule.value.is_some() {
@@ -632,25 +665,24 @@ impl CupelSpec {
                     "spec.diff.ignorePaths[{i}].path must contain non-empty path segments"
                 ));
             }
-            if let Some(gvr) = &rule.gvr
-                && (gvr.version.trim().is_empty() || gvr.resource.trim().is_empty())
-            {
-                errors.push(format!(
-                    "spec.diff.ignorePaths[{i}].gvr requires non-empty version and resource"
-                ));
+            if let Some(gvr) = &rule.gvr {
+                gvr.validate(&format!("spec.diff.ignorePaths[{i}].gvr"), &mut errors);
             }
         }
 
         for (i, rule) in self.replay_external_status.rules.iter().enumerate() {
-            if rule.gvr.version.trim().is_empty() || rule.gvr.resource.trim().is_empty() {
-                errors.push(format!(
-                    "spec.replayExternalStatus.rules[{i}].gvr requires non-empty version and resource"
-                ));
-            }
-            for path in &rule.status_paths {
+            rule.gvr.validate(
+                &format!("spec.replayExternalStatus.rules[{i}].gvr"),
+                &mut errors,
+            );
+            for (j, path) in rule.status_paths.iter().enumerate() {
                 if path.is_empty() || path.iter().any(|s| s.trim().is_empty()) {
                     errors.push(format!(
-                        "spec.replayExternalStatus.rules[{i}].statusPaths entries must be non-empty"
+                        "spec.replayExternalStatus.rules[{i}].statusPaths[{j}] entries must be non-empty"
+                    ));
+                } else if path[0] == "status" {
+                    errors.push(format!(
+                        "spec.replayExternalStatus.rules[{i}].statusPaths[{j}] must be relative to `.status` and not start with `status`"
                     ));
                 }
             }
@@ -802,9 +834,6 @@ pub struct ActiveAssayStatus {
     /// Confirmed field manager names active when computing `snapshot_digest`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmed_field_managers: Vec<String>,
-    /// True once remediation fencing/scrubbing has begun for this assay.
-    #[serde(default)]
-    pub remediating: bool,
 }
 
 /// Durable identity of the production workload currently holding a `cupeler` fence
@@ -851,7 +880,7 @@ pub struct AssaySummary {
     pub truncated_divergences: usize,
     /// Breakdown of detected divergences grouped by [`DivergenceKind`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub divergence_counts_by_kind: BTreeMap<String, usize>,
+    pub divergence_counts_by_kind: BTreeMap<DivergenceKind, usize>,
     /// Optional human-readable summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -871,15 +900,9 @@ impl AssaySummary {
         message: Option<String>,
     ) -> Self {
         let total_divergences = all_divergences.len();
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<DivergenceKind, usize> = BTreeMap::new();
         for div in &all_divergences {
-            let key = match div.kind {
-                DivergenceKind::MissingInShadow => "MissingInShadow",
-                DivergenceKind::UnexpectedInShadow => "UnexpectedInShadow",
-                DivergenceKind::SpecMismatch => "SpecMismatch",
-                DivergenceKind::StatusMismatch => "StatusMismatch",
-            };
-            *counts.entry(key.to_string()).or_default() += 1;
+            *counts.entry(div.kind).or_default() += 1;
         }
         let mut divergences = all_divergences;
         if divergences.len() > MAX_REPORTED_DIVERGENCES {
@@ -963,6 +986,10 @@ pub struct CupelStatus {
     /// Consecutive divergence remediation attempts for `remediation_generation`.
     #[serde(default)]
     pub remediation_attempts: u32,
+    /// Durable receipt identifying the remediation assay ID whose attempt count
+    /// and quiet-window start were checkpointed prior to unfencing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remediation_assay_id: Option<String>,
     /// Standard condition entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<CupelCondition>,
@@ -1123,13 +1150,28 @@ statusStrip:
         assert_eq!(summary.total_divergences, 75);
         assert_eq!(summary.truncated_divergences, 25);
         assert_eq!(
-            summary.divergence_counts_by_kind.get("MissingInShadow"),
+            summary
+                .divergence_counts_by_kind
+                .get(&DivergenceKind::MissingInShadow),
             Some(&38)
         );
         assert_eq!(
-            summary.divergence_counts_by_kind.get("StatusMismatch"),
+            summary
+                .divergence_counts_by_kind
+                .get(&DivergenceKind::StatusMismatch),
             Some(&37)
         );
+        let encoded = serde_json::to_value(&summary).expect("serialize summary");
+        assert_eq!(
+            encoded["divergenceCountsByKind"]["MissingInShadow"],
+            serde_json::json!(38)
+        );
+        assert_eq!(
+            encoded["divergenceCountsByKind"]["StatusMismatch"],
+            serde_json::json!(37)
+        );
+        let roundtrip: AssaySummary = serde_json::from_value(encoded).expect("deserialize summary");
+        assert_eq!(roundtrip, summary);
     }
 
     #[test]
@@ -1167,6 +1209,11 @@ status:
         assert!(schema_json.contains("discoveryHasWildcardRbac"));
         assert!(schema_json.contains("discoveryHasUnversionedCrd"));
         assert!(schema_json.contains("confirmedFieldManagers"));
+        assert!(schema_json.contains("lastRemediationAssayId"));
+        assert!(
+            !schema_json.contains("\"remediating\""),
+            "dead ActiveAssayStatus.remediating must not be published in v1alpha1 CRD schema"
+        );
 
         let default_status = CupelStatus::default();
         let default_val = serde_json::to_value(&default_status).expect("serialize default");
@@ -1176,6 +1223,7 @@ status:
         assert!(!default_obj.contains_key("observedManagersTargetGeneration"));
         assert!(!default_obj.contains_key("discoveryHasWildcardRbac"));
         assert!(!default_obj.contains_key("discoveryHasUnversionedCrd"));
+        assert!(!default_obj.contains_key("lastRemediationAssayId"));
 
         let populated = CupelStatus {
             phase: CupelPhase::Inconclusive,
@@ -1184,6 +1232,7 @@ status:
             observed_managers_target_generation: Some(1),
             discovery_has_wildcard_rbac: true,
             discovery_has_unversioned_crd: true,
+            last_remediation_assay_id: Some("id-1".into()),
             active_assay: Some(ActiveAssayStatus {
                 assay_id: "id-1".into(),
                 run_seq: 1,
@@ -1193,7 +1242,6 @@ status:
                 target_generation: 1,
                 snapshot_digest: "digest".into(),
                 confirmed_field_managers: vec!["manager".into()],
-                remediating: false,
             }),
             last_assay: Some(AssaySummary::new(
                 "id-1",
@@ -1224,8 +1272,70 @@ status:
             encoded["discoveryHasUnversionedCrd"],
             serde_json::json!(true)
         );
+        assert_eq!(encoded["lastRemediationAssayId"], serde_json::json!("id-1"));
         let roundtrip: CupelStatus =
             serde_json::from_value(encoded).expect("deserialize populated");
         assert_eq!(roundtrip, populated);
+    }
+
+    #[test]
+    fn spec_validate_checks_all_gvrs_sandbox_images_and_relative_replay_paths() {
+        let mut spec: CupelSpec = serde_yaml_ng::from_str(
+            r#"
+targetRef:
+  name: op
+sandbox:
+  apiserverImage: "   "
+  kineImage: ""
+discovery:
+  extraInputGvrs:
+    - group: ""
+      version: ""
+      resource: services
+  extraOutputGvrs:
+    - group: ""
+      version: v1
+      resource: ""
+  extraChildSelectors:
+    - gvr:
+        group: ""
+        version: ""
+        resource: configmaps
+  recoveryEvidence:
+    - gvr:
+        group: ""
+        version: v1
+        resource: "  "
+replayExternalStatus:
+  rules:
+    - gvr:
+        group: ""
+        version: v1
+        resource: services
+      statusPaths:
+        - ["status", "loadBalancer"]
+"#,
+        )
+        .expect("deserialize invalid spec");
+        let errs = spec
+            .validate(Some("default"))
+            .expect_err("expected validation errors");
+        let joined = errs.join("\n");
+        assert!(joined.contains("spec.sandbox.apiserverImage"));
+        assert!(joined.contains("spec.sandbox.kineImage"));
+        assert!(joined.contains("spec.discovery.extraInputGvrs[0]"));
+        assert!(joined.contains("spec.discovery.extraOutputGvrs[0]"));
+        assert!(joined.contains("spec.discovery.extraChildSelectors[0].gvr"));
+        assert!(joined.contains("spec.discovery.recoveryEvidence[0].gvr"));
+        assert!(joined.contains("must be relative to `.status`"));
+
+        // Fix all fields and verify validation passes.
+        spec.sandbox = SandboxImages::default();
+        spec.discovery.extra_input_gvrs[0].version = "v1".into();
+        spec.discovery.extra_output_gvrs[0].resource = "services".into();
+        spec.discovery.extra_child_selectors[0].gvr.version = "v1".into();
+        spec.discovery.recovery_evidence[0].gvr.resource = "configmaps".into();
+        spec.replay_external_status.rules[0].status_paths = vec![vec!["loadBalancer".into()]];
+        assert!(spec.validate(Some("default")).is_ok());
     }
 }

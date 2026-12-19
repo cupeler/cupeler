@@ -5,6 +5,7 @@ use cupeler_types::{
     ResourceDivergence, StatusStripRule,
 };
 
+use crate::ownership::StatusOwnership;
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::ClusterSnapshot;
 
@@ -48,10 +49,12 @@ pub enum RemediationStep {
     UnfenceAndRestartTarget,
     /// Bounce target controller pods when prod merely missed an event/create.
     BounceTargetPods,
-    /// Scale target controller to zero and apply pause annotation on write wars.
-    CircuitBreakScaleZero {
+    /// Apply pause annotation and optionally scale target controller to zero on write wars.
+    CircuitBreak {
         /// Annotation placed on the target `Deployment`.
         pause_annotation: String,
+        /// Whether replicas should also be scaled to `0`.
+        allow_scale_zero: bool,
     },
 }
 
@@ -75,28 +78,13 @@ fn preconditions_for(key: &ObjectKey, prod: &ClusterSnapshot) -> ObjectPrecondit
         .unwrap_or_default()
 }
 
-fn matching_strip_rules(key: &ObjectKey, spec: &CupelSpec) -> Vec<StatusStripRule> {
-    let rules: Vec<StatusStripRule> = spec
-        .status_strip
-        .iter()
-        .filter(|rule| rule.gvr == key.gvr)
-        .cloned()
-        .collect();
-    if rules.is_empty() {
-        vec![StatusStripRule::whole_status(key.gvr.clone())]
-    } else {
-        rules
-    }
-}
-
 /// Plans remediation for an oscillation or write war.
 #[must_use]
 pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
-    let executable_steps = if spec.mode == AssayMode::Remediate
-        && spec.remediation.allow_scale_to_zero_circuit_break
-    {
-        vec![RemediationStep::CircuitBreakScaleZero {
+    let executable_steps = if spec.mode == AssayMode::Remediate {
+        vec![RemediationStep::CircuitBreak {
             pause_annotation: spec.remediation.pause_annotation.clone(),
+            allow_scale_zero: spec.remediation.allow_scale_to_zero_circuit_break,
         }]
     } else {
         Vec::new()
@@ -111,12 +99,14 @@ pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
 
 /// Classifies observable divergences and builds an ordered remediation plan.
 ///
-/// Any leftover `.status` mismatch or orphaned child (`MissingInShadow` /
-/// `StatusMismatch` / `SpecMismatch`) produces **FenceTarget -> Scrub ->
-/// UnfenceAndRestartTarget**, ensuring a restarted controller never inherits
-/// dirty cluster state. Objects stripped solely via explicit `managedFields`
-/// (`seed.manager_only_stripped`) are never emitted as `ScrubOrphanedObject`
-/// deletes. Pure `UnexpectedInShadow` drift produces `BounceTargetPods`.
+/// Any concrete leftover `.status` mismatch, deletable orphaned child, or
+/// `SpecMismatch` produces **FenceTarget -> Scrub -> UnfenceAndRestartTarget**,
+/// ensuring a restarted controller never inherits dirty cluster state. Objects
+/// stripped solely via explicit `managedFields` (`seed.manager_only_stripped`)
+/// are never emitted as `ScrubOrphanedObject` deletes (and never trigger a
+/// pointless scale-to-0 fence when no other scrub/spec drift exists). Pure
+/// `UnexpectedInShadow` or missing-in-prod status drift produces
+/// `BounceTargetPods`.
 #[must_use]
 pub fn plan_divergence_remediation(
     divergences: &[ResourceDivergence],
@@ -132,16 +122,72 @@ pub fn plan_divergence_remediation(
         };
     }
 
-    let needs_scrub = divergences.iter().any(|d| {
-        matches!(
-            d.kind,
-            DivergenceKind::MissingInShadow
-                | DivergenceKind::StatusMismatch
-                | DivergenceKind::SpecMismatch
-        )
-    });
+    let mut scrub_steps = Vec::new();
+    let mut has_spec_mismatch = false;
+    let mut has_manager_only_orphan = false;
+    let mut has_missed_event_drift = false;
 
-    if !needs_scrub {
+    for div in divergences {
+        match div.kind {
+            DivergenceKind::MissingInShadow => {
+                if seed.manager_only_stripped.contains(&div.key) {
+                    has_manager_only_orphan = true;
+                } else {
+                    scrub_steps.push(RemediationStep::ScrubOrphanedObject {
+                        key: div.key.clone(),
+                        preconditions: preconditions_for(&div.key, prod),
+                    });
+                }
+            }
+            DivergenceKind::StatusMismatch => {
+                let candidate_rules = if div.mismatched_status_rules.is_empty() {
+                    StatusOwnership::rules_for_spec(spec, &div.key.gvr)
+                } else {
+                    div.mismatched_status_rules.clone()
+                };
+                let scrubbable_rules: Vec<StatusStripRule> = match prod.get(&div.key) {
+                    Some(prod_obj) => candidate_rules
+                        .into_iter()
+                        .filter(|rule| StatusOwnership::rule_present_in_object(prod_obj, rule))
+                        .collect(),
+                    None => candidate_rules,
+                };
+                if scrubbable_rules.is_empty() {
+                    has_missed_event_drift = true;
+                } else {
+                    scrub_steps.push(RemediationStep::ScrubStaleStatus {
+                        key: div.key.clone(),
+                        rules: scrubbable_rules,
+                        preconditions: preconditions_for(&div.key, prod),
+                    });
+                }
+            }
+            DivergenceKind::SpecMismatch => {
+                has_spec_mismatch = true;
+            }
+            DivergenceKind::UnexpectedInShadow => {
+                has_missed_event_drift = true;
+            }
+        }
+    }
+
+    if !scrub_steps.is_empty() || has_spec_mismatch {
+        let mut steps = Vec::new();
+        if spec.mode == AssayMode::Remediate {
+            steps.push(RemediationStep::FenceTarget {
+                pause_annotation: spec.remediation.pause_annotation.clone(),
+            });
+            steps.extend(scrub_steps);
+            steps.push(RemediationStep::UnfenceAndRestartTarget);
+        }
+        return RemediationPlan {
+            drift_class: Some(DriftClass::StaleStateOrOrphanedChildren),
+            recommended_action: RemediationActionKind::FenceScrubRestart,
+            executable_steps: steps,
+        };
+    }
+
+    if has_missed_event_drift {
         let executable_steps = if spec.mode == AssayMode::Remediate {
             vec![RemediationStep::BounceTargetPods]
         } else {
@@ -154,43 +200,13 @@ pub fn plan_divergence_remediation(
         };
     }
 
-    let mut steps = Vec::new();
-    if spec.mode == AssayMode::Remediate {
-        steps.push(RemediationStep::FenceTarget {
-            pause_annotation: spec.remediation.pause_annotation.clone(),
-        });
-        for div in divergences {
-            match div.kind {
-                DivergenceKind::MissingInShadow => {
-                    if !seed.manager_only_stripped.contains(&div.key) {
-                        steps.push(RemediationStep::ScrubOrphanedObject {
-                            key: div.key.clone(),
-                            preconditions: preconditions_for(&div.key, prod),
-                        });
-                    }
-                }
-                DivergenceKind::StatusMismatch => {
-                    let rules = if div.mismatched_status_rules.is_empty() {
-                        matching_strip_rules(&div.key, spec)
-                    } else {
-                        div.mismatched_status_rules.clone()
-                    };
-                    steps.push(RemediationStep::ScrubStaleStatus {
-                        key: div.key.clone(),
-                        rules,
-                        preconditions: preconditions_for(&div.key, prod),
-                    });
-                }
-                DivergenceKind::SpecMismatch | DivergenceKind::UnexpectedInShadow => {}
-            }
-        }
-        steps.push(RemediationStep::UnfenceAndRestartTarget);
-    }
-
+    // Only non-deletable ManagerOnly orphans exist: report without a pointless
+    // zero-scrub fence/unfence outage.
+    debug_assert!(has_manager_only_orphan);
     RemediationPlan {
         drift_class: Some(DriftClass::StaleStateOrOrphanedChildren),
-        recommended_action: RemediationActionKind::FenceScrubRestart,
-        executable_steps: steps,
+        recommended_action: RemediationActionKind::None,
+        executable_steps: Vec::new(),
     }
 }
 
@@ -377,7 +393,8 @@ mod tests {
             json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
                 "kind": "TCPRoute",
-                "metadata": {"name": "r", "namespace": "apps", "uid": "u-route", "resourceVersion": "77"}
+                "metadata": {"name": "r", "namespace": "apps", "uid": "u-route", "resourceVersion": "77"},
+                "status": {"accepted": true}
             }),
         ));
 
@@ -463,9 +480,85 @@ mod tests {
         assert_eq!(cb.recommended_action, RemediationActionKind::CircuitBreak);
         assert_eq!(
             cb.executable_steps,
-            vec![RemediationStep::CircuitBreakScaleZero {
-                pause_annotation: "cupeler.org/paused".into()
+            vec![RemediationStep::CircuitBreak {
+                pause_annotation: "cupeler.org/paused".into(),
+                allow_scale_zero: true,
             }]
         );
+
+        let mut pause_only_spec = spec_with_mode(AssayMode::Remediate);
+        pause_only_spec
+            .remediation
+            .allow_scale_to_zero_circuit_break = false;
+        let pause_cb = plan_oscillation_remediation(&pause_only_spec);
+        assert_eq!(
+            pause_cb.executable_steps,
+            vec![RemediationStep::CircuitBreak {
+                pause_annotation: "cupeler.org/paused".into(),
+                allow_scale_zero: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_in_prod_status_bounces_and_manager_only_orphan_avoids_zero_scrub_fence() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let mut prod = ClusterSnapshot::default();
+        let mut divs = Vec::new();
+        // 11 routes missing `.status` in prod (exceeds default maxScrubOps=10 if wrongly scrubbed).
+        for i in 0..11 {
+            let key = ObjectKey::namespaced(route_gvr.clone(), "apps", format!("r-{i}"));
+            prod.insert(StoredObject::new(
+                key.clone(),
+                json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "TCPRoute",
+                    "metadata": {"name": format!("r-{i}"), "namespace": "apps", "uid": format!("u-{i}")}
+                }),
+            ));
+            divs.push(ResourceDivergence {
+                key,
+                kind: DivergenceKind::StatusMismatch,
+                detail: "missing status in prod".into(),
+                mismatched_status_rules: Vec::new(),
+            });
+        }
+        let plan = plan_divergence_remediation(
+            &divs,
+            &SanitizedSeed::default(),
+            &prod,
+            &spec_with_mode(AssayMode::Remediate),
+        );
+        assert_eq!(
+            plan.drift_class,
+            Some(DriftClass::InMemoryOrMissedEventDrift)
+        );
+        assert_eq!(
+            plan.recommended_action,
+            RemediationActionKind::BounceController
+        );
+        assert_eq!(
+            plan.executable_steps,
+            vec![RemediationStep::BounceTargetPods]
+        );
+
+        // ManagerOnly-only orphan must not emit a pointless zero-scrub [Fence, Unfence].
+        let weak_key = ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", "weak");
+        let mut seed = SanitizedSeed::default();
+        seed.stripped_children.insert(weak_key.clone());
+        seed.manager_only_stripped.insert(weak_key.clone());
+        let weak_plan = plan_divergence_remediation(
+            &[ResourceDivergence {
+                key: weak_key,
+                kind: DivergenceKind::MissingInShadow,
+                detail: "weak orphan".into(),
+                mismatched_status_rules: Vec::new(),
+            }],
+            &seed,
+            &prod,
+            &spec_with_mode(AssayMode::Remediate),
+        );
+        assert_eq!(weak_plan.recommended_action, RemediationActionKind::None);
+        assert!(weak_plan.executable_steps.is_empty());
     }
 }

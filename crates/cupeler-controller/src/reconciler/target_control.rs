@@ -1,0 +1,789 @@
+//! Target workload lock release, fencing, scrubbing, circuit-breaking, and
+//! finalizer cleanup helpers for [`super::reconcile_cupel`].
+
+use cupeler_core::quiescence::QuiescenceVerdict;
+use cupeler_core::remediate::{RemediationStep, plan_oscillation_remediation};
+use cupeler_sandbox::backend::SandboxBackend;
+use cupeler_types::{
+    ActiveTargetLock, AssayMode, AssaySummary, AssayVerdict, CupelPhase, DriftClass,
+    RemediationActionKind, ResourceDivergence, TargetRef,
+};
+
+use super::shadow_assay::teardown_all_sandboxes;
+use super::status::{ReconcileCtx, build_assay_id, next_schedule_deadline, periodic};
+use super::{FINALIZER_NAME, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome};
+use crate::port::{
+    CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION,
+    ClusterPort, FENCE_PLAN_ANNOTATION, FENCED_BY_ANNOTATION, PersistedFencePlan,
+    PersistedScrubAction, PortError, TargetExpectedRevision, TargetWorkloadStatus,
+};
+
+pub(super) fn is_supported_target_ref(target_ref: &TargetRef) -> bool {
+    target_ref.api_version == "apps/v1"
+        && target_ref.kind == "Deployment"
+        && !target_ref.name.trim().is_empty()
+}
+
+pub(super) fn same_target_ref(a: &TargetRef, b: &TargetRef, default_ns: &str) -> bool {
+    a.api_version == b.api_version
+        && a.kind == b.kind
+        && a.name == b.name
+        && a.namespace.as_deref().unwrap_or(default_ns)
+            == b.namespace.as_deref().unwrap_or(default_ns)
+}
+
+pub(super) fn lock_matches_spec(lock: &ActiveTargetLock, ctx: &ReconcileCtx<'_>) -> bool {
+    lock.target_namespace == ctx.target_ns
+        && lock.pause_annotation == ctx.pause_annotation
+        && same_target_ref(&lock.target_ref, &ctx.cupel.spec.target_ref, ctx.target_ns)
+}
+
+pub(super) fn release_target_effects(
+    cluster: &mut impl ClusterPort,
+    owner_tag: &str,
+    target_ns: &str,
+    target_ref: &TargetRef,
+    pause_annotation: &str,
+    restart_token: &str,
+) -> Result<(), PortError> {
+    if !is_supported_target_ref(target_ref) {
+        return Ok(());
+    }
+    match cluster.target_workload_status(target_ns, target_ref) {
+        Ok(st) => {
+            if st.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) == Some(owner_tag) {
+                cluster.unfence_and_restart_target(
+                    target_ns,
+                    target_ref,
+                    pause_annotation,
+                    Some(owner_tag),
+                    restart_token,
+                )?;
+            }
+            if st
+                .annotations
+                .get(CIRCUIT_BROKEN_ANNOTATION)
+                .map(String::as_str)
+                == Some("true")
+                && st
+                    .annotations
+                    .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+                    .map(String::as_str)
+                    == Some(owner_tag)
+            {
+                cluster.clear_circuit_breaker(
+                    target_ns,
+                    target_ref,
+                    pause_annotation,
+                    owner_tag,
+                    restart_token,
+                )?;
+            }
+            Ok(())
+        }
+        Err(PortError::NotFound(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Releases any self-owned fence or circuit-breaker latch on the previously
+/// locked target and (when in-namespace and valid) the currently configured target.
+pub(super) fn release_lock_and_spec_target(
+    ctx: &ReconcileCtx<'_>,
+    restart_token: &str,
+    cluster: &mut impl ClusterPort,
+) -> Result<(), PortError> {
+    if let Some(lock) = ctx.prev_target_lock {
+        release_target_effects(
+            cluster,
+            &ctx.owner_tag,
+            &lock.target_namespace,
+            &lock.target_ref,
+            &lock.pause_annotation,
+            restart_token,
+        )?;
+    }
+    if ctx.target_ns == ctx.ns
+        && !ctx
+            .prev_target_lock
+            .is_some_and(|l| lock_matches_spec(l, ctx))
+    {
+        release_target_effects(
+            cluster,
+            &ctx.owner_tag,
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            ctx.pause_annotation,
+            restart_token,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn finalize_cupel(
+    ctx: &ReconcileCtx<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    let token = format!("delete-{}", ctx.generation);
+    release_lock_and_spec_target(ctx, &token, cluster)?;
+
+    let mut remaining = ctx.cupel.metadata.finalizers.clone().unwrap_or_default();
+    remaining.retain(|f| f != FINALIZER_NAME);
+    cluster.patch_cupel_finalizers(ctx.ns, ctx.name, ctx.rv, remaining)?;
+    Ok(ReconcileOutcome::AwaitChange)
+}
+
+pub(super) struct TargetControlConflict<'a> {
+    pub(super) run_seq: Option<u64>,
+    pub(super) summary: AssaySummary,
+    pub(super) rv: Option<&'a str>,
+    pub(super) has_wildcard_rbac: bool,
+    pub(super) has_unversioned_crd: bool,
+    pub(super) detail: String,
+}
+
+pub(super) fn wait_sibling_target_control(
+    ctx: &ReconcileCtx<'_>,
+    conflict: TargetControlConflict<'_>,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    let mut builder = ctx
+        .status(CupelPhase::WaitingProdQuiescent)
+        .last_assay(Some(conflict.summary))
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .last_remediation_at(None)
+        .wildcard_rbac(conflict.has_wildcard_rbac)
+        .unversioned_crd(conflict.has_unversioned_crd)
+        .ready(
+            "False",
+            "WaitingSiblingTargetControl",
+            format!(
+                "target workload control held concurrently or workload changed ({}); waiting before reassessing",
+                conflict.detail
+            ),
+        );
+    if let Some(run_seq) = conflict.run_seq {
+        builder = builder.run_seq(run_seq);
+    }
+    cluster.update_cupel_status(ctx.ns, ctx.name, conflict.rv, builder.build())?;
+    Ok(ReconcileOutcome::RequeueAfterSecs(
+        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+    ))
+}
+
+pub(super) fn handle_circuit_breaker(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    if target_st
+        .annotations
+        .get(CIRCUIT_BROKEN_ANNOTATION)
+        .map(String::as_str)
+        != Some("true")
+    {
+        return Ok(None);
+    }
+
+    let broken_by = target_st
+        .annotations
+        .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+        .map(String::as_str);
+    let broken_gen = target_st
+        .annotations
+        .get(CIRCUIT_BROKEN_GEN_ANNOTATION)
+        .and_then(|s| s.parse::<i64>().ok());
+
+    let owned_by_self = broken_by == Some(ctx.owner_tag.as_str());
+    let can_rearm = owned_by_self
+        && (ctx.cupel.spec.mode == AssayMode::Audit
+            || broken_gen.is_some_and(|g| ctx.generation > g));
+
+    if can_rearm {
+        cluster.clear_circuit_breaker(
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            ctx.pause_annotation,
+            &ctx.owner_tag,
+            &format!("rearm-g{}", ctx.generation),
+        )?;
+        let status = ctx
+            .status(CupelPhase::WaitingProdQuiescent)
+            .last_remediation_at(Some(ctx.now))
+            .remediation_generation(None)
+            .remediation_attempts(0)
+            .last_remediation_assay_id(None)
+            .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .wildcard_rbac(false)
+            .unversioned_crd(false)
+            .ready(
+                "False",
+                "CircuitBreakerRearmed",
+                "cleared circuit-breaker latch after generation or mode change; waiting for target settle",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+        )));
+    }
+
+    let summary_id = build_assay_id(
+        ctx.cupel,
+        ctx.ns,
+        ctx.name,
+        ctx.generation,
+        ctx.prev_counter,
+    );
+    let summary = ctx.last_assay().unwrap_or_else(|| {
+        AssaySummary::new(
+            summary_id,
+            ctx.generation,
+            AssayVerdict::Oscillating,
+            Some(DriftClass::WriteWarOrHotLoop),
+            Some(RemediationActionKind::CircuitBreak),
+            Vec::new(),
+            Some("target circuit-broken due to write war".into()),
+        )
+    });
+    let ready_msg = if target_st.spec_replicas == 0 {
+        "target scaled to 0 after write war"
+    } else {
+        "target paused with circuit-breaker latch after write war"
+    };
+    let status = ctx
+        .status(CupelPhase::CircuitBroken)
+        .observed_generation(Some(ctx.generation))
+        .last_assay(Some(summary))
+        .target_lock(owned_by_self.then(|| ctx.current_target_lock()))
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .last_remediation_at(None)
+        .ready("False", "CircuitBroken", ready_msg)
+        .build();
+    cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    let outcome = if owned_by_self {
+        ReconcileOutcome::AwaitChange
+    } else {
+        ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1))
+    };
+    Ok(Some(outcome))
+}
+
+/// Persists a durable remediation-attempt receipt (`lastRemediationAssayId`,
+/// `remediationAttempts`, `remediationGeneration`, `lastRemediationAtSecs`) on
+/// `CupelStatus` *before* calling `unfence_and_restart_target`, ensuring a crash
+/// or status write conflict right after unfencing cannot lose attempt accounting
+/// or re-fence the workload a second time.
+fn persist_remediation_receipt(
+    ctx: &ReconcileCtx<'_>,
+    receipt_assay_id: &str,
+    next_attempts: u32,
+    updated_assay: Option<AssaySummary>,
+    cluster: &mut impl ClusterPort,
+) -> Result<(u32, u64, Option<String>), PortError> {
+    let already_accounted = ctx.prev_last_rem_assay_id.as_deref() == Some(receipt_assay_id)
+        && ctx.prev_rem_gen == Some(ctx.generation)
+        && ctx.prev_last_rem_at.is_some();
+    if already_accounted {
+        return Ok((
+            ctx.prev_rem_attempts,
+            ctx.prev_last_rem_at.unwrap_or(ctx.now),
+            ctx.cupel.metadata.resource_version.clone(),
+        ));
+    }
+
+    let mut builder = ctx
+        .status(CupelPhase::Remediating)
+        .target_lock(Some(ctx.current_target_lock()))
+        .last_remediation_at(Some(ctx.now))
+        .remediation_generation(Some(ctx.generation))
+        .remediation_attempts(next_attempts)
+        .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
+        .ready(
+            "False",
+            "RecordingRemediationAttempt",
+            "persisting remediation attempt receipt before unfencing target workload",
+        );
+    if let Some(summary) = updated_assay {
+        builder = builder.last_assay(Some(summary));
+    }
+    let updated = cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, builder.build())?;
+    Ok((next_attempts, ctx.now, updated.metadata.resource_version))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abort_fence_scrub(
+    ctx: &ReconcileCtx<'_>,
+    receipt_assay_id: &str,
+    restart_token: &str,
+    summary_detail: String,
+    ready_msg: String,
+    next_attempts: u32,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    let updated_assay = ctx.last_assay().map(|mut summary| {
+        summary.message = Some(summary_detail);
+        summary
+    });
+    let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
+        ctx,
+        receipt_assay_id,
+        next_attempts,
+        updated_assay.clone(),
+        cluster,
+    )?;
+    cluster.unfence_and_restart_target(
+        ctx.target_ns,
+        &ctx.cupel.spec.target_ref,
+        ctx.pause_annotation,
+        Some(&ctx.owner_tag),
+        restart_token,
+    )?;
+    let deadline = next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+    let status = ctx
+        .status(CupelPhase::Diverged)
+        .observed_generation(Some(ctx.generation))
+        .last_assay(updated_assay)
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .next_assay_at(deadline)
+        .last_remediation_at(Some(accounted_rem_at))
+        .remediation_generation(Some(ctx.generation))
+        .remediation_attempts(accounted_attempts)
+        .last_remediation_assay_id(Some(receipt_assay_id.to_string()))
+        .ready("False", "ScrubAbandoned", ready_msg)
+        .build();
+    cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(periodic(
+        ctx.now,
+        deadline,
+        ctx.cupel.spec.schedule_interval_seconds,
+    ))
+}
+
+pub(super) fn drive_active_fence(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    if target_st
+        .annotations
+        .get(FENCED_BY_ANNOTATION)
+        .map(String::as_str)
+        != Some(ctx.owner_tag.as_str())
+    {
+        return Ok(None);
+    }
+
+    let parsed_plan = target_st
+        .annotations
+        .get(FENCE_PLAN_ANNOTATION)
+        .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok());
+
+    let plan_obsolete = ctx.cupel.spec.mode != AssayMode::Remediate
+        || parsed_plan
+            .as_ref()
+            .and_then(|p| p.generation)
+            .is_some_and(|g| g != ctx.generation);
+    if plan_obsolete {
+        cluster.unfence_and_restart_target(
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            ctx.pause_annotation,
+            Some(&ctx.owner_tag),
+            &format!("cancel-g{}", ctx.generation),
+        )?;
+        let (rem_gen, rem_attempts) = if ctx.prev_rem_gen == Some(ctx.generation) {
+            (Some(ctx.generation), ctx.prev_rem_attempts)
+        } else {
+            (None, 0)
+        };
+        let status = ctx
+            .status(CupelPhase::WaitingProdQuiescent)
+            .target_lock(None)
+            .snapshot_invalidations(0)
+            .observed_field_managers(Vec::new())
+            .last_remediation_at(Some(ctx.now))
+            .remediation_generation(rem_gen)
+            .remediation_attempts(rem_attempts)
+            .ready(
+                "False",
+                "FenceCancelled",
+                "cancelled obsolete fence after Cupel generation or mode change; waiting for target settle",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+            ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+        )));
+    }
+
+    let attempts_for_gen = if ctx.prev_rem_gen == Some(ctx.generation) {
+        ctx.prev_rem_attempts
+    } else {
+        0
+    };
+    let next_attempts = attempts_for_gen.saturating_add(1);
+    let receipt_assay_id = parsed_plan
+        .as_ref()
+        .and_then(|p| p.assay_id.clone())
+        .or_else(|| ctx.last_assay().map(|a| a.assay_id))
+        .unwrap_or_else(|| {
+            build_assay_id(
+                ctx.cupel,
+                ctx.ns,
+                ctx.name,
+                ctx.generation,
+                ctx.prev_counter,
+            )
+        });
+
+    let Some(plan) = parsed_plan else {
+        return abort_fence_scrub(
+            ctx,
+            &receipt_assay_id,
+            &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
+            "aborted scrub plan because cupeler.org/fence-plan annotation was missing or malformed"
+                .into(),
+            "fence-plan annotation missing or malformed; unfenced target without scrubbing and scheduled fresh assessment".into(),
+            next_attempts,
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
+    };
+
+    if !target_st.are_pods_terminated() {
+        let drain_timed_out = plan
+            .fenced_at_secs
+            .is_some_and(|t0| ctx.now.saturating_sub(t0) >= MAX_FENCE_DRAIN_WAIT_SECS);
+        if drain_timed_out {
+            return abort_fence_scrub(
+                ctx,
+                &receipt_assay_id,
+                &format!("drain-timeout-g{}-r{}", ctx.generation, ctx.prev_counter),
+                "aborted scrub plan after pod termination drain timeout".into(),
+                "timed out waiting for fenced target pods to terminate; unfenced target and scheduled fresh assessment".into(),
+                next_attempts,
+                cluster,
+                sandboxes,
+            )
+            .map(Some);
+        }
+        let status = ctx
+            .status(CupelPhase::Remediating)
+            .target_lock(Some(ctx.current_target_lock()))
+            .ready(
+                "False",
+                "WaitingTargetFenceDrain",
+                "waiting for fenced target Deployment pods to terminate",
+            )
+            .build();
+        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+        return Ok(Some(ReconcileOutcome::RequeueAfterSecs(2)));
+    }
+
+    if !plan.scrub_completed {
+        for action in plan.actions {
+            let step_result = match action {
+                PersistedScrubAction::DeleteObject { key, preconditions } => cluster.delete_object(
+                    ctx.target_ns,
+                    &ctx.cupel.spec.target_ref,
+                    &key,
+                    &preconditions,
+                ),
+                PersistedScrubAction::StripStatus {
+                    key,
+                    rules,
+                    preconditions,
+                } => cluster.strip_object_status(
+                    ctx.target_ns,
+                    &ctx.cupel.spec.target_ref,
+                    &key,
+                    &rules,
+                    &preconditions,
+                ),
+            };
+            match step_result {
+                Ok(()) => {}
+                Err(
+                    PortError::Forbidden(msg) | PortError::Conflict(msg) | PortError::Invalid(msg),
+                ) => {
+                    return abort_fence_scrub(
+                        ctx,
+                        &receipt_assay_id,
+                        &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
+                        format!("aborted scrub plan and restored target: {msg}"),
+                        format!(
+                            "scrub aborted ({msg}); unfenced target and scheduled fresh assessment"
+                        ),
+                        next_attempts,
+                        cluster,
+                        sandboxes,
+                    )
+                    .map(Some);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        cluster.mark_target_scrub_completed(
+            ctx.target_ns,
+            &ctx.cupel.spec.target_ref,
+            Some(&ctx.owner_tag),
+        )?;
+    }
+
+    let (accounted_attempts, accounted_rem_at, next_rv) =
+        persist_remediation_receipt(ctx, &receipt_assay_id, next_attempts, None, cluster)?;
+
+    cluster.unfence_and_restart_target(
+        ctx.target_ns,
+        &ctx.cupel.spec.target_ref,
+        ctx.pause_annotation,
+        Some(&ctx.owner_tag),
+        &format!("resume-g{}-r{}", ctx.generation, ctx.prev_counter),
+    )?;
+    let next_status = ctx
+        .status(CupelPhase::Remediating)
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers(Vec::new())
+        .last_remediation_at(Some(accounted_rem_at))
+        .remediation_generation(Some(ctx.generation))
+        .remediation_attempts(accounted_attempts)
+        .last_remediation_assay_id(Some(receipt_assay_id))
+        .ready(
+            "False",
+            "WaitingPostRemediationSettle",
+            "unfenced target workload; waiting for rollout and post-remediation quiet window",
+        )
+        .build();
+    cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), next_status)?;
+    teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+    Ok(Some(ReconcileOutcome::RequeueAfterSecs(
+        ctx.cupel.spec.prod_quiet_period_seconds.max(1),
+    )))
+}
+
+pub(super) fn handle_oscillation(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    verdict: QuiescenceVerdict,
+    has_wildcard_rbac: bool,
+    has_unversioned_crd: bool,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<ReconcileOutcome, PortError> {
+    let assay_id = build_assay_id(
+        ctx.cupel,
+        ctx.ns,
+        ctx.name,
+        ctx.generation,
+        ctx.prev_counter,
+    );
+    match verdict {
+        QuiescenceVerdict::SingleControllerHotLoop {
+            key, rv_changes, ..
+        } => {
+            let deadline =
+                next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+            let msg = format!(
+                "single-controller churn ({rv_changes} writes without generation advance); reporting only"
+            );
+            let summary = AssaySummary::new(
+                assay_id,
+                ctx.generation,
+                AssayVerdict::Oscillating,
+                Some(DriftClass::WriteWarOrHotLoop),
+                Some(RemediationActionKind::None),
+                vec![ResourceDivergence {
+                    key,
+                    kind: cupeler_types::DivergenceKind::StatusMismatch,
+                    detail: format!(
+                        "observed {rv_changes} target writes without generation advance"
+                    ),
+                    mismatched_status_rules: Vec::new(),
+                }],
+                Some(msg.clone()),
+            );
+            let status = ctx
+                .status(CupelPhase::Oscillating)
+                .observed_generation(Some(ctx.generation))
+                .snapshot_invalidations(0)
+                .observed_field_managers(Vec::new())
+                .last_assay(Some(summary))
+                .next_assay_at(deadline)
+                .last_remediation_at(None)
+                .wildcard_rbac(has_wildcard_rbac)
+                .unversioned_crd(has_unversioned_crd)
+                .ready("False", "SingleControllerHotLoop", &msg)
+                .build();
+            cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+            teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+            Ok(periodic(
+                ctx.now,
+                deadline,
+                ctx.cupel.spec.schedule_interval_seconds,
+            ))
+        }
+        QuiescenceVerdict::TwoControllerWriteWar {
+            key, rv_changes, ..
+        } => {
+            let plan = plan_oscillation_remediation(&ctx.cupel.spec);
+            let breaker_step = plan.executable_steps.iter().find_map(|step| match step {
+                RemediationStep::CircuitBreak {
+                    pause_annotation,
+                    allow_scale_zero,
+                } => Some((pause_annotation.as_str(), *allow_scale_zero)),
+                _ => None,
+            });
+
+            if let Some((pause_annotation, allow_scale_zero)) = breaker_step {
+                let summary = AssaySummary::new(
+                    assay_id,
+                    ctx.generation,
+                    AssayVerdict::Oscillating,
+                    plan.drift_class,
+                    Some(plan.recommended_action),
+                    Vec::new(),
+                    Some("target circuit-broken due to multi-controller write war".into()),
+                );
+                let target_lock = ctx.current_target_lock();
+                let mut next_rv = ctx.cupel.metadata.resource_version.clone();
+                if ctx.prev_target_lock != Some(&target_lock)
+                    || ctx.prev_status.map(|s| s.phase) != Some(CupelPhase::Remediating)
+                {
+                    let pre_status = ctx
+                        .status(CupelPhase::Remediating)
+                        .last_assay(Some(summary.clone()))
+                        .target_lock(Some(target_lock.clone()))
+                        .snapshot_invalidations(0)
+                        .observed_field_managers(Vec::new())
+                        .last_remediation_at(None)
+                        .wildcard_rbac(has_wildcard_rbac)
+                        .unversioned_crd(has_unversioned_crd)
+                        .ready(
+                            "False",
+                            "CircuitBreakingTarget",
+                            "persisting target lock before applying circuit-breaker latch",
+                        )
+                        .build();
+                    let updated =
+                        cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, pre_status)?;
+                    next_rv = updated.metadata.resource_version;
+                }
+
+                let expected_rev = TargetExpectedRevision::from_status(target_st);
+                match cluster.circuit_break_target(
+                    ctx.target_ns,
+                    &ctx.cupel.spec.target_ref,
+                    &expected_rev,
+                    pause_annotation,
+                    &ctx.owner_tag,
+                    ctx.generation,
+                    allow_scale_zero,
+                ) {
+                    Ok(()) => {}
+                    Err(PortError::Conflict(msg)) => {
+                        return wait_sibling_target_control(
+                            ctx,
+                            TargetControlConflict {
+                                run_seq: None,
+                                summary,
+                                rv: next_rv.as_deref(),
+                                has_wildcard_rbac,
+                                has_unversioned_crd,
+                                detail: msg,
+                            },
+                            cluster,
+                            sandboxes,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+
+                let ready_msg = if allow_scale_zero {
+                    "target scaled to 0 after write war"
+                } else {
+                    "target paused with circuit-breaker latch after write war (allowScaleToZeroCircuitBreak=false)"
+                };
+                let status = ctx
+                    .status(CupelPhase::CircuitBroken)
+                    .observed_generation(Some(ctx.generation))
+                    .last_assay(Some(summary))
+                    .target_lock(Some(target_lock))
+                    .snapshot_invalidations(0)
+                    .observed_field_managers(Vec::new())
+                    .last_remediation_at(None)
+                    .wildcard_rbac(has_wildcard_rbac)
+                    .unversioned_crd(has_unversioned_crd)
+                    .ready("False", "CircuitBroken", ready_msg)
+                    .build();
+                cluster.update_cupel_status(ctx.ns, ctx.name, next_rv.as_deref(), status)?;
+                Ok(ReconcileOutcome::AwaitChange)
+            } else {
+                let deadline =
+                    next_schedule_deadline(ctx.now, ctx.cupel.spec.schedule_interval_seconds);
+                let summary = AssaySummary::new(
+                    assay_id,
+                    ctx.generation,
+                    AssayVerdict::Oscillating,
+                    plan.drift_class,
+                    Some(plan.recommended_action),
+                    vec![ResourceDivergence {
+                        key,
+                        kind: cupeler_types::DivergenceKind::StatusMismatch,
+                        detail: format!(
+                            "observed {rv_changes} alternating writes without generation advance"
+                        ),
+                        mismatched_status_rules: Vec::new(),
+                    }],
+                    Some("multi-controller write war detected in prod".into()),
+                );
+                let status = ctx
+                    .status(CupelPhase::Oscillating)
+                    .observed_generation(Some(ctx.generation))
+                    .snapshot_invalidations(0)
+                    .observed_field_managers(Vec::new())
+                    .last_assay(Some(summary))
+                    .next_assay_at(deadline)
+                    .last_remediation_at(None)
+                    .wildcard_rbac(has_wildcard_rbac)
+                    .unversioned_crd(has_unversioned_crd)
+                    .ready(
+                        "False",
+                        "Oscillating",
+                        "production multi-controller write war detected",
+                    )
+                    .build();
+                cluster.update_cupel_status(ctx.ns, ctx.name, ctx.rv, status)?;
+                teardown_all_sandboxes(sandboxes, ctx.ns, ctx.name)?;
+                Ok(periodic(
+                    ctx.now,
+                    deadline,
+                    ctx.cupel.spec.schedule_interval_seconds,
+                ))
+            }
+        }
+        QuiescenceVerdict::InsufficientSamples
+        | QuiescenceVerdict::Settling { .. }
+        | QuiescenceVerdict::Quiescent { .. } => unreachable!(),
+    }
+}

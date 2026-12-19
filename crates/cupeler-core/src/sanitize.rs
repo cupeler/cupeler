@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use cupeler_types::{ChildSelector, CupelSpec, ObjectKey, StatusStripKind, StatusStripRule};
 use serde_json::{Map, Value, json};
 
-use crate::canonical::canonicalize_value;
+use crate::canonical::{canonicalize_status, canonicalize_value};
 use crate::discovery::DiscoveredFootprint;
+use crate::hash::DeterministicHasher;
 use crate::ownership::{
-    ChildOwnership, StatusOwnership, classify_child_ownership,
+    ChildOwnership, StatusOwnership, classify_all_children, get_path,
     is_allowed_root_input_comanaged_path, is_namespace_gvr, is_noise_gvr,
     is_protected_identity_path, is_root_input_object, lease_gvr, matches_child_selector,
 };
@@ -38,101 +39,91 @@ pub struct SanitizedSeed {
     pub comanaged_field_paths: BTreeMap<ObjectKey, BTreeSet<Vec<FieldPathSegment>>>,
 }
 
+fn hash_scalar(hasher: &mut DeterministicHasher, val: &ListKeyScalar) {
+    match val {
+        ListKeyScalar::String(s) => {
+            hasher.write_delimited(&[1]);
+            hasher.write_str(s);
+        }
+        ListKeyScalar::Int(n) => {
+            hasher.write_delimited(&[2]);
+            hasher.write_i64(*n);
+        }
+        ListKeyScalar::Uint(n) => {
+            hasher.write_delimited(&[3]);
+            hasher.write_u64(*n);
+        }
+        ListKeyScalar::Bool(b) => {
+            hasher.write_delimited(&[4, u8::from(*b)]);
+        }
+    }
+}
+
+fn hash_key_set(hasher: &mut DeterministicHasher, set: &BTreeSet<ObjectKey>) {
+    hasher.write_usize(set.len());
+    for key in set {
+        hasher.write_object_key(key);
+    }
+}
+
 impl SanitizedSeed {
     /// Computes a deterministic 128-bit digest of the sanitized oracle inputs,
     /// canonicalizing volatile metadata (`resourceVersion`, `managedFields`, and
-    /// condition timestamps) so unrelated status churn does not invalidate an
-    /// active shadow run while real input/spec/data/replay changes do.
+    /// condition timestamps) and replay status while also hashing child
+    /// classification sets (`stripped_children`, `manager_only_stripped`, and
+    /// `recovery_evidence_keys`) so classification shifts invalidate stale runs.
     #[must_use]
     pub fn digest(&self) -> String {
-        const FNV64_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV64_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
-        const FNV64_PRIME: u64 = 0x0100_0000_01b3;
+        let mut hasher = DeterministicHasher::new();
 
-        let mut h1 = FNV64_OFFSET_1;
-        let mut h2 = FNV64_OFFSET_2;
-        let mut feed = |bytes: &[u8]| {
-            for &b in bytes {
-                h1 ^= u64::from(b);
-                h1 = h1.wrapping_mul(FNV64_PRIME);
-                h2 = h2.wrapping_mul(FNV64_PRIME) ^ u64::from(b);
-            }
-            h1 ^= 0xff;
-            h1 = h1.wrapping_mul(FNV64_PRIME);
-            h2 = h2.wrapping_mul(FNV64_PRIME) ^ 0xff;
-        };
-
-        feed(&(self.objects.len() as u64).to_le_bytes());
+        hasher.write_usize(self.objects.len());
         for (key, obj) in &self.objects {
-            feed(key.gvr.group.as_bytes());
-            feed(key.gvr.version.as_bytes());
-            feed(key.gvr.resource.as_bytes());
-            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
-            feed(key.name.as_bytes());
+            hasher.write_object_key(key);
             let canon = canonicalize_value(&obj.raw, false);
-            let encoded = serde_json::to_vec(&canon).unwrap_or_default();
-            feed(&(encoded.len() as u64).to_le_bytes());
-            feed(&encoded);
+            hasher.write_json(&canon);
         }
 
-        feed(&(self.external_status_replay_map.len() as u64).to_le_bytes());
+        hasher.write_usize(self.external_status_replay_map.len());
         for (key, status) in &self.external_status_replay_map {
-            feed(key.gvr.group.as_bytes());
-            feed(key.gvr.version.as_bytes());
-            feed(key.gvr.resource.as_bytes());
-            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
-            feed(key.name.as_bytes());
-            let encoded = serde_json::to_vec(status).unwrap_or_default();
-            feed(&(encoded.len() as u64).to_le_bytes());
-            feed(&encoded);
+            hasher.write_object_key(key);
+            let canon = canonicalize_status(status, &[]);
+            hasher.write_json(&canon);
         }
 
-        feed(&(self.comanaged_field_paths.len() as u64).to_le_bytes());
+        hash_key_set(&mut hasher, &self.stripped_children);
+        hash_key_set(&mut hasher, &self.manager_only_stripped);
+        hash_key_set(&mut hasher, &self.recovery_evidence_keys);
+
+        hasher.write_usize(self.comanaged_field_paths.len());
         for (key, paths) in &self.comanaged_field_paths {
-            feed(key.gvr.group.as_bytes());
-            feed(key.gvr.version.as_bytes());
-            feed(key.gvr.resource.as_bytes());
-            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
-            feed(key.name.as_bytes());
-            feed(&(paths.len() as u64).to_le_bytes());
+            hasher.write_object_key(key);
+            hasher.write_usize(paths.len());
             for path in paths {
-                feed(&(path.len() as u64).to_le_bytes());
+                hasher.write_usize(path.len());
                 for seg in path {
                     match seg {
                         FieldPathSegment::Field(name) => {
-                            feed(&[1]);
-                            feed(name.as_bytes());
+                            hasher.write_delimited(&[1]);
+                            hasher.write_str(name);
                         }
                         FieldPathSegment::ListKey(keys) => {
-                            feed(&[2]);
-                            feed(&(keys.len() as u64).to_le_bytes());
+                            hasher.write_delimited(&[2]);
+                            hasher.write_usize(keys.len());
                             for (k, val) in keys {
-                                feed(k.as_bytes());
-                                match val {
-                                    ListKeyScalar::String(s) => {
-                                        feed(&[1]);
-                                        feed(s.as_bytes());
-                                    }
-                                    ListKeyScalar::Int(n) => {
-                                        feed(&[2]);
-                                        feed(&n.to_le_bytes());
-                                    }
-                                    ListKeyScalar::Uint(n) => {
-                                        feed(&[3]);
-                                        feed(&n.to_le_bytes());
-                                    }
-                                    ListKeyScalar::Bool(b) => {
-                                        feed(&[4, u8::from(*b)]);
-                                    }
-                                }
+                                hasher.write_str(k);
+                                hash_scalar(&mut hasher, val);
                             }
+                        }
+                        FieldPathSegment::SetValue(val) => {
+                            hasher.write_delimited(&[3]);
+                            hash_scalar(&mut hasher, val);
                         }
                     }
                 }
             }
         }
 
-        format!("{h1:016x}{h2:016x}")
+        hasher.finish_hex()
     }
 }
 
@@ -140,6 +131,7 @@ fn collect_input_uid_sets(
     prod: &ClusterSnapshot,
     footprint: &DiscoveredFootprint,
     extra_selectors: &[ChildSelector],
+    recovery_evidence: &[ChildSelector],
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let all_input_uids: BTreeSet<String> = prod
         .objects
@@ -150,15 +142,12 @@ fn collect_input_uid_sets(
 
     let mut root_uids = BTreeSet::new();
     for obj in prod.objects.values() {
-        if !footprint.allows_input(&obj.key) || matches_child_selector(obj, extra_selectors) {
+        if matches_child_selector(obj, recovery_evidence) {
             continue;
         }
-        let is_provisioned_subchild = footprint.allows_create(&obj.key)
-            && obj
-                .owner_references()
-                .iter()
-                .any(|r| r.controller && all_input_uids.contains(&r.uid));
-        if !is_provisioned_subchild && let Some(uid) = obj.uid() {
+        if is_root_input_object(obj, &all_input_uids, footprint, extra_selectors)
+            && let Some(uid) = obj.uid()
+        {
             root_uids.insert(uid.to_string());
         }
     }
@@ -185,10 +174,26 @@ fn is_target_lease(obj: &StoredObject, footprint: &DiscoveredFootprint, target_n
     {
         return true;
     }
-    footprint
+    if footprint
         .target_managers
         .iter()
         .any(|m| obj.key.name == *m || obj.key.name.starts_with(&format!("{m}-")))
+    {
+        return true;
+    }
+    if let Some(holder) = obj
+        .raw
+        .pointer("/spec/holderIdentity")
+        .and_then(Value::as_str)
+        && footprint.target_managers.iter().any(|m| {
+            holder == m
+                || holder.starts_with(&format!("{m}-"))
+                || holder.starts_with(&format!("{m}_"))
+        })
+    {
+        return true;
+    }
+    false
 }
 
 fn build_recovery_evidence_shell(obj: &StoredObject) -> StoredObject {
@@ -221,14 +226,6 @@ fn build_recovery_evidence_shell(obj: &StoredObject) -> StoredObject {
     StoredObject::new(obj.key.clone(), shell)
 }
 
-fn extract_status_path(status: &Value, path: &[String]) -> Option<Value> {
-    let mut cur = status;
-    for seg in path {
-        cur = cur.get(seg.as_str())?;
-    }
-    Some(cur.clone())
-}
-
 fn insert_status_path(dest: &mut Map<String, Value>, path: &[String], val: Value) {
     if path.is_empty() {
         return;
@@ -245,20 +242,42 @@ fn insert_status_path(dest: &mut Map<String, Value>, path: &[String], val: Value
     }
 }
 
-fn capture_external_status(prod: &ClusterSnapshot, spec: &CupelSpec) -> BTreeMap<ObjectKey, Value> {
+fn capture_external_status(
+    prod: &ClusterSnapshot,
+    spec: &CupelSpec,
+    status_ownership: &StatusOwnership,
+    footprint: &DiscoveredFootprint,
+) -> BTreeMap<ObjectKey, Value> {
     let mut replay = BTreeMap::new();
     if !spec.replay_external_status.enabled {
         return replay;
     }
     for (key, obj) in &prod.objects {
-        let Some(status) = obj.raw.get("status") else {
+        let Some(raw_status) = obj.raw.get("status") else {
+            continue;
+        };
+        let matching_rules: Vec<_> = spec
+            .replay_external_status
+            .rules
+            .iter()
+            .filter(|rule| rule.gvr == key.gvr)
+            .collect();
+        if matching_rules.is_empty() {
+            continue;
+        }
+        // Exclude any controller-owned status (including RBAC-discovered whole-status
+        // or shared-slice rules) so replay never feeds the target's own production
+        // status back into the scratch sandbox as external input.
+        let mut status_holder = json!({ "status": raw_status.clone() });
+        if footprint.allows_status_output(key) {
+            status_ownership.strip_status(&mut status_holder, &key.gvr);
+            prune_empty_status(&mut status_holder);
+        }
+        let Some(status) = status_holder.get("status") else {
             continue;
         };
         let mut captured = Map::new();
-        for rule in &spec.replay_external_status.rules {
-            if rule.gvr != key.gvr {
-                continue;
-            }
+        for rule in matching_rules {
             if rule.status_paths.is_empty() {
                 if let Some(m) = status.as_object() {
                     for (k, v) in m {
@@ -267,8 +286,8 @@ fn capture_external_status(prod: &ClusterSnapshot, spec: &CupelSpec) -> BTreeMap
                 }
             } else {
                 for path in &rule.status_paths {
-                    if let Some(fragment) = extract_status_path(status, path) {
-                        insert_status_path(&mut captured, path, fragment);
+                    if let Some(fragment) = get_path(status, path) {
+                        insert_status_path(&mut captured, path, fragment.clone());
                     }
                 }
             }
@@ -405,6 +424,14 @@ fn remove_owned_field_path(
                 }
                 arr.retain(|item| !item.as_object().is_some_and(Map::is_empty));
             }
+            FieldPathSegment::SetValue(scalar) => {
+                let Some(arr) = v.as_array_mut() else {
+                    return;
+                };
+                if rest.is_empty() {
+                    arr.retain(|item| !scalar.matches_json(item));
+                }
+            }
         }
     }
 
@@ -418,6 +445,13 @@ fn remove_owned_field_path(
             {
                 meta.remove(field);
             }
+        }
+        if meta
+            .get("finalizers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            meta.remove("finalizers");
         }
     }
 }
@@ -497,11 +531,24 @@ pub fn sanitize_snapshot(
     spec: &CupelSpec,
     target_namespace: &str,
 ) -> SanitizedSeed {
-    let external_status_replay_map = capture_external_status(prod, spec);
-    let (all_input_uids, root_input_uids) =
-        collect_input_uid_sets(prod, footprint, &spec.discovery.extra_child_selectors);
-    let all_live_uids = collect_all_live_uids(prod);
     let status_ownership = StatusOwnership::new(spec, footprint);
+    let external_status_replay_map =
+        capture_external_status(prod, spec, &status_ownership, footprint);
+    let (all_input_uids, root_input_uids) = collect_input_uid_sets(
+        prod,
+        footprint,
+        &spec.discovery.extra_child_selectors,
+        &spec.discovery.recovery_evidence,
+    );
+    let all_live_uids = collect_all_live_uids(prod);
+    let child_classifications = classify_all_children(
+        prod,
+        &root_input_uids,
+        &all_live_uids,
+        footprint,
+        &spec.discovery.extra_child_selectors,
+        &spec.discovery.recovery_evidence,
+    );
 
     let mut seed = SanitizedSeed {
         external_status_replay_map,
@@ -515,17 +562,15 @@ pub fn sanitize_snapshot(
             seed.stripped_children.insert(key.clone());
             continue;
         }
+        if is_noise_gvr(&key.gvr) {
+            continue;
+        }
 
         let is_ns = is_namespace_gvr(&key.gvr);
         let is_recovery = !is_ns && matches_child_selector(obj, &spec.discovery.recovery_evidence);
         let is_extra_child =
             !is_ns && matches_child_selector(obj, &spec.discovery.extra_child_selectors);
-        if !is_ns
-            && !is_recovery
-            && !is_extra_child
-            && !is_noise_gvr(&key.gvr)
-            && !footprint.allows_any(key)
-        {
+        if !is_ns && !is_recovery && !is_extra_child && !footprint.allows_any(key) {
             continue;
         }
 
@@ -536,13 +581,11 @@ pub fn sanitize_snapshot(
             continue;
         }
 
-        match classify_child_ownership(
-            obj,
-            &root_input_uids,
-            &all_live_uids,
-            footprint,
-            &spec.discovery.extra_child_selectors,
-        ) {
+        match child_classifications
+            .get(key)
+            .copied()
+            .unwrap_or(ChildOwnership::None)
+        {
             ChildOwnership::Strong => {
                 seed.stripped_children.insert(key.clone());
                 continue;
@@ -604,8 +647,7 @@ pub fn sanitize_snapshot(
                 prune_managed_fields_for_target(&mut clean.raw, footprint, is_root_input);
             }
         }
-        if footprint.allows_status_output(key) || spec.status_strip.iter().any(|r| r.gvr == key.gvr)
-        {
+        if footprint.allows_status_output(key) {
             status_ownership.strip_status(&mut clean.raw, &key.gvr);
             prune_empty_status(&mut clean.raw);
             if clean.raw.get("status").is_none() {
@@ -1801,8 +1843,14 @@ mod tests {
         );
         assert_eq!(
             clean_pod.raw.pointer("/metadata/finalizers"),
-            Some(&json!(["kubernetes", "op.io/fin"]))
+            Some(&json!(["kubernetes"]))
         );
+        assert!(seed.comanaged_field_paths[&pod_key].contains(&vec![
+            FieldPathSegment::field("metadata"),
+            FieldPathSegment::field("finalizers"),
+            FieldPathSegment::SetValue(ListKeyScalar::String("op.io/fin".into())),
+        ]));
+        assert!(FieldPathSegment::parse_fields_v1_key("i:0").is_none());
     }
 
     #[test]
@@ -1844,5 +1892,253 @@ mod tests {
         let mut deeper = sidecar_image.clone();
         deeper.push(FieldPathSegment::field("nested"));
         assert!(!has_path_with_prefix(&set, &deeper));
+    }
+
+    #[test]
+    fn external_status_replay_excludes_target_owned_status_and_preserves_external_slice_entries() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let widget_gvr = GvrSelector::new("example.io", "v1", "widgets");
+        let route_key = ObjectKey::namespaced(route_gvr.clone(), "apps", "r1");
+        let widget_key = ObjectKey::namespaced(widget_gvr.clone(), "apps", "w1");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            route_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "r1", "namespace": "apps", "uid": "r-1", "generation": 1},
+                "status": {
+                    "parents": [
+                        {"controllerName": "minkgw.io/gw", "accepted": true},
+                        {"controllerName": "other.io/gw", "accepted": true}
+                    ]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            widget_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w-1", "generation": 1},
+                "status": {"phase": "Ready"}
+            }),
+        ));
+
+        let mut spec = test_spec();
+        spec.replay_external_status.rules = vec![
+            ExternalStatusRule {
+                gvr: route_gvr.clone(),
+                status_paths: vec![vec!["parents".into()]],
+            },
+            ExternalStatusRule {
+                gvr: widget_gvr.clone(),
+                status_paths: Vec::new(),
+            },
+        ];
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([route_gvr.clone(), widget_gvr.clone()]),
+            status_output_gvrs: BTreeSet::from([route_gvr, widget_gvr]),
+            ..DiscoveredFootprint::default()
+        };
+
+        let seed = sanitize_snapshot(&prod, &footprint, &spec, "minkgw-system");
+        // WholeStatus RBAC-discovered widget must NOT replay target's own status.
+        assert!(!seed.external_status_replay_map.contains_key(&widget_key));
+        // SharedSliceByField route preserves only the external controller's entry.
+        assert_eq!(
+            seed.external_status_replay_map.get(&route_key),
+            Some(&json!({
+                "parents": [{"controllerName": "other.io/gw", "accepted": true}]
+            }))
+        );
+
+        // If shadow writes nothing (only replayed external status exists), diff reports StatusMismatch.
+        let mut shadow = ClusterSnapshot::default();
+        let mut replayed_route = seed.objects[&route_key].clone();
+        replayed_route.raw["status"] = seed.external_status_replay_map[&route_key].clone();
+        shadow.insert(replayed_route);
+        shadow.insert(seed.objects[&widget_key].clone());
+
+        let divs = crate::diff::diff_observables(&prod, &shadow, &seed, &footprint, &spec);
+        assert!(divs.iter().any(|d| {
+            d.key == route_key && d.kind == cupeler_types::DivergenceKind::StatusMismatch
+        }));
+        assert!(divs.iter().any(|d| {
+            d.key == widget_key && d.kind == cupeler_types::DivergenceKind::StatusMismatch
+        }));
+    }
+
+    #[test]
+    fn noise_events_and_leases_are_dropped_and_holder_identity_matches_hashed_kubebuilder_lease() {
+        let ev_gvr = GvrSelector::core("v1", "events");
+        let lease = lease_gvr();
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+
+        let ev_key = ObjectKey::namespaced(ev_gvr, "apps", "ev-1");
+        let target_lease_key =
+            ObjectKey::namespaced(lease.clone(), "minkgw-system", "8f3a1b2c.example.io");
+        let foreign_lease_key = ObjectKey::namespaced(lease, "minkgw-system", "other-controller");
+        let cm_key = ObjectKey::namespaced(cm_gvr.clone(), "apps", "cfg");
+
+        let mut prod1 = ClusterSnapshot::default();
+        prod1.insert(StoredObject::new(
+            cm_key.clone(),
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cfg", "namespace": "apps", "uid": "cm-1"}}),
+        ));
+        prod1.insert(StoredObject::new(
+            ev_key,
+            json!({"apiVersion": "v1", "kind": "Event", "metadata": {"name": "ev-1", "namespace": "apps"}}),
+        ));
+        prod1.insert(StoredObject::new(
+            target_lease_key.clone(),
+            json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": "8f3a1b2c.example.io", "namespace": "minkgw-system", "managedFields": [{"manager": "manager"}]},
+                "spec": {"holderIdentity": "minkgw-controller-7d8f9-abcde_1234", "renewTime": "2026-01-01T00:00:00Z"}
+            }),
+        ));
+        prod1.insert(StoredObject::new(
+            foreign_lease_key.clone(),
+            json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": "other-controller", "namespace": "minkgw-system"},
+                "spec": {"holderIdentity": "other-pod_999", "renewTime": "2026-01-01T00:00:00Z"}
+            }),
+        ));
+
+        let mut prod2 = prod1.clone();
+        prod2
+            .objects
+            .get_mut(&foreign_lease_key)
+            .expect("lease")
+            .raw["spec"]["renewTime"] = json!("2026-01-01T00:00:02Z");
+
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([cm_gvr]),
+            target_managers: BTreeSet::from(["minkgw-controller".into()]),
+            ..DiscoveredFootprint::default()
+        };
+        let spec = test_spec();
+
+        let seed1 = sanitize_snapshot(&prod1, &footprint, &spec, "minkgw-system");
+        let seed2 = sanitize_snapshot(&prod2, &footprint, &spec, "minkgw-system");
+        assert!(seed1.stripped_children.contains(&target_lease_key));
+        assert!(!seed1.objects.contains_key(&target_lease_key));
+        assert!(!seed1.objects.contains_key(&foreign_lease_key));
+        assert_eq!(seed1.objects.len(), 1);
+        assert!(seed1.objects.contains_key(&cm_key));
+        assert_eq!(seed1.digest(), seed2.digest());
+    }
+
+    #[test]
+    fn statefulset_pvc_is_preserved_and_multihop_operator_children_strip_transitively() {
+        let sts_gvr = GvrSelector::new("apps", "v1", "statefulsets");
+        let pvc_gvr = GvrSelector::core("v1", "persistentvolumeclaims");
+        let cr_gvr = GvrSelector::new("example.io", "v1", "apps");
+        let child1_gvr = GvrSelector::new("example.io", "v1", "backends");
+        let child2_gvr = GvrSelector::core("v1", "services");
+
+        let sts_key = ObjectKey::namespaced(sts_gvr.clone(), "apps", "db");
+        let pvc_key = ObjectKey::namespaced(pvc_gvr.clone(), "apps", "data-db-0");
+        let cr_key = ObjectKey::namespaced(cr_gvr.clone(), "apps", "my-app");
+        let child1_key = ObjectKey::namespaced(child1_gvr.clone(), "apps", "my-app-backend");
+        let child2_key = ObjectKey::namespaced(child2_gvr.clone(), "apps", "my-app-svc");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            sts_key.clone(),
+            json!({"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "db", "namespace": "apps", "uid": "sts-1"}}),
+        ));
+        prod.insert(StoredObject::new(
+            pvc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": "data-db-0",
+                    "namespace": "apps",
+                    "uid": "pvc-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "uid": "sts-1", "controller": true}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            cr_key.clone(),
+            json!({"apiVersion": "example.io/v1", "kind": "App", "metadata": {"name": "my-app", "namespace": "apps", "uid": "cr-1"}}),
+        ));
+        prod.insert(StoredObject::new(
+            child1_key.clone(),
+            json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Backend",
+                "metadata": {
+                    "name": "my-app-backend",
+                    "namespace": "apps",
+                    "uid": "child1-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "App", "name": "my-app", "uid": "cr-1", "controller": true}]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            child2_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "my-app-svc",
+                    "namespace": "apps",
+                    "uid": "child2-1",
+                    "ownerReferences": [{"apiVersion": "example.io/v1", "kind": "Backend", "name": "my-app-backend", "uid": "child1-1", "controller": true}]
+                }
+            }),
+        ));
+
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([sts_gvr, cr_gvr, child1_gvr.clone()]),
+            output_gvrs: BTreeSet::from([pvc_gvr, child1_gvr, child2_gvr]),
+            ..DiscoveredFootprint::default()
+        };
+        let mut spec = test_spec();
+        spec.status_strip.clear();
+        spec.discovery.extra_child_selectors.clear();
+        spec.discovery.recovery_evidence.clear();
+
+        let seed = sanitize_snapshot(&prod, &footprint, &spec, "apps");
+        // Built-in StatefulSet -> PVC edge must survive sanitization (never deleted in prod).
+        assert!(seed.objects.contains_key(&pvc_key));
+        assert!(!seed.stripped_children.contains(&pvc_key));
+        // Multi-hop RootCR -> Child1 -> Child2 must strip BOTH Child1 and Child2 transitively.
+        assert!(seed.stripped_children.contains(&child1_key));
+        assert!(seed.stripped_children.contains(&child2_key));
+        assert!(!seed.objects.contains_key(&child2_key));
+        assert!(seed.objects.contains_key(&cr_key));
+    }
+
+    #[test]
+    fn seed_digest_canonicalizes_replay_status_and_tracks_child_classification_sets() {
+        let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "s1");
+        let mut seed_a = SanitizedSeed::default();
+        seed_a.external_status_replay_map.insert(
+            svc_key.clone(),
+            json!({"conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-01-01T00:00:00Z"}]}),
+        );
+        let mut seed_b = SanitizedSeed::default();
+        seed_b.external_status_replay_map.insert(
+            svc_key.clone(),
+            json!({"conditions": [{"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-12-18T00:00:00Z"}]}),
+        );
+        assert_eq!(seed_a.digest(), seed_b.digest());
+
+        let mut seed_c = seed_a.clone();
+        seed_c.stripped_children.insert(svc_key.clone());
+        assert_ne!(seed_a.digest(), seed_c.digest());
+
+        let mut seed_d = seed_c.clone();
+        seed_d.manager_only_stripped.insert(svc_key);
+        assert_ne!(seed_c.digest(), seed_d.digest());
     }
 }

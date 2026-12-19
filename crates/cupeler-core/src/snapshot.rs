@@ -47,14 +47,16 @@ impl ListKeyScalar {
     }
 }
 
-/// Segment in a `FieldsV1` object path supporting map/struct fields (`f:`)
-/// and associative keyed list elements (`k:{...}`).
+/// Segment in a `FieldsV1` object path supporting map/struct fields (`f:`),
+/// associative keyed list elements (`k:{...}`), and atomic set values (`v:...`).
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldPathSegment {
     /// Map or struct field (`f:<name>`).
     Field(String),
     /// Associative list item selector (`k:{"name":"sidecar"}`).
     ListKey(BTreeMap<String, ListKeyScalar>),
+    /// Set-list scalar value selector (`v:"op.io/fin"`), used for example by `metadata.finalizers`.
+    SetValue(ListKeyScalar),
 }
 
 impl FieldPathSegment {
@@ -69,14 +71,14 @@ impl FieldPathSegment {
     pub fn as_field(&self) -> Option<&str> {
         match self {
             Self::Field(name) => Some(name.as_str()),
-            Self::ListKey(_) => None,
+            Self::ListKey(_) | Self::SetValue(_) => None,
         }
     }
 
-    /// Parses a Kubernetes `FieldsV1` selector key (`f:...` or `k:{...}`).
+    /// Parses a Kubernetes `FieldsV1` selector key (`f:...`, `k:{...}`, or `v:...`).
     ///
-    /// Unsupported selectors (such as `v:...` set-values or `i:...` positional
-    /// indices) return `None` so callers never widen ownership to an entire list.
+    /// Unsupported positional selectors (`i:...`) return `None` so callers never
+    /// widen ownership to an entire list.
     #[must_use]
     pub fn parse_fields_v1_key(key: &str) -> Option<Self> {
         if let Some(field) = key.strip_prefix("f:") {
@@ -93,6 +95,11 @@ impl FieldPathSegment {
                 keys.insert(k, scalar);
             }
             return Some(Self::ListKey(keys));
+        }
+        if let Some(raw_json) = key.strip_prefix("v:") {
+            let val: Value = serde_json::from_str(raw_json).ok()?;
+            let scalar = ListKeyScalar::from_json(&val)?;
+            return Some(Self::SetValue(scalar));
         }
         None
     }
@@ -269,7 +276,37 @@ impl StoredObject {
             let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
                 continue;
             };
-            collect_fields_v1("", fields, mgr, &mut out);
+            collect_fields_v1("", fields, mgr, &mut |path, owner| {
+                out.insert(path, owner.to_string());
+            });
+        }
+        out
+    }
+
+    /// Extracts a `fieldsV1` path -> set of all managers map from
+    /// `metadata.managedFields` so co-owned SSA fields retain every owner.
+    #[must_use]
+    pub fn managed_field_path_all_owners(
+        &self,
+    ) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut out: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        let Some(entries) = self
+            .raw
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for entry in entries {
+            let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(fields) = entry.get("fieldsV1").and_then(Value::as_object) else {
+                continue;
+            };
+            collect_fields_v1("", fields, mgr, &mut |path, owner| {
+                out.entry(path).or_default().insert(owner.to_string());
+            });
         }
         out
     }
@@ -354,7 +391,7 @@ fn collect_fields_v1(
     prefix: &str,
     map: &serde_json::Map<String, Value>,
     mgr: &str,
-    out: &mut BTreeMap<String, String>,
+    record: &mut impl FnMut(String, &str),
 ) {
     for (k, v) in map {
         if k == "." {
@@ -365,12 +402,15 @@ fn collect_fields_v1(
         } else {
             format!("{prefix}.{k}")
         };
-        if let Some(sub) = v.as_object()
-            && !sub.is_empty()
-        {
-            collect_fields_v1(&path, sub, mgr, out);
+        let has_child_selectors = v
+            .as_object()
+            .is_some_and(|sub| sub.keys().any(|ck| ck != "."));
+        if has_child_selectors {
+            if let Some(sub) = v.as_object() {
+                collect_fields_v1(&path, sub, mgr, record);
+            }
         } else {
-            out.insert(path, mgr.to_string());
+            record(path, mgr);
         }
     }
 }
@@ -450,37 +490,14 @@ impl ClusterSnapshot {
     /// status) produces a distinct 32-character hex digest.
     #[must_use]
     pub fn digest(&self) -> String {
-        const FNV64_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV64_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
-        const FNV64_PRIME: u64 = 0x0100_0000_01b3;
-
-        let mut h1 = FNV64_OFFSET_1;
-        let mut h2 = FNV64_OFFSET_2;
-        let mut feed = |bytes: &[u8]| {
-            for &b in bytes {
-                h1 ^= u64::from(b);
-                h1 = h1.wrapping_mul(FNV64_PRIME);
-                h2 = h2.wrapping_mul(FNV64_PRIME) ^ u64::from(b);
-            }
-            h1 ^= 0xff;
-            h1 = h1.wrapping_mul(FNV64_PRIME);
-            h2 = h2.wrapping_mul(FNV64_PRIME) ^ 0xff;
-        };
-
-        feed(&(self.objects.len() as u64).to_le_bytes());
+        let mut hasher = crate::hash::DeterministicHasher::new();
+        hasher.write_usize(self.objects.len());
         for (key, obj) in &self.objects {
-            feed(key.gvr.group.as_bytes());
-            feed(key.gvr.version.as_bytes());
-            feed(key.gvr.resource.as_bytes());
-            feed(key.namespace.as_deref().unwrap_or("").as_bytes());
-            feed(key.name.as_bytes());
-            feed(obj.resource_version().unwrap_or("").as_bytes());
-            let encoded = serde_json::to_vec(&obj.raw).unwrap_or_default();
-            feed(&(encoded.len() as u64).to_le_bytes());
-            feed(&encoded);
+            hasher.write_object_key(key);
+            hasher.write_str(obj.resource_version().unwrap_or(""));
+            hasher.write_json(&obj.raw);
         }
-
-        format!("{h1:016x}{h2:016x}")
+        hasher.finish_hex()
     }
 }
 

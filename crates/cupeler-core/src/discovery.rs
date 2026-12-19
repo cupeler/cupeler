@@ -101,6 +101,36 @@ impl ControllerTargetInfo {
         self.granted_scope_for_gvr(gvr, required_any_verb, subresource)
             .is_some_and(|sc| sc.allows_namespace(object_ns))
     }
+
+    /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
+    /// deleting `key`.
+    #[must_use]
+    pub fn can_delete_object(&self, key: &cupeler_types::ObjectKey) -> bool {
+        self.allows_gvr(
+            &key.gvr,
+            key.namespace.as_deref(),
+            &["delete", "deletecollection"],
+            None,
+        )
+    }
+
+    /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
+    /// updating/patching the `/status` subresource (or main resource when no
+    /// `/status` subresource is enabled) of `key`.
+    #[must_use]
+    pub fn can_strip_status(&self, key: &cupeler_types::ObjectKey) -> bool {
+        self.allows_gvr(
+            &key.gvr,
+            key.namespace.as_deref(),
+            &["update", "patch"],
+            Some("status"),
+        ) || self.allows_gvr(
+            &key.gvr,
+            key.namespace.as_deref(),
+            &["update", "patch"],
+            None,
+        )
+    }
 }
 
 /// Validates that any explicit discovery selectors/GVRs in `spec` stay within
@@ -114,6 +144,7 @@ pub fn validate_discovery_rbac(
     let read_verbs = ["get", "list", "watch"];
     let write_verbs = ["create", "update", "patch", "delete", "deletecollection"];
     let delete_verbs = ["delete", "deletecollection"];
+    let status_write_verbs = ["update", "patch"];
 
     for gvr in &spec.discovery.extra_input_gvrs {
         if is_non_listable(target, &gvr.group, &gvr.resource) {
@@ -190,6 +221,37 @@ pub fn validate_discovery_rbac(
             errors.push(format!(
                 "target ServiceAccount is not authorized to read recoveryEvidence `{}` in scope {:?}",
                 sel.gvr, sel.namespace
+            ));
+        }
+    }
+
+    for rule in &spec.status_strip {
+        if is_non_listable(target, &rule.gvr.group, &rule.gvr.resource) {
+            errors.push(format!(
+                "statusStrip `{}` is non-listable and cannot be snapshotted",
+                rule.gvr
+            ));
+            continue;
+        }
+        if target
+            .granted_scope_for_gvr(&rule.gvr, &read_verbs, None)
+            .is_none()
+        {
+            errors.push(format!(
+                "target ServiceAccount is not authorized to read statusStrip `{}`",
+                rule.gvr
+            ));
+        }
+        let has_status_write = target
+            .granted_scope_for_gvr(&rule.gvr, &status_write_verbs, Some("status"))
+            .is_some()
+            || target
+                .granted_scope_for_gvr(&rule.gvr, &status_write_verbs, None)
+                .is_some();
+        if !has_status_write {
+            errors.push(format!(
+                "target ServiceAccount is not authorized to write statusStrip `{}/status`",
+                rule.gvr
             ));
         }
     }
@@ -472,32 +534,54 @@ impl DiscoveredFootprint {
     }
 }
 
-fn builtin_group_default_version(group: &str) -> Option<&'static str> {
-    match group {
-        ""
-        | "admissionregistration.k8s.io"
-        | "apiextensions.k8s.io"
-        | "apiregistration.k8s.io"
-        | "apps"
-        | "authentication.k8s.io"
-        | "authorization.k8s.io"
-        | "autoscaling"
-        | "batch"
-        | "certificates.k8s.io"
-        | "coordination.k8s.io"
-        | "discovery.k8s.io"
-        | "events.k8s.io"
-        | "flowcontrol.apiserver.k8s.io"
-        | "networking.k8s.io"
-        | "node.k8s.io"
-        | "policy"
-        | "rbac.authorization.k8s.io"
-        | "scheduling.k8s.io"
-        | "storage.k8s.io" => Some("v1"),
-        "resource.k8s.io" => Some("v1beta1"),
-        "internal.apiserver.k8s.io" | "storagemigration.k8s.io" => Some("v1alpha1"),
-        _ => None,
-    }
+/// Canonical built-in Kubernetes API groups paired with `(default_version, omit_group_prefix_in_storage)`.
+///
+/// Shared by RBAC discovery and the `kine` storage-key seeder so built-in group
+/// coverage (including `storagemigration.k8s.io`) never drifts between crates.
+const BUILTIN_K8S_GROUPS: &[(&str, Option<&str>, bool)] = &[
+    ("", Some("v1"), true),
+    ("admissionregistration.k8s.io", Some("v1"), true),
+    ("apiextensions.k8s.io", Some("v1"), false),
+    ("apiregistration.k8s.io", Some("v1"), false),
+    ("apps", Some("v1"), true),
+    ("authentication.k8s.io", Some("v1"), true),
+    ("authorization.k8s.io", Some("v1"), true),
+    ("autoscaling", Some("v1"), true),
+    ("batch", Some("v1"), true),
+    ("certificates.k8s.io", Some("v1"), true),
+    ("coordination.k8s.io", Some("v1"), true),
+    ("discovery.k8s.io", Some("v1"), true),
+    ("events.k8s.io", Some("v1"), true),
+    ("extensions", None, true),
+    ("flowcontrol.apiserver.k8s.io", Some("v1"), true),
+    ("internal.apiserver.k8s.io", Some("v1alpha1"), true),
+    ("networking.k8s.io", Some("v1"), true),
+    ("node.k8s.io", Some("v1"), true),
+    ("policy", Some("v1"), true),
+    ("rbac.authorization.k8s.io", Some("v1"), true),
+    ("resource.k8s.io", Some("v1beta1"), true),
+    ("scheduling.k8s.io", Some("v1"), true),
+    ("storage.k8s.io", Some("v1"), true),
+    ("storagemigration.k8s.io", Some("v1alpha1"), true),
+];
+
+/// Returns the default API version for a built-in Kubernetes API group, or
+/// `None` for custom/non-built-in groups.
+#[must_use]
+pub fn builtin_group_default_version(group: &str) -> Option<&'static str> {
+    BUILTIN_K8S_GROUPS
+        .iter()
+        .find_map(|(g, ver, _)| (*g == group).then_some(*ver).flatten())
+}
+
+/// Returns `true` for built-in Kubernetes API groups stored by `kube-apiserver`
+/// under `/registry/<resource>/...` (or `SpecialDefaultResourcePrefixes`)
+/// without a `<group>/` segment.
+#[must_use]
+pub fn is_builtin_storage_group_without_prefix(group: &str) -> bool {
+    BUILTIN_K8S_GROUPS
+        .iter()
+        .any(|(g, _, omit)| *g == group && *omit)
 }
 
 /// Returns `true` for standard Kubernetes API resources/subresources that do
@@ -588,9 +672,9 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
         if !mgr.is_empty() && !is_reserved_system_manager(mgr) {
             fp.explicit_field_managers.insert(mgr.clone());
             fp.confirmed_field_managers.insert(mgr.clone());
-            if !is_generic_field_manager(mgr) {
-                fp.target_managers.insert(mgr.clone());
-            }
+            // Explicit user-configured fieldManagers participate in quiescence
+            // and lease attribution even when named generically (e.g. "manager").
+            fp.target_managers.insert(mgr.clone());
         }
     }
     let mut insert_inferred_manager = |candidate: &str| {
@@ -615,6 +699,9 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
             }
             let is_read = has_read_verb(&rule.verbs);
             let is_write = has_write_verb(&rule.verbs);
+            if !is_read && !is_write {
+                continue;
+            }
             let is_create = has_create_verb(&rule.verbs);
             for group in &rule.api_groups {
                 if group == "*" {
@@ -711,23 +798,12 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
         insert_resource_scope(&mut fp.output_scopes, gvr.clone(), scope);
         if let Some(create_scope) = target.granted_scope_for_gvr(gvr, &["create"], None) {
             insert_resource_scope(&mut fp.creatable_output_scopes, gvr.clone(), create_scope);
-        } else if !policy.auto_rbac {
-            insert_resource_scope(
-                &mut fp.creatable_output_scopes,
-                gvr.clone(),
-                ResourceScope::Cluster,
-            );
         }
     }
     for sel in &policy.extra_child_selectors {
         fp.output_gvrs.insert(sel.gvr.clone());
         insert_scope(
             &mut fp.output_scopes,
-            sel.gvr.clone(),
-            sel.namespace.as_deref(),
-        );
-        insert_scope(
-            &mut fp.creatable_output_scopes,
             sel.gvr.clone(),
             sel.namespace.as_deref(),
         );
@@ -745,6 +821,32 @@ pub fn discover_footprint(target: &ControllerTargetInfo, spec: &CupelSpec) -> Di
             sel.gvr.clone(),
             sel.namespace.as_deref(),
         );
+    }
+    for rule in &spec.status_strip {
+        fp.status_output_gvrs.insert(rule.gvr.clone());
+        let sub_scope =
+            target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], Some("status"));
+        let main_scope = target.granted_scope_for_gvr(&rule.gvr, &["update", "patch"], None);
+        if sub_scope.is_none() && main_scope.is_none() {
+            insert_resource_scope(
+                &mut fp.status_output_scopes,
+                rule.gvr.clone(),
+                ResourceScope::Cluster,
+            );
+        } else {
+            if let Some(scope) = sub_scope {
+                insert_resource_scope(&mut fp.status_output_scopes, rule.gvr.clone(), scope);
+            }
+            if let Some(scope) = main_scope {
+                insert_resource_scope(&mut fp.status_output_scopes, rule.gvr.clone(), scope);
+            }
+        }
+
+        fp.input_gvrs.insert(rule.gvr.clone());
+        let read_scope = target
+            .granted_scope_for_gvr(&rule.gvr, &["get", "list", "watch"], None)
+            .unwrap_or(ResourceScope::Cluster);
+        insert_resource_scope(&mut fp.input_scopes, rule.gvr.clone(), read_scope);
     }
 
     fp
@@ -1200,5 +1302,128 @@ mod tests {
             }),
         );
         assert!(explicit_fp.matches_unambiguous_comanaged_manager("manager"));
+        assert!(explicit_fp.target_managers.contains("manager"));
+    }
+
+    #[test]
+    fn manual_patch_only_extra_output_and_child_selector_never_infer_create() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let sec_gvr = GvrSelector::core("v1", "secrets");
+        let target = ControllerTargetInfo {
+            deployment_name: "patch-op".into(),
+            namespace: "apps".into(),
+            service_account: "patch-sa".into(),
+            container_name: "op".into(),
+            rbac_rules: vec![
+                RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["configmaps".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["".into()],
+                    resources: vec!["secrets".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into(), "delete".into()],
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let spec = test_spec(DiscoveryPolicy {
+            auto_rbac: false,
+            extra_output_gvrs: vec![cm_gvr.clone()],
+            extra_child_selectors: vec![ChildSelector {
+                gvr: sec_gvr.clone(),
+                match_labels: BTreeMap::from([("owned-by".into(), "patch-op".into())]),
+                namespace: Some("apps".into()),
+            }],
+            ..DiscoveryPolicy::default()
+        });
+        assert!(validate_discovery_rbac(&target, &spec, "apps").is_ok());
+
+        let fp = discover_footprint(&target, &spec);
+        let cm_key = ObjectKey::namespaced(cm_gvr, "apps", "shared-cm");
+        let sec_key = ObjectKey::namespaced(sec_gvr, "apps", "unlabeled-tls");
+        assert!(fp.allows_output(&cm_key));
+        assert!(!fp.allows_create(&cm_key));
+        assert!(fp.allows_output(&sec_key));
+        assert!(!fp.allows_create(&sec_key));
+    }
+
+    #[test]
+    fn status_strip_registers_scoped_footprint_and_non_crud_rbac_skips_unversioned_flag() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let target = ControllerTargetInfo {
+            deployment_name: "gw-op".into(),
+            namespace: "apps".into(),
+            service_account: "gw-sa".into(),
+            container_name: "op".into(),
+            rbac_rules: vec![
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes".into()],
+                    verbs: vec!["get".into(), "list".into(), "watch".into()],
+                    namespace: None,
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes/status".into()],
+                    verbs: vec!["patch".into()],
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["cert-manager.io".into()],
+                    resources: vec!["signers".into()],
+                    verbs: vec!["approve".into()],
+                    namespace: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut auto_spec = test_spec(DiscoveryPolicy::default());
+        auto_spec.status_strip = vec![cupeler_types::StatusStripRule::whole_status(
+            route_gvr.clone(),
+        )];
+        assert!(validate_discovery_rbac(&target, &auto_spec, "apps").is_ok());
+        let auto_fp = discover_footprint(&target, &auto_spec);
+        assert!(
+            !auto_fp.has_unversioned_custom_resources,
+            "non-CRUD approve verb must not flag unversioned CRD"
+        );
+        let in_ns = ObjectKey::namespaced(route_gvr.clone(), "apps", "r1");
+        let other_ns = ObjectKey::namespaced(route_gvr.clone(), "other", "r2");
+        assert!(auto_fp.allows_status_output(&in_ns));
+        assert!(!auto_fp.allows_status_output(&other_ns));
+        assert!(target.can_strip_status(&in_ns));
+        assert!(!target.can_strip_status(&other_ns));
+
+        // Under autoRbac: false, spec.statusStrip still populates allows_any / allows_status_output.
+        let mut manual_spec = test_spec(DiscoveryPolicy {
+            auto_rbac: false,
+            ..DiscoveryPolicy::default()
+        });
+        manual_spec.status_strip = vec![cupeler_types::StatusStripRule::whole_status(route_gvr)];
+        let manual_fp = discover_footprint(&target, &manual_spec);
+        assert!(manual_fp.allows_any(&in_ns));
+        assert!(manual_fp.allows_status_output(&in_ns));
+        assert!(!manual_fp.allows_status_output(&other_ns));
+
+        // Unauthorized statusStrip GVR fails validate_discovery_rbac.
+        let mut bad_spec = manual_spec;
+        bad_spec
+            .status_strip
+            .push(cupeler_types::StatusStripRule::whole_status(
+                GvrSelector::new("example.io", "v1", "widgets"),
+            ));
+        let errs = validate_discovery_rbac(&target, &bad_spec, "apps")
+            .expect_err("unauthorized statusStrip must be rejected");
+        assert!(errs.iter().any(|e| e.contains("statusStrip")));
     }
 }

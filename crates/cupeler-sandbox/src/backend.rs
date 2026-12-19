@@ -1,10 +1,14 @@
 //! Abstract scratch sandbox backend and deterministic in-memory test driver.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::ClusterSnapshot;
+use cupeler_types::{PodOverrides, SandboxImages};
+use k8s_openapi::api::apps::v1::Deployment;
+use serde_json::Value;
 use thiserror::Error;
 
 /// Errors returned while preparing, polling, or tearing down a scratch sandbox.
@@ -28,13 +32,13 @@ pub enum SandboxError {
 }
 
 /// Request to provision a disposable scratch control plane for an assay.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SandboxRequest {
     /// Deterministic identifier for this assay.
     pub assay_id: String,
     /// Monotonic `assayRunCounter` allocated for this assay.
     pub run_seq: u64,
-    /// Isolated namespace name (`cupeler-assay-<assay_id>`).
+    /// Isolated namespace name (`cupeler-assay-<assay_id>`, DNS-clamped <= 63 chars).
     pub sandbox_namespace: String,
     /// Owning `Cupel` namespace.
     pub cupel_ns: String,
@@ -50,6 +54,14 @@ pub struct SandboxRequest {
     pub snapshot_digest: String,
     /// Clean sanitized seed snapshot.
     pub seed: Arc<SanitizedSeed>,
+    /// Container images used for the disposable `kube-apiserver` and `kine` control plane.
+    pub images: SandboxImages,
+    /// Overrides applied when cloning the target operator Pod into the sandbox.
+    pub pod_overrides: PodOverrides,
+    /// Optional target `Deployment` manifest used by live backends to construct the shadow Pod.
+    pub target_deployment: Option<Arc<Deployment>>,
+    /// Optional CRD manifests pre-seeded into `kine` alongside `seed`.
+    pub crds: Vec<Value>,
     /// Shadow quiet window required before declaring convergence.
     pub oracle_quiet_period_secs: u64,
     /// Maximum shadow wait before flagging `TimedOut`.
@@ -136,25 +148,88 @@ pub struct InMemorySandboxEntry {
     pub settling: bool,
 }
 
+/// Shared simulator callback invoked by [`InMemorySandboxBackend`] when
+/// provisioning a sandbox.
+pub type ShadowSimulatorFn = Arc<dyn Fn(&SandboxRequest) -> ShadowPollStatus + Send + Sync>;
+
 /// Deterministic in-memory [`SandboxBackend`] used for unit tests and bounded
 /// ESR schedule exploration.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct InMemorySandboxBackend {
     /// Active sandboxes indexed by `assay_id`.
     pub entries: BTreeMap<String, InMemorySandboxEntry>,
-    /// Next final outcome computed by a deterministic shadow simulator hook.
+    /// Next final outcome returned when `simulator` is `None`.
     pub default_outcome: Option<ShadowPollStatus>,
+    /// Optional dynamic simulator invoked per `SandboxRequest` to compute the
+    /// settled [`ShadowPollStatus`] (allowing seed-dependent test simulations
+    /// without bespoke [`SandboxBackend`] wrapper structs).
+    pub simulator: Option<ShadowSimulatorFn>,
     /// Whether newly created sandboxes start in `Settling` state.
     pub start_settling: bool,
+    /// Whether `replay::compute_status_replays` automatically replays
+    /// `req.seed.external_status_replay_map` onto simulated `Quiescent` snapshots.
+    pub replay_external_status: bool,
     /// Total count of new sandboxes provisioned across the lifetime of this backend.
     pub total_provisioned: usize,
 }
 
+impl fmt::Debug for InMemorySandboxBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemorySandboxBackend")
+            .field("entries", &self.entries)
+            .field("default_outcome", &self.default_outcome)
+            .field("has_simulator", &self.simulator.is_some())
+            .field("start_settling", &self.start_settling)
+            .field("replay_external_status", &self.replay_external_status)
+            .field("total_provisioned", &self.total_provisioned)
+            .finish()
+    }
+}
+
+impl PartialEq for InMemorySandboxBackend {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.default_outcome == other.default_outcome
+            && self.start_settling == other.start_settling
+            && self.replay_external_status == other.replay_external_status
+            && self.total_provisioned == other.total_provisioned
+    }
+}
+
+impl Eq for InMemorySandboxBackend {}
+
 impl InMemorySandboxBackend {
+    /// Constructs an [`InMemorySandboxBackend`] driven by a custom simulator closure.
+    #[must_use]
+    pub fn with_simulator<F>(sim: F) -> Self
+    where
+        F: Fn(&SandboxRequest) -> ShadowPollStatus + Send + Sync + 'static,
+    {
+        Self {
+            simulator: Some(Arc::new(sim)),
+            ..Self::default()
+        }
+    }
+
     /// Marks every settling sandbox as settled into its `target_status`.
     pub fn advance_all(&mut self) {
         for entry in self.entries.values_mut() {
             entry.settling = false;
+        }
+    }
+}
+
+fn apply_external_replays(
+    snapshot: &mut ClusterSnapshot,
+    replay_map: &BTreeMap<cupeler_types::ObjectKey, Value>,
+) {
+    if replay_map.is_empty() {
+        return;
+    }
+    let patches = crate::replay::compute_status_replays(snapshot, replay_map);
+    for patch in patches {
+        if let Some(obj) = snapshot.objects.get_mut(&patch.key) {
+            crate::replay::apply_status_replay(&mut obj.raw, &patch.status_fragment);
         }
     }
 }
@@ -168,20 +243,29 @@ impl SandboxBackend for InMemorySandboxBackend {
         let info = ActiveSandboxInfo {
             assay_id: req.assay_id.clone(),
             run_seq: req.run_seq,
-            sandbox_namespace: req.sandbox_namespace,
-            cupel_ns: req.cupel_ns,
-            cupel_name: req.cupel_name,
+            sandbox_namespace: req.sandbox_namespace.clone(),
+            cupel_ns: req.cupel_ns.clone(),
+            cupel_name: req.cupel_name.clone(),
             started_generation: req.started_generation,
-            target_uid: req.target_uid,
+            target_uid: req.target_uid.clone(),
             target_generation: req.target_generation,
-            snapshot_digest: req.snapshot_digest,
+            snapshot_digest: req.snapshot_digest.clone(),
         };
         let boot_seed = Arc::clone(&req.seed);
-        let target_status = self.default_outcome.clone().unwrap_or_else(|| {
-            ShadowPollStatus::Quiescent(ClusterSnapshot {
-                objects: req.seed.objects.clone(),
+        let mut target_status = if let Some(sim) = &self.simulator {
+            sim(&req)
+        } else {
+            self.default_outcome.clone().unwrap_or_else(|| {
+                ShadowPollStatus::Quiescent(ClusterSnapshot {
+                    objects: req.seed.objects.clone(),
+                })
             })
-        });
+        };
+        if self.replay_external_status
+            && let ShadowPollStatus::Quiescent(ref mut snap) = target_status
+        {
+            apply_external_replays(snap, &boot_seed.external_status_replay_map);
+        }
         self.total_provisioned = self.total_provisioned.saturating_add(1);
         self.entries.insert(
             req.assay_id,
@@ -241,7 +325,7 @@ mod tests {
         let req = SandboxRequest {
             assay_id: "assay-1".into(),
             run_seq: 1,
-            sandbox_namespace: "cupeler-assay-1".into(),
+            sandbox_namespace: crate::manifests::sandbox_namespace_name("assay-1"),
             cupel_ns: "ns".into(),
             cupel_name: "cpl".into(),
             started_generation: 1,
@@ -249,6 +333,10 @@ mod tests {
             target_generation: 1,
             snapshot_digest: "0123456789abcdef".into(),
             seed: Arc::new(SanitizedSeed::default()),
+            images: SandboxImages::default(),
+            pod_overrides: PodOverrides::default(),
+            target_deployment: None,
+            crds: Vec::new(),
             oracle_quiet_period_secs: 15,
             max_settle_timeout_secs: 180,
         };
@@ -295,7 +383,7 @@ mod tests {
         let bad_req = SandboxRequest {
             assay_id: "assay-2".into(),
             run_seq: 2,
-            sandbox_namespace: "cupeler-assay-2".into(),
+            sandbox_namespace: crate::manifests::sandbox_namespace_name("assay-2"),
             cupel_ns: "ns".into(),
             cupel_name: "cpl".into(),
             started_generation: 1,
@@ -303,6 +391,10 @@ mod tests {
             target_generation: 1,
             snapshot_digest: "deadbeef".into(),
             seed: Arc::new(missing_ns_seed),
+            images: SandboxImages::default(),
+            pod_overrides: PodOverrides::default(),
+            target_deployment: None,
+            crds: Vec::new(),
             oracle_quiet_period_secs: 15,
             max_settle_timeout_secs: 180,
         };
@@ -310,5 +402,64 @@ mod tests {
             backend.ensure_sandbox(bad_req),
             Err(SandboxError::MissingNamespace(ns)) if ns == "missing-ns"
         ));
+
+        // Simulator hook + external status replay wiring.
+        let mut sim_backend = InMemorySandboxBackend::with_simulator(|r| {
+            ShadowPollStatus::Quiescent(ClusterSnapshot {
+                objects: r.seed.objects.clone(),
+            })
+        });
+        sim_backend.replay_external_status = true;
+        let ns_key = ObjectKey::cluster(GvrSelector::core("v1", "namespaces"), "apps");
+        let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "web");
+        let mut replay_seed = SanitizedSeed::default();
+        replay_seed.objects.insert(
+            ns_key.clone(),
+            StoredObject::new(
+                ns_key,
+                json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "apps"}}),
+            ),
+        );
+        replay_seed.objects.insert(
+            svc_key.clone(),
+            StoredObject::new(
+                svc_key.clone(),
+                json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web", "namespace": "apps"}}),
+            ),
+        );
+        replay_seed.external_status_replay_map.insert(
+            svc_key.clone(),
+            json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.5"}]}}),
+        );
+        let sim_req = SandboxRequest {
+            assay_id: "assay-3".into(),
+            run_seq: 3,
+            sandbox_namespace: crate::manifests::sandbox_namespace_name("assay-3"),
+            cupel_ns: "ns".into(),
+            cupel_name: "cpl".into(),
+            started_generation: 1,
+            target_uid: "deploy-uid-1".into(),
+            target_generation: 1,
+            snapshot_digest: "feedface".into(),
+            seed: Arc::new(replay_seed),
+            images: SandboxImages::default(),
+            pod_overrides: PodOverrides::default(),
+            target_deployment: None,
+            crds: Vec::new(),
+            oracle_quiet_period_secs: 15,
+            max_settle_timeout_secs: 180,
+        };
+        sim_backend.ensure_sandbox(sim_req).expect("sim ensure");
+        let ShadowPollStatus::Quiescent(snap) = sim_backend.poll_sandbox("assay-3").expect("poll")
+        else {
+            panic!("expected quiescent");
+        };
+        assert_eq!(
+            snap.get(&svc_key)
+                .expect("svc")
+                .raw
+                .pointer("/status/loadBalancer/ingress/0/ip"),
+            Some(&json!("203.0.113.5"))
+        );
     }
 }

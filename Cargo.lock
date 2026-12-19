@@ -77,7 +77,6 @@ dependencies = [
  "cupeler-types",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

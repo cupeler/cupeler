@@ -8,10 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use cupeler_core::discovery::is_builtin_storage_group_without_prefix;
+use cupeler_core::hash::DeterministicHasher;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::StoredObject;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::backend::SandboxError;
 
@@ -35,40 +37,17 @@ const KINE_SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS kine_id_compact_rev_key_with_prev_revision_index ON kine(id, name, prev_revision) WHERE name != 'compact_rev_key' AND prev_revision != 0",
 ];
 
-/// Built-in Kubernetes API groups stored by `kube-apiserver` under
-/// `/registry/<resource>/...` (or `SpecialDefaultResourcePrefixes`) without a
-/// group segment. Custom Resources / CRDs keep `/registry/<group>/<resource>/...`.
-const BUILTIN_K8S_GROUPS_WITHOUT_PREFIX: &[&str] = &[
-    "",
-    "admissionregistration.k8s.io",
-    "apps",
-    "authentication.k8s.io",
-    "authorization.k8s.io",
-    "autoscaling",
-    "batch",
-    "certificates.k8s.io",
-    "coordination.k8s.io",
-    "discovery.k8s.io",
-    "events.k8s.io",
-    "extensions",
-    "flowcontrol.apiserver.k8s.io",
-    "internal.apiserver.k8s.io",
-    "networking.k8s.io",
-    "node.k8s.io",
-    "policy",
-    "rbac.authorization.k8s.io",
-    "resource.k8s.io",
-    "scheduling.k8s.io",
-    "storage.k8s.io",
-];
-
 /// Summary of rows written into a scratch `kine` SQLite database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KineSeedReport {
-    /// Total live object rows inserted or updated (excluding `compact_rev_key`).
+    /// Total live object rows inserted or updated from `seed` and `crds`
+    /// (excluding `compact_rev_key` and synthesized scratch-only default ServiceAccounts).
     pub seeded_objects: usize,
     /// CRD objects inserted/updated into `/registry/apiextensions.k8s.io/customresourcedefinitions/`.
     pub seeded_crds: usize,
+    /// Credential-free `<namespace>/default` ServiceAccount rows synthesized in
+    /// scratch `kine` only so v1.33 Pod admission succeeds without `kube-controller-manager`.
+    pub synthesized_service_accounts: usize,
     /// Highest SQLite row `id` (`current_rev`) after seeding.
     pub current_revision: i64,
 }
@@ -106,8 +85,8 @@ pub fn storage_key_for_object(
     let name = obj.key.name.as_str();
 
     let is_custom = !group.is_empty()
-        && (custom_gvrs.contains(&(group.to_string(), res.to_string()))
-            || !BUILTIN_K8S_GROUPS_WITHOUT_PREFIX.contains(&group));
+        && (!is_builtin_storage_group_without_prefix(group)
+            || custom_gvrs.iter().any(|(g, r)| g == group && r == res));
 
     let resource_prefix = if let Some(special) = special_default_resource_prefix(group, res) {
         special.to_string()
@@ -123,7 +102,25 @@ pub fn storage_key_for_object(
     }
 }
 
+fn deterministic_uuid(domain: &str, key: &str) -> String {
+    let mut h = DeterministicHasher::new();
+    h.write_str(domain);
+    h.write_str(key);
+    let hex = h.finish_hex();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 fn prepare_blob_for_kine(raw: &Value) -> Result<Vec<u8>, SandboxError> {
+    if raw.pointer("/metadata/resourceVersion").is_none() {
+        return serde_json::to_vec(raw).map_err(|e| SandboxError::Serialization(e.to_string()));
+    }
     let mut cleaned = raw.clone();
     if let Some(meta) = cleaned.get_mut("metadata").and_then(Value::as_object_mut) {
         meta.remove("resourceVersion");
@@ -131,34 +128,156 @@ fn prepare_blob_for_kine(raw: &Value) -> Result<Vec<u8>, SandboxError> {
     serde_json::to_vec(&cleaned).map_err(|e| SandboxError::Serialization(e.to_string()))
 }
 
-fn upsert_kine_row(conn: &Connection, key: &str, value: &[u8]) -> Result<i64, SandboxError> {
-    let existing_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM kine WHERE name = ?1 AND prev_revision = 0",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing_id {
-        conn.execute(
-            "UPDATE kine
-             SET created = 1, deleted = 0, create_revision = ?2, lease = 0, value = ?3, old_value = NULL
-             WHERE id = ?1",
-            params![id, id, value],
-        )?;
-        Ok(id)
-    } else {
-        conn.execute(
-            "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
-             VALUES (?1, 1, 0, 0, 0, 0, ?2, NULL)",
-            params![key, value],
-        )?;
-        let id = conn.last_insert_rowid();
-        conn.execute(
-            "UPDATE kine SET create_revision = ?2 WHERE id = ?1 AND create_revision = 0",
-            params![id, id],
-        )?;
-        Ok(id)
+fn prepare_crd_for_kine(name: &str, crd: &Value) -> Result<Vec<u8>, SandboxError> {
+    let mut cleaned = crd.clone();
+    let meta = cleaned
+        .as_object_mut()
+        .and_then(|o| o.get_mut("metadata"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| SandboxError::InvalidManifest(format!("CRD `{name}` missing metadata")))?;
+    meta.remove("resourceVersion");
+    let has_uid = meta
+        .get("uid")
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.trim().is_empty());
+    if !has_uid {
+        meta.insert(
+            "uid".into(),
+            Value::String(deterministic_uuid("cupeler-crd-uid", name)),
+        );
+    }
+
+    let has_stored_versions = cleaned
+        .pointer("/status/storedVersions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if !has_stored_versions {
+        let mut derived: Vec<Value> = cleaned
+            .pointer("/spec/versions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v.get("storage").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .map(|v| Value::String(v.to_string()))
+            .collect();
+        if derived.is_empty() {
+            derived = cleaned
+                .pointer("/spec/versions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.get("name").and_then(Value::as_str))
+                .map(|v| Value::String(v.to_string()))
+                .collect();
+        }
+        if derived.is_empty() {
+            return Err(SandboxError::InvalidManifest(format!(
+                "CRD `{name}` missing non-empty status.storedVersions and spec.versions"
+            )));
+        }
+        let status_obj = cleaned
+            .as_object_mut()
+            .expect("crd object")
+            .entry("status".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(st) = status_obj.as_object_mut() {
+            st.insert("storedVersions".into(), Value::Array(derived));
+        }
+    }
+
+    serde_json::to_vec(&cleaned).map_err(|e| SandboxError::Serialization(e.to_string()))
+}
+
+fn synthesize_default_service_account(namespace: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": "default",
+            "namespace": namespace,
+            "uid": deterministic_uuid("cupeler-scratch-default-sa", namespace),
+            "annotations": {
+                "cupeler.org/scratch-synthesized": "true"
+            }
+        },
+        "automountServiceAccountToken": false
+    })
+}
+
+struct KineUpserter<'conn> {
+    select_head: rusqlite::Statement<'conn>,
+    update_head: rusqlite::Statement<'conn>,
+    insert_rev: rusqlite::Statement<'conn>,
+    set_create_rev: rusqlite::Statement<'conn>,
+}
+
+impl<'conn> KineUpserter<'conn> {
+    fn new(conn: &'conn Connection) -> Result<Self, SandboxError> {
+        Ok(Self {
+            select_head: conn.prepare(
+                "SELECT id, deleted, create_revision, prev_revision
+                 FROM kine
+                 WHERE name = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+            )?,
+            update_head: conn.prepare(
+                "UPDATE kine
+                 SET created = 1, deleted = 0, create_revision = ?2, lease = 0, value = ?3, old_value = NULL
+                 WHERE id = ?1",
+            )?,
+            insert_rev: conn.prepare(
+                "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+                 VALUES (?1, ?2, 0, ?3, ?4, 0, ?5, NULL)",
+            )?,
+            set_create_rev: conn.prepare(
+                "UPDATE kine SET create_revision = ?2 WHERE id = ?1 AND create_revision = 0",
+            )?,
+        })
+    }
+
+    fn upsert(&mut self, conn: &Connection, key: &str, value: &[u8]) -> Result<i64, SandboxError> {
+        let head: Option<(i64, i64, i64, i64)> = self
+            .select_head
+            .query_row(params![key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+
+        match head {
+            Some((head_id, 0, _, 0)) => {
+                self.update_head.execute(params![head_id, head_id, value])?;
+                Ok(head_id)
+            }
+            Some((head_id, head_deleted, head_create_rev, _)) => {
+                let created_flag = i64::from(head_deleted != 0);
+                let initial_create_rev = if head_deleted != 0 {
+                    0
+                } else {
+                    head_create_rev
+                };
+                self.insert_rev.execute(params![
+                    key,
+                    created_flag,
+                    initial_create_rev,
+                    head_id,
+                    value
+                ])?;
+                let id = conn.last_insert_rowid();
+                if initial_create_rev == 0 {
+                    self.set_create_rev.execute(params![id, id])?;
+                }
+                Ok(id)
+            }
+            None => {
+                self.insert_rev
+                    .execute(params![key, 1i64, 0i64, 0i64, value])?;
+                let id = conn.last_insert_rowid();
+                self.set_create_rev.execute(params![id, id])?;
+                Ok(id)
+            }
+        }
     }
 }
 
@@ -194,6 +313,12 @@ pub fn validate_seed_namespaces(seed: &SanitizedSeed) -> Result<(), SandboxError
 
 /// Creates/opens a `kine` SQLite database at `db_path` and seeds it idempotently
 /// with `seed` objects and `crds`, preserving exact `uid` and `generation`.
+///
+/// Also synthesizes minimal credential-free `<namespace>/default`
+/// `ServiceAccount` objects in scratch `kine` only (for every seeded namespace
+/// lacking one in `seed.objects`) so Kubernetes v1.33 `ServiceAccount` Pod
+/// admission succeeds without `kube-controller-manager` or production SA read
+/// RBAC.
 ///
 /// Fails with [`SandboxError::MissingNamespace`] if any namespaced object in
 /// `seed` references a namespace not present in `seed.objects`.
@@ -240,36 +365,75 @@ pub fn seed_kine_sqlite(
 
     let mut seeded_objects = 0usize;
     let mut seeded_crds = 0usize;
-    let mut last_rev = tx.last_insert_rowid();
+    let mut synthesized_service_accounts = 0usize;
+    let mut seeded_namespaces = BTreeSet::new();
+    let mut seeded_default_sas = BTreeSet::new();
 
-    for (name, crd) in &deduped_crds {
-        let storage_key =
-            format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
-        let bytes = prepare_blob_for_kine(crd)?;
-        last_rev = upsert_kine_row(&tx, &storage_key, &bytes)?;
-        seeded_objects += 1;
-        seeded_crds += 1;
-    }
+    {
+        let mut upserter = KineUpserter::new(&tx)?;
 
-    for obj in seed.objects.values() {
-        if obj.key.gvr.group == "apiextensions.k8s.io"
-            && obj.key.gvr.resource == "customresourcedefinitions"
-            && deduped_crds.contains_key(&obj.key.name)
-        {
-            continue;
+        for (name, crd) in &deduped_crds {
+            let storage_key =
+                format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+            let bytes = prepare_crd_for_kine(name, crd)?;
+            upserter.upsert(&tx, &storage_key, &bytes)?;
+            seeded_objects += 1;
+            seeded_crds += 1;
         }
-        let storage_key = storage_key_for_object("/registry", obj, &custom_gvrs);
-        let bytes = prepare_blob_for_kine(&obj.raw)?;
-        last_rev = upsert_kine_row(&tx, &storage_key, &bytes)?;
-        seeded_objects += 1;
+
+        for obj in seed.objects.values() {
+            if obj.key.gvr.group == "apiextensions.k8s.io"
+                && obj.key.gvr.resource == "customresourcedefinitions"
+                && deduped_crds.contains_key(&obj.key.name)
+            {
+                continue;
+            }
+            if obj.key.gvr.group.is_empty() && obj.key.gvr.resource == "namespaces" {
+                seeded_namespaces.insert(obj.key.name.clone());
+            } else if obj.key.gvr.group.is_empty()
+                && obj.key.gvr.resource == "serviceaccounts"
+                && obj.key.name == "default"
+                && let Some(ns) = &obj.key.namespace
+            {
+                seeded_default_sas.insert(ns.clone());
+            }
+            let storage_key = storage_key_for_object("/registry", obj, &custom_gvrs);
+            let bytes = if obj.key.gvr.group == "apiextensions.k8s.io"
+                && obj.key.gvr.resource == "customresourcedefinitions"
+            {
+                prepare_crd_for_kine(&obj.key.name, &obj.raw)?
+            } else {
+                prepare_blob_for_kine(&obj.raw)?
+            };
+            upserter.upsert(&tx, &storage_key, &bytes)?;
+            seeded_objects += 1;
+        }
+
+        for ns in &seeded_namespaces {
+            if seeded_default_sas.contains(ns) {
+                continue;
+            }
+            let storage_key = format!("/registry/serviceaccounts/{ns}/default");
+            let sa = synthesize_default_service_account(ns);
+            let bytes =
+                serde_json::to_vec(&sa).map_err(|e| SandboxError::Serialization(e.to_string()))?;
+            upserter.upsert(&tx, &storage_key, &bytes)?;
+            synthesized_service_accounts += 1;
+        }
     }
+
+    let current_revision: i64 =
+        tx.query_row("SELECT COALESCE(MAX(id), 0) FROM kine", [], |row| {
+            row.get(0)
+        })?;
 
     tx.commit()?;
 
     Ok(KineSeedReport {
         seeded_objects,
         seeded_crds,
-        current_revision: last_rev,
+        synthesized_service_accounts,
+        current_revision,
     })
 }
 
@@ -549,5 +713,125 @@ mod tests {
         assert_eq!(gw.pointer("/metadata/uid"), Some(&json!("prod-uid-4242")));
         assert_eq!(gw.pointer("/metadata/generation"), Some(&json!(9)));
         assert!(gw.pointer("/metadata/resourceVersion").is_none());
+        // Scratch-only credential-free default ServiceAccount is synthesized for seeded namespace.
+        assert_eq!(report1.synthesized_service_accounts, 1);
+        let default_sa = &entries["/registry/serviceaccounts/infra/default"];
+        assert_eq!(
+            default_sa.pointer("/automountServiceAccountToken"),
+            Some(&json!(false))
+        );
+        assert!(default_sa.get("secrets").is_none());
+        assert!(
+            default_sa
+                .pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+        );
+    }
+
+    #[test]
+    fn kine_handles_storagemigration_mvcc_tombstones_multi_crd_uids_and_pod_default_sa() {
+        let custom = BTreeSet::new();
+        assert_eq!(
+            storage_key_for_object(
+                "/registry",
+                &dummy(
+                    GvrSelector::new(
+                        "storagemigration.k8s.io",
+                        "v1alpha1",
+                        "storageversionmigrations"
+                    ),
+                    None,
+                    "mig-1",
+                ),
+                &custom,
+            ),
+            "/registry/storageversionmigrations/mig-1"
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("mvcc.db");
+
+        // Namespaced Pod with no explicit ServiceAccount and no SA read grant in seed.
+        let ns_key = ObjectKey::cluster(GvrSelector::core("v1", "namespaces"), "work");
+        let pod_key = ObjectKey::namespaced(GvrSelector::core("v1", "pods"), "work", "job-pod");
+        let mut seed = SanitizedSeed::default();
+        seed.objects.insert(
+            ns_key.clone(),
+            StoredObject::new(
+                ns_key,
+                json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "work", "uid": "ns-work"}}),
+            ),
+        );
+        seed.objects.insert(
+            pod_key.clone(),
+            StoredObject::new(
+                pod_key,
+                json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "job-pod", "namespace": "work", "uid": "pod-1"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}}),
+            ),
+        );
+
+        // Two CRDs omitting metadata.uid (and one omitting status.storedVersions) must get distinct UIDs & storedVersions.
+        let crds = vec![
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "widgets.example.io"},
+                "spec": {"group": "example.io", "names": {"plural": "widgets"}, "versions": [{"name": "v1", "storage": true}]}
+            }),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "gadgets.example.io"},
+                "spec": {"group": "example.io", "names": {"plural": "gadgets"}, "versions": [{"name": "v1beta1", "storage": true}]}
+            }),
+        ];
+
+        let r1 = seed_kine_sqlite(&db_path, &seed, &crds).expect("initial seed");
+        assert_eq!(r1.synthesized_service_accounts, 1);
+        assert_eq!(r1.seeded_crds, 2);
+        let entries1 = read_kine_entries(&db_path).expect("read1");
+        assert!(entries1.contains_key("/registry/serviceaccounts/work/default"));
+        let uid_w =
+            entries1["/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.io"]
+                .pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .expect("widget crd uid");
+        let uid_g =
+            entries1["/registry/apiextensions.k8s.io/customresourcedefinitions/gadgets.example.io"]
+                .pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .expect("gadget crd uid");
+        assert!(!uid_w.is_empty());
+        assert_ne!(uid_w, uid_g);
+        assert_eq!(
+            entries1["/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.io"]
+                .pointer("/status/storedVersions"),
+            Some(&json!(["v1"]))
+        );
+
+        // Simulate a delete tombstone row at MAX(id) for the pod key, then re-seed:
+        // MVCC head upsert must append a new live row above the tombstone and report MAX(id).
+        let conn = Connection::open(&db_path).expect("open db");
+        let prev_pod_id: i64 = conn
+            .query_row(
+                "SELECT id FROM kine WHERE name = '/registry/pods/work/job-pod' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pod id");
+        conn.execute(
+            "INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+             VALUES ('/registry/pods/work/job-pod', 0, 1, ?1, ?1, 0, ?2, NULL)",
+            params![prev_pod_id, b"".as_slice()],
+        )
+        .expect("insert tombstone");
+        let tombstone_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let r2 = seed_kine_sqlite(&db_path, &seed, &crds).expect("reseed above tombstone");
+        assert!(r2.current_revision > tombstone_id);
+        let entries2 = read_kine_entries(&db_path).expect("read2");
+        assert!(entries2.contains_key("/registry/pods/work/job-pod"));
     }
 }

@@ -80,33 +80,59 @@ struct WriteWarTracker {
     alt_transitions: usize,
     // Per field path bounce tracking.
     path_state: BTreeMap<String, PathWarState>,
+    prev_field_owners: BTreeMap<String, String>,
 }
 
 impl WriteWarTracker {
-    fn observe(&mut self, curr: &ObjectVersionSample) {
-        if !curr.field_owners.is_empty() {
+    fn record_path_write(&mut self, path: &str, writer: &str) -> bool {
+        if writer.is_empty() {
+            return false;
+        }
+        let mut alt = false;
+        let ps = self.path_state.entry(path.to_string()).or_default();
+        if let Some(prev_w) = &ps.prev_writer
+            && prev_w != writer
+        {
+            alt = true;
+            if ps.seen_writers.contains(writer) {
+                ps.true_bounces += 1;
+                ps.warring_writers.insert(prev_w.clone());
+                ps.warring_writers.insert(writer.to_string());
+            }
+        }
+        ps.seen_writers.insert(writer.to_string());
+        ps.prev_writer = Some(writer.to_string());
+        alt
+    }
+
+    fn observe(&mut self, curr: &ObjectVersionSample, is_rv_change: bool) {
+        if !curr.field_owners.is_empty() || !self.prev_field_owners.is_empty() {
             let mut frame_had_alt = false;
             for (path, writer) in &curr.field_owners {
-                if writer.is_empty() {
-                    continue;
-                }
-                let ps = self.path_state.entry(path.clone()).or_default();
-                if let Some(prev_w) = &ps.prev_writer
-                    && prev_w != writer
-                {
+                if self.record_path_write(path, writer) {
                     frame_had_alt = true;
-                    if ps.seen_writers.contains(writer) {
-                        ps.true_bounces += 1;
-                        ps.warring_writers.insert(prev_w.clone());
-                        ps.warring_writers.insert(writer.clone());
+                }
+            }
+            if is_rv_change
+                && let Some(remover) = curr.last_manager.as_deref()
+                && !remover.is_empty()
+            {
+                let removed_paths: Vec<String> = self
+                    .prev_field_owners
+                    .keys()
+                    .filter(|p| !curr.field_owners.contains_key(p.as_str()))
+                    .cloned()
+                    .collect();
+                for path in removed_paths {
+                    if self.record_path_write(&path, remover) {
+                        frame_had_alt = true;
                     }
                 }
-                ps.seen_writers.insert(writer.clone());
-                ps.prev_writer = Some(writer.clone());
             }
             if frame_had_alt {
                 self.alt_transitions += 1;
             }
+            self.prev_field_owners = curr.field_owners.clone();
             return;
         }
 
@@ -132,12 +158,14 @@ impl WriteWarTracker {
 /// Evaluates whether production objects are quiescent or caught in an
 /// oscillation / multi-controller write war.
 ///
-/// Only frames with `timestamp_secs >= since_ts` within the trailing
-/// `2 * quiet_period_secs` window are evaluated. When `target_managers` is
-/// `Some(set)`, both `SingleControllerHotLoop` and `TwoControllerWriteWar`
-/// require participation by at least one target manager, and when `field_owners`
-/// is supplied, independent spec vs status updates by different managers never
-/// falsely trip `TwoControllerWriteWar`.
+/// Only frames with `timestamp_secs >= since_ts` are evaluated. Quiet-duration
+/// baselines (`last_change_ts`) span all eligible frames so idle periodic
+/// schedules never reset into `InsufficientSamples`, while churn and write-war
+/// accounting is bounded to the trailing `2 * quiet_period_secs` window. When
+/// `target_managers` is `Some(set)`, both `SingleControllerHotLoop` and
+/// `TwoControllerWriteWar` require participation by at least one target
+/// manager, and when `field_owners` is supplied, independent spec vs status
+/// updates by different managers never falsely trip `TwoControllerWriteWar`.
 #[must_use]
 pub fn evaluate_quiescence(
     frames: &[ObservationFrame],
@@ -157,61 +185,68 @@ pub fn evaluate_quiescence(
 
     let latest_ts = filtered.last().map_or(0, |f| f.timestamp_secs);
     let window_cutoff = latest_ts.saturating_sub(quiet_period_secs.max(1).saturating_mul(2));
-    let window: Vec<&ObservationFrame> = filtered
-        .into_iter()
-        .filter(|f| f.timestamp_secs >= window_cutoff)
-        .collect();
-    if window.len() < 2 {
-        return QuiescenceVerdict::InsufficientSamples;
-    }
 
     let threshold = churn_threshold.max(1);
     let war_bounce_threshold = threshold.saturating_sub(1).max(2);
-    let mut last_change_ts = window[0].timestamp_secs;
+    let mut last_change_ts = filtered[0].timestamp_secs;
     let mut non_gen_churn: BTreeMap<ObjectKey, usize> = BTreeMap::new();
     let mut non_gen_managers: BTreeMap<ObjectKey, BTreeSet<String>> = BTreeMap::new();
     let mut wars: BTreeMap<ObjectKey, WriteWarTracker> = BTreeMap::new();
 
-    for (key, sample) in &window[0].versions {
-        wars.entry(key.clone()).or_default().observe(sample);
-    }
-
-    for pair in window.windows(2) {
+    for pair in filtered.windows(2) {
         let prev = pair[0];
         let curr = pair[1];
+        let in_window = curr.timestamp_secs >= window_cutoff;
         let mut frame_changed = prev.versions.len() != curr.versions.len();
 
         for (key, curr_sample) in &curr.versions {
             match prev.versions.get(key) {
                 None => {
                     frame_changed = true;
-                    wars.entry(key.clone()).or_default().observe(curr_sample);
+                    if in_window {
+                        wars.entry(key.clone())
+                            .or_default()
+                            .observe(curr_sample, false);
+                    }
                 }
                 Some(prev_sample) => {
                     if prev_sample.resource_version != curr_sample.resource_version {
                         frame_changed = true;
-                        wars.entry(key.clone()).or_default().observe(curr_sample);
-                        if prev_sample.generation == curr_sample.generation {
-                            let attributed_to_target =
-                                match (target_managers, &curr_sample.last_manager) {
-                                    (Some(targets), Some(mgr)) => targets.contains(mgr),
-                                    (Some(_), None) => false,
-                                    (None, _) => true,
-                                };
-                            if attributed_to_target {
-                                *non_gen_churn.entry(key.clone()).or_default() += 1;
-                                if let Some(m) = &curr_sample.last_manager {
-                                    non_gen_managers
-                                        .entry(key.clone())
-                                        .or_default()
-                                        .insert(m.clone());
+                        if in_window {
+                            let tracker = wars.entry(key.clone()).or_insert_with(|| {
+                                let mut t = WriteWarTracker::default();
+                                t.observe(prev_sample, false);
+                                t
+                            });
+                            tracker.observe(curr_sample, true);
+                            if prev_sample.generation == curr_sample.generation {
+                                let attributed_to_target =
+                                    match (target_managers, &curr_sample.last_manager) {
+                                        (Some(targets), Some(mgr)) => targets.contains(mgr),
+                                        (Some(_), None) => false,
+                                        (None, _) => true,
+                                    };
+                                if attributed_to_target {
+                                    *non_gen_churn.entry(key.clone()).or_default() += 1;
+                                    if let Some(m) = &curr_sample.last_manager {
+                                        non_gen_managers
+                                            .entry(key.clone())
+                                            .or_default()
+                                            .insert(m.clone());
+                                    }
+                                } else {
+                                    // An intervening non-target write breaks consecutive
+                                    // target-only non-generation churn so legitimate 1:1
+                                    // external/target reactions do not trigger a hot-loop.
+                                    non_gen_churn.remove(key);
+                                    non_gen_managers.remove(key);
                                 }
+                            } else {
+                                // A spec generation advance resets single-writer non-gen churn
+                                // (though alternating writer tracking continues across spec edits).
+                                non_gen_churn.remove(key);
+                                non_gen_managers.remove(key);
                             }
-                        } else {
-                            // A spec generation advance resets single-writer non-gen churn
-                            // (though alternating writer tracking continues across spec edits).
-                            non_gen_churn.remove(key);
-                            non_gen_managers.remove(key);
                         }
                     }
                 }
@@ -647,6 +682,118 @@ mod tests {
                 managers: vec!["other-op".into(), "target-op".into()],
                 rv_changes: 3,
             }
+        );
+    }
+
+    #[test]
+    fn detects_add_delete_write_war_resets_intervening_churn_and_preserves_idle_periodic_baseline()
+    {
+        let k = key("svc");
+        let target = BTreeSet::from(["target-op".to_string()]);
+
+        // 1. Add/delete write war across generation bumps: Controller A adds `f:spec.f:loadBalancerClass`,
+        //    Controller B deletes it (other static fields keep `field_owners` non-empty).
+        let with_field = BTreeMap::from([
+            ("f:spec.f:type".into(), "helm".into()),
+            ("f:spec.f:loadBalancerClass".into(), "target-op".into()),
+        ]);
+        let without_field = BTreeMap::from([("f:spec.f:type".into(), "helm".into())]);
+        let add_del_frames = [
+            frame_with_fields(0, &k, Some(1), "1", Some("target-op"), with_field.clone()),
+            frame_with_fields(2, &k, Some(2), "2", Some("rival-op"), without_field.clone()),
+            frame_with_fields(4, &k, Some(3), "3", Some("target-op"), with_field.clone()),
+            frame_with_fields(6, &k, Some(4), "4", Some("rival-op"), without_field),
+            frame_with_fields(8, &k, Some(5), "5", Some("target-op"), with_field),
+        ];
+        assert_eq!(
+            evaluate_quiescence(&add_del_frames, 30, 3, Some(&target), None),
+            QuiescenceVerdict::TwoControllerWriteWar {
+                key: k.clone(),
+                managers: vec!["rival-op".into(), "target-op".into()],
+                rv_changes: 4,
+            }
+        );
+
+        // 2. Intervening non-target writes break consecutive target non-gen churn.
+        let reacting_frames = [
+            frame_with_fields(
+                0,
+                &k,
+                Some(1),
+                "1",
+                Some("ext"),
+                BTreeMap::from([("f:status.f:lb".into(), "ext".into())]),
+            ),
+            frame_with_fields(
+                2,
+                &k,
+                Some(1),
+                "2",
+                Some("target-op"),
+                BTreeMap::from([
+                    ("f:status.f:lb".into(), "ext".into()),
+                    ("f:status.f:synced".into(), "target-op".into()),
+                ]),
+            ),
+            frame_with_fields(
+                4,
+                &k,
+                Some(1),
+                "3",
+                Some("ext"),
+                BTreeMap::from([
+                    ("f:status.f:lb".into(), "ext".into()),
+                    ("f:status.f:synced".into(), "target-op".into()),
+                ]),
+            ),
+            frame_with_fields(
+                6,
+                &k,
+                Some(1),
+                "4",
+                Some("target-op"),
+                BTreeMap::from([
+                    ("f:status.f:lb".into(), "ext".into()),
+                    ("f:status.f:synced".into(), "target-op".into()),
+                ]),
+            ),
+            frame_with_fields(
+                8,
+                &k,
+                Some(1),
+                "5",
+                Some("ext"),
+                BTreeMap::from([
+                    ("f:status.f:lb".into(), "ext".into()),
+                    ("f:status.f:synced".into(), "target-op".into()),
+                ]),
+            ),
+            frame_with_fields(
+                10,
+                &k,
+                Some(1),
+                "6",
+                Some("target-op"),
+                BTreeMap::from([
+                    ("f:status.f:lb".into(), "ext".into()),
+                    ("f:status.f:synced".into(), "target-op".into()),
+                ]),
+            ),
+        ];
+        assert!(matches!(
+            evaluate_quiescence(&reacting_frames, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Settling { .. }
+        ));
+
+        // 3. Idle periodic schedule (`[0, 30, 330]` with `quiet_period = 30`) stays Quiescent.
+        let idle_periodic = [
+            frame_with_fields(0, &k, Some(1), "1", Some("target-op"), BTreeMap::new()),
+            frame_with_fields(30, &k, Some(1), "1", Some("target-op"), BTreeMap::new()),
+            frame_with_fields(330, &k, Some(1), "1", Some("target-op"), BTreeMap::new()),
+        ];
+        assert_eq!(
+            evaluate_quiescence(&idle_periodic, 30, 3, Some(&target), None),
+            QuiescenceVerdict::Quiescent { quiet_secs: 330 }
         );
     }
 }

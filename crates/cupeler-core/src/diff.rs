@@ -115,7 +115,13 @@ pub fn diff_observables_with_shadow_writes(
     let empty_uid_map = BTreeMap::new();
     let status_ownership = StatusOwnership::new(spec, footprint);
     let extra_status_keys = &spec.diff.extra_volatile_status_keys;
-    let target_mgrs = (!footprint.target_managers.is_empty()).then_some(&footprint.target_managers);
+    let child_target_managers: BTreeSet<String> = footprint
+        .target_managers
+        .iter()
+        .chain(&footprint.confirmed_field_managers)
+        .cloned()
+        .collect();
+    let target_mgrs = (!child_target_managers.is_empty()).then_some(&child_target_managers);
     let parsed_ignore_rules = parse_ignore_rules(&spec.diff.ignore_paths);
 
     // 1. Compare provisioned child objects.
@@ -142,6 +148,22 @@ pub fn diff_observables_with_shadow_writes(
                 mismatched_status_rules: Vec::new(),
             }),
             (Some(p), Some(s)) => {
+                if seed.recovery_evidence_keys.contains(key)
+                    && let Some(seed_shell) = seed.objects.get(key)
+                    && crate::canonical::canonicalize_value(&s.raw, true)
+                        == crate::canonical::canonicalize_value(&seed_shell.raw, true)
+                    && !s
+                        .managers()
+                        .any(|m| !crate::discovery::is_reserved_system_manager(m))
+                {
+                    divergences.push(ResourceDivergence {
+                        key: key.clone(),
+                        kind: DivergenceKind::MissingInShadow,
+                        detail: "recovery-evidence object exists in prod but was not reconciled by fresh controller".into(),
+                        mismatched_status_rules: Vec::new(),
+                    });
+                    continue;
+                }
                 let p_canon = canonicalize_child_object_with_parsed_rules(
                     p,
                     &empty_uid_map,
@@ -174,9 +196,8 @@ pub fn diff_observables_with_shadow_writes(
         .filter_map(|obj| obj.uid().map(ToString::to_string))
         .collect();
 
-    // 1b. Compare target-owned non-status fields on surviving co-managed objects
-    //     (either unambiguously pre-stripped paths, or paths confirmed manager actually
-    //     mutated inside the scratch shadow relative to the boot seed).
+    // 1a. Detect seeded non-child input existence mismatches (for example a stuck
+    //     terminating input in prod whose finalizer was completed & deleted in shadow).
     let all_non_child_keys: BTreeSet<ObjectKey> = prod
         .objects
         .keys()
@@ -184,9 +205,36 @@ pub fn diff_observables_with_shadow_writes(
         .filter(|key| !child_keys.contains(*key) && !is_noise_gvr(&key.gvr))
         .cloned()
         .collect();
+    let mut existence_diverged_keys = BTreeSet::new();
+    for key in &all_non_child_keys {
+        if footprint.allows_any(key)
+            && seed.objects.contains_key(key)
+            && prod.get(key).is_some() != shadow.get(key).is_some()
+        {
+            existence_diverged_keys.insert(key.clone());
+            let detail = if prod.get(key).is_some() {
+                "seeded input object was finalized and deleted by fresh controller but remains present in prod"
+            } else {
+                "seeded input object is present in shadow but missing in prod"
+            };
+            divergences.push(ResourceDivergence {
+                key: key.clone(),
+                kind: DivergenceKind::UnexpectedInShadow,
+                detail: detail.into(),
+                mismatched_status_rules: Vec::new(),
+            });
+        }
+    }
+
+    // 1b. Compare target-owned non-status fields on surviving co-managed objects
+    //     (either unambiguously pre-stripped paths, or paths confirmed manager actually
+    //     mutated inside the scratch shadow relative to the boot seed).
     let check_comanaged_mgrs =
         footprint.has_confirmed_managers() || !footprint.target_managers.is_empty();
     for key in &all_non_child_keys {
+        if existence_diverged_keys.contains(key) {
+            continue;
+        }
         let mut paths: BTreeSet<Vec<FieldPathSegment>> = seed
             .comanaged_field_paths
             .get(key)
@@ -271,8 +319,7 @@ pub fn diff_observables_with_shadow_writes(
     // 2. Compare controller-owned `.status` on non-child input objects.
     let mut all_status_keys = BTreeSet::new();
     for key in &all_non_child_keys {
-        if footprint.allows_status_output(key) || spec.status_strip.iter().any(|r| r.gvr == key.gvr)
-        {
+        if !existence_diverged_keys.contains(key) && footprint.allows_status_output(key) {
             all_status_keys.insert(key.clone());
         }
     }
@@ -1822,5 +1869,108 @@ mod tests {
         assert_eq!(divs.len(), 1);
         assert_eq!(divs[0].key, shared_svc_key);
         assert_eq!(divs[0].kind, DivergenceKind::SpecMismatch);
+    }
+
+    #[test]
+    fn detects_split_finalizer_delete_untouched_recovery_shell_and_shared_conditions_slice() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let dep_gvr = GvrSelector::new("apps", "v1", "deployments");
+        let term_key = ObjectKey::namespaced(route_gvr.clone(), "apps", "stuck-terminating");
+        let cond_key = ObjectKey::namespaced(route_gvr.clone(), "apps", "shared-cond");
+        let rec_key = ObjectKey::namespaced(dep_gvr.clone(), "apps", "orphaned-rec");
+
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            term_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {
+                    "name": "stuck-terminating",
+                    "namespace": "apps",
+                    "uid": "t-1",
+                    "deletionTimestamp": "2026-01-01T00:00:00Z",
+                    "finalizers": ["op.io/fin"]
+                },
+                "status": {"accepted": true}
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            cond_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "shared-cond", "namespace": "apps", "uid": "c-1"},
+                "status": {
+                    "conditions": [
+                        {"type": "OpReady", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+                    ]
+                }
+            }),
+        ));
+        prod.insert(StoredObject::new(
+            rec_key.clone(),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "orphaned-rec", "namespace": "apps", "uid": "rec-1", "labels": {"recovery": "true"}},
+                "spec": {"replicas": 1}
+            }),
+        ));
+
+        let mut spec = base_spec();
+        spec.status_strip = vec![StatusStripRule::shared_slice_by_field(
+            route_gvr.clone(),
+            vec!["status".into(), "conditions".into()],
+            "type",
+            "OpReady",
+        )];
+        spec.discovery.recovery_evidence = vec![cupeler_types::ChildSelector {
+            gvr: dep_gvr.clone(),
+            match_labels: BTreeMap::from([("recovery".into(), "true".into())]),
+            namespace: None,
+        }];
+        let footprint = DiscoveredFootprint {
+            input_gvrs: BTreeSet::from([route_gvr.clone(), dep_gvr.clone()]),
+            output_gvrs: BTreeSet::from([dep_gvr]),
+            status_output_gvrs: BTreeSet::from([route_gvr]),
+            ..DiscoveredFootprint::default()
+        };
+
+        let seed = crate::sanitize::sanitize_snapshot(&prod, &footprint, &spec, "apps");
+
+        // Shadow finalized & deleted `term_key`, converged `cond_key` with a newer
+        // `lastTransitionTime`, and NEVER touched the `rec_key` shell.
+        let mut shadow = ClusterSnapshot::default();
+        shadow.insert(StoredObject::new(
+            cond_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "shared-cond", "namespace": "apps", "uid": "c-1"},
+                "status": {
+                    "conditions": [
+                        {"type": "OpReady", "status": "True", "lastTransitionTime": "2026-12-18T12:00:00Z"}
+                    ]
+                }
+            }),
+        ));
+        shadow.insert(seed.objects[&rec_key].clone());
+
+        let divs = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
+        assert!(
+            divs.iter()
+                .any(|d| d.key == term_key && d.kind == DivergenceKind::UnexpectedInShadow),
+            "shadow finalizing a stuck prod input must report UnexpectedInShadow, got {divs:?}"
+        );
+        assert!(
+            !divs.iter().any(|d| d.key == cond_key),
+            "shared status.conditions slice with only lastTransitionTime diff must converge, got {divs:?}"
+        );
+        assert!(
+            divs.iter()
+                .any(|d| d.key == rec_key && d.kind == DivergenceKind::MissingInShadow),
+            "untouched recoveryEvidence shell must report MissingInShadow, got {divs:?}"
+        );
     }
 }

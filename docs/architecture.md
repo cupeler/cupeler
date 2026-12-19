@@ -107,17 +107,26 @@ flowchart TD
      (`SharedSliceByField`, such as Gateway API
      `status.parents[?(@.controllerName == '...')]`).
 4. **Boot Ephemeral Scratch Sandbox:** Provision an isolated
-   `cupeler-assay-<id>` `Namespace`, pre-seed a `kine` SQLite database (failing
-   with `CupelPhase::Inconclusive` / `AssayVerdict::SandboxFailed` if real
-   referenced `Namespace` objects are missing, projected via chunked Secrets,
-   while `ClusterPort::snapshot_cluster` guarantees real `v1/Namespace` objects
-   for referenced namespaces), start `kine` + `kube-apiserver`
-   (`--storage-media-type=application/json`, numeric `UID`/`GID`/`fsGroup =
-   65534`, `readOnlyRootFilesystem: true`, `sizeLimit`-bounded `emptyDir`s, and
-   `NET_BIND_SERVICE` capability on `kube-apiserver`), apply default-deny
+   `cupeler-assay-<id>` `Namespace` labeled with
+   `pod-security.kubernetes.io/enforce: restricted`, pre-seed a `kine` SQLite
+   database (failing with `CupelPhase::Inconclusive` /
+   `AssayVerdict::SandboxFailed` if real referenced `Namespace` objects are
+   missing, synthesizing credential-free `<ns>/default` `ServiceAccount`s with
+   `automountServiceAccountToken: false` for scratch Pod admission without
+   importing production credentials, and seeding deterministic CRD UIDs and
+   `status.storedVersions`, projected via chunked Secrets while
+   `ClusterPort::snapshot_cluster` guarantees real `v1/Namespace` objects),
+   start `kine` (`?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate`
+   and `--metrics-bind-address=0`) + `kube-apiserver` (`"kube-apiserver"` in
+   `command`, `--storage-media-type=application/json`,
+   `--disable-admission-plugins=MutatingAdmissionWebhook,ValidatingAdmissionWebhook,ResourceQuota`,
+   numeric `UID`/`GID`/`fsGroup = 65534`, `readOnlyRootFilesystem: true`,
+   `sizeLimit`-bounded `emptyDir`s, and `drop: ["ALL"]` with zero added
+   capabilities on unprivileged port `6443`), apply default-deny
    `NetworkPolicy` lockdown (plus paired positive-control and locked-down
-   egress canary Pods invoked with direct `nc` argv), and launch a cloned Pod of
-   the target operator pointing solely at the scratch `kube-apiserver`.
+   egress canary Pods invoked with direct `nc` argv and rejected leading-hyphen
+   hosts), and launch a cloned Pod of the target operator pointing solely at
+   the scratch `kube-apiserver`.
 5. **Wait for Shadow Quiescence & Canonical Diff:** Observe the scratch control
    plane until no mutations occur for `oracleQuietPeriodSeconds` (failing with
    `ShadowTimedOut` if `maxSettleTimeoutSeconds` is exceeded, or
@@ -131,63 +140,84 @@ flowchart TD
    `observedManagersTargetGeneration` so subsequent scheduled assays reuse them
    in 1 sandbox pass while new target generations reset cleanly, and preserving
    object-local `changed_comanaged_paths` from other in-scope non-reserved
-   patch writers without granting them cluster-wide ownership), triggering a
-   1-pass `RefiningFieldManagers` re-seed if newly confirmed managers change
-   the sanitized seed. Re-verify target `UID`, `generation`, rollout completion,
-   and `SanitizedSeed::digest()` before accepting results (ignoring target
-   status/`resourceVersion` noise; note that updates to `.status` on other
-   watched input objects still invalidate an active run via
-   `SnapshotChanged`, bounding retries at `MAX_SNAPSHOT_INVALIDATIONS = 3` and
+   patch writers without granting them cluster-wide ownership), booting a
+   1-pass `RefiningFieldManagers` re-seed directly from `Arc::new(refined_seed)`
+   (without re-listing the cluster) and preserving non-explicit confirmed
+   managers even when Pass 2 makes zero non-status writes. Check target `UID`,
+   `generation`, and rollout completion *before* interpreting terminal shadow
+   outcomes, and re-verify prod quiescence plus `SanitizedSeed::digest()`
+   (covering canonicalized replay status and child-classification sets) before
+   accepting results (bounding retries at `MAX_SNAPSHOT_INVALIDATIONS = 3` and
    recording `CupelPhase::Inconclusive` / `AssayVerdict::Inconclusive` rather
-   than false divergence). Normalize volatile fields (`resourceVersion`,
-   `managedFields`, `lastTransitionTime`, `selfLink`, empty vs. absent status
-   slices, server-allocated Service/PVC/Pod fields while preserving `"clusterIP":
-   "None"` on headless Services, intermediate child UID links, built-in
-   controller metadata stamps, and `spec.diff.ignorePaths`) and diff whole
-   canonical objects (`Live Prod Observable` vs. `Fresh Shadow Observable`).
+   than false divergence). Detect split finalizer delete drift
+   (`prod = Some`, `shadow = None` on seeded inputs) alongside `fieldsV1` `v:`
+   set-value finalizer selectors, normalize volatile fields (`resourceVersion`,
+   `managedFields`, `lastTransitionTime` including inside `SharedSliceByField`
+   `status.conditions` rules, `selfLink`, empty vs. absent status slices,
+   server-allocated Service IP addresses while preserving requested
+   `ipFamilyPolicy` and headless `"clusterIP": "None"`, directly provisioned
+   `Pod` `kube-api-access-*` SA token volumes, bound PVC provisioner/node
+   annotations, intermediate child UID links, built-in controller metadata
+   stamps, and `spec.diff.ignorePaths`) and diff whole canonical objects
+   (`Live Prod Observable` vs. `Fresh Shadow Observable`).
 6. **Guarded Remediation (`audit` vs. `remediate`):**
-   - *Same-namespace & target-SA enforcement:* `Cupel` targets are validated
-     against the `Cupel` namespace and `spec.discovery` selectors are bounded
-     by the target `ServiceAccount`'s RBAC (and verified pre-fence before any
-     scale-down); every delete/strip enforces target-SA impersonation,
-     `uid`/`resourceVersion` preconditions, and `remediation.maxScrubOps`.
-     Fences (`cupeler.org/fenced-by`) and circuit breakers
-     (`cupeler.org/circuit-broken-by`) enforce atomic mutual exclusion over
-     target ownership so concurrent sibling `Cupel`s wait cleanly for release and
-     reassess rather than mixing control annotations or clobbering
-     `pre-fence-replicas`.
+   - *Same-namespace, target-SA & conditional target-revision enforcement:*
+     `Cupel` targets are validated against the `Cupel` namespace and
+     `spec.discovery` / `spec.statusStrip` selectors are bounded by the target
+     `ServiceAccount`'s RBAC (retrying `UnauthorizedDiscoveryPolicy` and
+     `DiscoveryIncomplete` on the periodic schedule so external RBAC grants
+     recover without editing the `Cupel`, and verifying scrub RBAC pre-fence
+     before any scale-down); every delete/strip enforces target-SA
+     impersonation, `uid`/`resourceVersion` preconditions (treating
+     already-terminating finalizing objects matching `uid` as idempotently
+     deleted on retry), and `remediation.maxScrubOps` plus a
+     `MAX_FENCE_PLAN_BYTES = 128 KiB` serialized-plan ceiling
+     (`FencePlanTooLarge`). Fence, circuit-breaker, and bounce writes carry
+     `TargetExpectedRevision` (`uid` + `generation`) so a concurrent rollout or
+     same-name replacement returns `Conflict` and is left untouched. Fences
+     (`cupeler.org/fenced-by`) and circuit breakers
+     (`cupeler.org/circuit-broken-by`) enforce exact owner mutual exclusion so
+     concurrent sibling `Cupel`s wait cleanly and read-only `Audit` `Cupel`s
+     never clear unowned manual latches.
    - *In-memory / missed-event drift* (prod lacks objects or status that a
-     clean start creates): `BounceTargetPods`, followed by waiting for rollout
-     completion (`observedGeneration >= generation`, `status.replicas ==
-     spec.replicas` so surge pods finish scaling down, `updatedReplicas`, and
-     `availableReplicas`) and a fresh `prodQuietPeriodSeconds` window before
-     re-assaying.
+     clean start creates, including missing-in-prod controller `.status`):
+     `BounceTargetPods`, followed by waiting for rollout AND old-pod
+     termination completion (`observedGeneration >= generation`,
+     `status.replicas == spec.replicas`, `terminatingReplicas == 0`,
+     `live_owned_pods <= desired`, `updatedReplicas`, and `availableReplicas`),
+     refreshing `lastRemediationAtSecs` throughout rollout so a full fresh
+     `prodQuietPeriodSeconds` window runs after the new pods are ready.
    - *Leftover `.status` or orphaned child objects* (prod retains state that a
      clean start omits or mismatches): strict 2-phase ordering—write
      `Remediating` + `ActiveTargetLock` and **FenceTarget** (pause annotation /
-     scale to `0`, persisting `generation` and `fenced_at_secs` in
+     scale to `0`, persisting `assay_id`, `generation`, and `fenced_at_secs` in
      `PersistedFencePlan`), wait for `are_pods_terminated()` (`observedGeneration
      >= generation`, zero `status.replicas`, and confirmation from
      `terminatingReplicas` or live owned `Pod`s, bounded by
      `MAX_FENCE_DRAIN_WAIT_SECS = 120`, immediately cancelling obsolete scrubs via
      `FenceCancelled` without running scrub actions if `Cupel` switches away
-     from `Remediate` or bumps generation mid-drain), then execute
+     from `Remediate` or bumps generation mid-drain, or aborting via
+     `ScrubAbandoned` if `cupeler.org/fence-plan` is missing/corrupted), execute
      **ScrubOrphanedObject / ScrubStaleStatus** inside a single shared
      `drive_active_fence` executor that aborts cleanly (`ScrubAbandoned`,
      restoring replicas and counting the attempt) on terminal
      `Forbidden`/`Conflict`/`Invalid` errors while retrying transient `Transport`
-     errors, **UnfenceAndRestartTarget**, and wait for rollout + fresh quiet
+     errors, durably persist the attempt receipt (`lastRemediationAssayId`,
+     `remediationAttempts`, `remediationGeneration`, `lastRemediationAtSecs`)
+     *before* calling **UnfenceAndRestartTarget** so a crash across the
+     unfence/status gap never double-fences, and wait for rollout + fresh quiet
      period.
    - *Two-controller SSA oscillation / write war*: **CircuitBreak** persists
-     `ActiveTargetLock` ahead of scale-down (`Remediating` ->
+     `ActiveTargetLock` ahead of mutation (`Remediating` ->
      `CircuitBreakingTarget`), records `circuit-broken-by` /
      `circuit-broken-generation` / `pre-fence-replicas`, applies the pause
-     annotation, and scales the offending `Deployment` to `0`, clearing cleanly
-     on `Cupel` deletion, invalid spec edit, target edit, or `Cupel`
-     generation/mode reset (and allowing observer `Cupel`s in `CircuitBroken` to
-     reassess cleanly once the breaker owner removes the live latch).
-     Single-writer churn (`SingleControllerHotLoop`) is report-only and never
-     scales to `0`.
+     annotation, and scales the offending `Deployment` to `0` when
+     `allowScaleToZeroCircuitBreak` is `true` (or settles cleanly as a
+     pause-only breaker when `false`), clearing cleanly on `Cupel` deletion,
+     invalid spec edit, target edit, or `Cupel` generation/mode reset (and
+     polling periodically from observer `Cupel`s so siblings reassess once the
+     breaker owner removes the live latch). Single-writer churn
+     (`SingleControllerHotLoop`) is report-only and never scales to `0`.
 
 ---
 
@@ -197,31 +227,43 @@ flowchart TD
    `POST`ing objects to a fresh `kube-apiserver` regenerates `metadata.uid` and
    resets `metadata.generation` to `1`. That breaks controllers deriving child
    names or hashes from parent `UID`, and causes `status.observedGeneration`
-   (`1` vs. prod's `N`) mismatches. `cupeler-sandbox` writes rows idempotently
-   into the `k3s-io/kine` SQLite schema (`CREATE TABLE kine (...)` using
-   upstream `DefaultStorageFactory` + `SpecialDefaultResourcePrefixes` keys,
-   while preserving real `v1/Namespace` objects), stripping `resourceVersion`
-   and preserving exact `metadata.uid` and `generation`.
+   (`1` vs. prod's `N`) mismatches. `cupeler-sandbox` writes MVCC head rows
+   idempotently into the `k3s-io/kine` SQLite schema (`CREATE TABLE kine (...)`
+   using upstream `DefaultStorageFactory` + `SpecialDefaultResourcePrefixes`
+   keys sharing the single built-in Kubernetes group table with `cupeler-core`,
+   preserving real `v1/Namespace` objects, and synthesizing credential-free
+   `<ns>/default` `ServiceAccount`s for Pod admission), stripping
+   `resourceVersion` and preserving exact `metadata.uid` and `generation`.
 2. **Environment-Owned `.status` Replay Stub (`replayExternalStatus`):**
    A scratch sandbox runs without `kubelet`, cloud load-balancer controllers, or
    core `Deployment` controllers. When the shadow operator provisions a child
    object (such as a `Service` or `Deployment`) matching a prod key captured
-   before sanitization, `cupeler`'s replay stub patches the saved
-   environment-owned `.status` fragment (e.g., `Service.status.loadBalancer.ingress`)
-   onto the scratch object so status-dependent reconcilers can finish converging.
+   before sanitization—excluding target-owned `.status` fields and merging
+   shared slices without overwriting shadow target entries—`cupeler`'s replay
+   stub patches the saved environment-owned `.status` fragment (e.g.,
+   `Service.status.loadBalancer.ingress`) onto the scratch object so
+   status-dependent reconcilers can finish converging.
 3. **Default-Deny Egress `NetworkPolicy` & Secret/Token Isolation:**
-   Shadow operator Pods strip `envFrom`, non-allowlisted `env` variables,
-   non-allowlisted `volumes`/`volumeMounts`, `ports` (`hostPort`),
+   Shadow operator Pods strip `envFrom`, non-allowlisted `env` variables (and
+   reject `valueFrom` on allowlisted env vars so `fieldRef`/`secretKeyRef`
+   cannot leak or inject the sandbox namespace), non-allowlisted or unsafe
+   `volumes`/`volumeMounts` (fail-closed validation rejecting `hostPath`,
+   `persistentVolumeClaim`, `csi`, and `projected` `serviceAccountToken`
+   sources), `ports` (`hostPort`), probes (`livenessProbe`, `readinessProbe`,
+   `startupProbe`), `lifecycle`, `podAffinity`/`podAntiAffinity` and
+   `topologySpreadConstraints` (preserving `nodeAffinity` only),
    `volumeDevices`, `priorityClassName`, and `imagePullSecrets` (unless
-   explicitly opted in via `podOverrides.imagePullSecrets`), disambiguate any
-   `cupeler-tmp` volume name conflict and bound `emptyDir` volumes with
-   `sizeLimit`, build hardened `SecurityContext` and `PodSecurityContext` from
-   allowlists (`runAsNonRoot: true`, numeric `runAsUser: 65532` fallback, non-zero
+   explicitly opted in via `podOverrides.imagePullSecrets`), disable
+   `enableServiceLinks`, apply reserved `KUBECONFIG`/`KUBERNETES_SERVICE_*` env
+   vars after user overrides, disambiguate any `cupeler-tmp` volume name
+   conflict and bound `emptyDir` volumes with `sizeLimit`, build hardened
+   `SecurityContext` and `PodSecurityContext` from allowlists inside a
+   `pod-security.kubernetes.io/enforce: restricted` namespace
+   (`runAsNonRoot: true`, numeric `runAsUser: 65532` fallback, non-zero
    UID/GID/`fsGroup`/`supplementalGroups` and `Localhost` seccomp only,
    `readOnlyRootFilesystem: true`, `drop: ["ALL"]`, `automountServiceAccountToken:
-   false`), use an injected `KUBECONFIG` pointing only at the scratch
-   `kube-apiserver`, and enforce strict `NetworkPolicy` rules (`Ingress`: allow
-   TCP `6443` only from the shadow Pod and `cupeler` controller namespace;
+   false`), and enforce strict `NetworkPolicy` rules (`Ingress`: allow TCP
+   `6443` only from the shadow Pod and `cupeler` controller namespace;
    `Egress`: allow TCP `6443` to the scratch apiserver Pod only). Stateful
    operators cannot reach production backends or secrets during an assay.
 4. **Leader-Election & Container Overrides (`podOverrides`):**
@@ -229,10 +271,11 @@ flowchart TD
    (or require explicit selection on multi-container Pods via
    `InvalidManifest`), strip both single-dash (`-kubeconfig`, `-master`,
    `-leader-elect`) and double-dash CLI flag forms across `command` and `args`,
-   rewrite leader-election flags to `false`, and sanitize target
-   `coordination.k8s.io/v1` `Lease`s from the scratch seed so the shadow
-   controller begins reconciling immediately without waiting out a prod lease
-   TTL.
+   rewrite leader-election flags to `false`, and drop noise `Event`s and
+   `coordination.k8s.io/v1` `Lease`s (matching `spec.holderIdentity` prefixes
+   as well as manager/name hints for hashed Kubebuilder `Lease`s) from the
+   scratch seed so the shadow controller begins reconciling immediately without
+   waiting out a prod lease TTL or tripping `SnapshotChanged` on renewals.
 
 ---
 
@@ -248,18 +291,21 @@ ESR explorer**:
   with `assayRunCounter`, `activeTargetLock`, `snapshotInvalidationCount`,
   `observedFieldManagers`, `observedManagersTargetUid`,
   `observedManagersTargetGeneration`, `discoveryHasWildcardRbac`,
-  `discoveryHasUnversionedCrd`, `nextAssayAtSecs`, `lastRemediationAtSecs`, and
-  bounded `remediationAttempts`, target-UID/generation and
-  `SanitizedSeed::digest()`-bound `cupeler-assay-*` sandboxes, and
-  `cupeler.org/fenced-by`, `cupeler.org/pre-fence-replicas`,
+  `discoveryHasUnversionedCrd`, `nextAssayAtSecs`, `lastRemediationAtSecs`,
+  `lastRemediationAssayId`, and bounded `remediationAttempts`,
+  target-UID/generation and `SanitizedSeed::digest()`-bound `cupeler-assay-*`
+  sandboxes, and `cupeler.org/fenced-by`, `cupeler.org/pre-fence-replicas`,
   `cupeler.org/fence-plan`, `cupeler.org/circuit-broken`,
   `cupeler.org/circuit-broken-by`, and `cupeler.org/circuit-broken-generation`
   annotations on the target `Deployment`). Mid-flight `ControllerRestart`,
-  generalized transient port write faults (including write-ahead circuit-breaker
-  locking), sticky scrub `Forbidden`/`Conflict` faults, mid-drain `SwitchToAudit`
-  cancellations, invalid spec edits, and retargeting recover without leaking
-  sandboxes, leaving targets fenced or circuit-broken after deletion/retarget,
-  or losing pre-fence replica counts.
+  multi-write port fault countdowns (1st..Nth writes including write-ahead
+  circuit-breaker locking and the post-unfence/status gap), sticky scrub
+  `Forbidden`/`Conflict` faults, mid-drain `SwitchToAudit` cancellations,
+  `ShadowTimedOut`, `MAX_FENCE_DRAIN_WAIT_SECS` timeouts,
+  `RefiningFieldManagers` passes, autonomous `TimerRequeue` schedule deadlines,
+  invalid spec edits, and retargeting recover without leaking sandboxes,
+  leaving targets fenced or circuit-broken after deletion/retarget, or losing
+  pre-fence replica counts.
 - **ESR Properties Checked (`esr_checker.rs` & `esr_model.rs`):**
   1. **Termination (no fairness assumption):** Every cycle of system steps lies
      inside a closed strongly connected component (Tarjan SCC) and contains a
@@ -267,19 +313,24 @@ ESR explorer**:
   2. **Stability:** All states inside a closed resting component share the same
      canonical observable.
   3. **Declarative Resting Invariants:** Closed resting states must have zero
-     leaked sandboxes, zero leaked `activeTargetLock` entries or fence/pause/
-     circuit-breaker annotations on deletion or non-remediating/non-broken
-     rest, preserved built-in subcontroller children (e.g., `EndpointSlice`),
-     and restored replica counts.
-  4. **Clean-Start Convergence:** Every resting state's observable matches a
-     fresh `cupeler` controller started on the resting cluster with `Cupel.status`
-     and `cupeler`-owned sandboxes stripped.
+     leaked sandboxes, zero stuck-terminating `Cupel`s, no transient
+     `RunningShadow`/`Remediating` phases at rest, zero leaked
+     `activeTargetLock` entries or fence/pause/circuit-breaker annotations on
+     deletion or non-remediating/non-broken rest, preserved built-in
+     subcontroller children (e.g., `EndpointSlice`), and restored replica
+     counts.
+  4. **Clean-Start Convergence:** Every member of every reachable closed
+     resting SCC matches the clean-start oracle (a fresh `cupeler` controller
+     started on that resting cluster with `Cupel.status` and `cupeler`-owned
+     sandboxes stripped), while `Sim::digest()` hashes raw cluster JSON
+     (preserving `managedFields` and `resourceVersion`) so behaviorally
+     distinct runtime states are never collapsed.
 
 ### Dependency Contract & Abstraction-Gap Matrix
 
 | Component / Gap | Model Assumption (`esr_model.rs`) | Production Reality (`kube-apiserver` + `kine`) | Mitigation |
 | --- | --- | --- | --- |
-| **ClusterPort** | Atomic per-step operations with `resourceVersion`/`uid` CAS checks, target-SA RBAC enforcement, `NotFound` eviction, sticky scrub faults, and transient transport fault injection | Concurrent HTTP/TLS calls over `kube::Client` | Single-key controller queue, CAS preconditions, write-ahead locks, 2-phase drain (`DrainFencedPods` / `terminatingReplicas`), and target-SA impersonation |
+| **ClusterPort** | Atomic per-step operations with `resourceVersion`/`uid`/target-revision CAS checks, target-SA RBAC enforcement, `NotFound` eviction, sticky scrub faults, and multi-write transient transport fault countdowns | Concurrent HTTP/TLS calls over `kube::Client` | Single-key controller queue, CAS + `TargetExpectedRevision` preconditions, write-ahead locks, durable `lastRemediationAssayId` receipts, 2-phase drain (`DrainFencedPods` / `terminatingReplicas`), and target-SA impersonation |
 | **Reconcile Atomicity** | Each `reconcile_cupel` call runs atomically between modeled steps | `kube-runtime` serializes per-object reconciles | Keep controller state strictly in cluster objects |
-| **Sandbox Lifecycle** | Abstract `SandboxBackend` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` settles cleanly, fails, or times out | Real `kine` + `kube-apiserver` + shadow Pod startup | Digest/target invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
-| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), periodic schedule advances, generalized + sticky port faults, and `ControllerRestart` faults | Unbounded cluster timeline | Multiple targeted scenarios + retry-bound + mutant tests in CI |
+| **Sandbox Lifecycle** | `InMemorySandboxBackend::with_simulator` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` validates seed namespaces, emits `managedFields`, and settles, fails, or times out | Real `kine` (WAL) + `kube-apiserver` (webhooks/ResourceQuota disabled) + shadow Pod startup | Digest/target/quiescence invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
+| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow timeouts, `RefiningFieldManagers`, and `ControllerRestart` faults | Unbounded cluster timeline | 11 targeted exhaustive scenarios + retry-bound + mutant tests in CI |

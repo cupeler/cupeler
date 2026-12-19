@@ -195,9 +195,12 @@ fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-fn has_non_timer_cycle<S>(nodes: &[GraphNode<S>], members: &[usize]) -> Option<Vec<usize>> {
+fn has_non_timer_cycle<S>(
+    nodes: &[GraphNode<S>],
+    members: &[usize],
+    local_id: &mut [usize],
+) -> Option<Vec<usize>> {
     let n = members.len();
-    let mut local_id = vec![usize::MAX; nodes.len()];
     for (idx, &m) in members.iter().enumerate() {
         local_id[m] = idx;
     }
@@ -209,16 +212,22 @@ fn has_non_timer_cycle<S>(nodes: &[GraphNode<S>], members: &[usize]) -> Option<V
             }
         }
     }
+    let mut found = None;
     for sub in tarjan_scc(&adj) {
         if sub.len() > 1 {
-            return Some(sub.into_iter().map(|i| members[i]).collect());
+            found = Some(sub.into_iter().map(|i| members[i]).collect());
+            break;
         }
         let u = sub[0];
         if adj[u].contains(&u) {
-            return Some(vec![members[u]]);
+            found = Some(vec![members[u]]);
+            break;
         }
     }
-    None
+    for &m in members {
+        local_id[m] = usize::MAX;
+    }
+    found
 }
 
 /// Checks Termination, Stability, Clean-Start Convergence, and an optional
@@ -255,11 +264,13 @@ where
     depth[0] = 0;
     let mut queue = VecDeque::from([0usize]);
     while let Some(id) = queue.pop_front() {
-        let edges = graph.nodes[id].edges.clone();
-        for (step, to, _) in edges {
+        let edge_len = graph.nodes[id].edges.len();
+        for edge_idx in 0..edge_len {
+            let to = graph.nodes[id].edges[edge_idx].1;
             if !seen[to] {
                 seen[to] = true;
                 depth[to] = depth[id] + 1;
+                let step = graph.nodes[id].edges[edge_idx].0.clone();
                 graph.nodes[to].parent = Some((id, step));
                 queue.push_back(to);
             }
@@ -287,10 +298,14 @@ where
         }
     }
 
+    let mut local_id = vec![usize::MAX; n];
     let mut resting_components = 0usize;
     let mut violations = Vec::new();
 
     for (cid, members) in comps.iter().enumerate() {
+        if !seen[members[0]] {
+            continue;
+        }
         let has_leaving_system_edge = members
             .iter()
             .any(|&m| system_adj[m].iter().any(|&to| comp_of[to] != cid));
@@ -312,7 +327,9 @@ where
 
         resting_components += 1;
 
-        if has_any_cycle && let Some(cycle_nodes) = has_non_timer_cycle(&graph.nodes, members) {
+        if has_any_cycle
+            && let Some(cycle_nodes) = has_non_timer_cycle(&graph.nodes, members, &mut local_id)
+        {
             let first = *cycle_nodes
                 .iter()
                 .min_by_key(|&&m| depth[m])
@@ -351,13 +368,18 @@ where
             continue;
         }
 
-        let expected = oracle_for_resting(first);
-        if actual != expected {
-            violations.push(EsrViolation::OracleDivergence {
-                trace: path_to(&graph.nodes, first),
-                actual,
-                expected,
-            });
+        let mut ordered_members = members.clone();
+        ordered_members.sort_by_key(|&m| (depth[m], m));
+        for m in ordered_members {
+            let expected = oracle_for_resting(m);
+            if actual != expected {
+                violations.push(EsrViolation::OracleDivergence {
+                    trace: path_to(&graph.nodes, m),
+                    actual,
+                    expected,
+                });
+                break;
+            }
         }
     }
 
@@ -494,5 +516,53 @@ mod tests {
             }
             other => panic!("unexpected violations: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_timer_cycle_when_non_representative_state_diverges_from_oracle() {
+        let mut g = TransitionGraph::new(2);
+        g.add_edge(0, 1, "Timer", EdgeKind::SystemTimer);
+        g.add_edge(1, 0, "Reconcile", EdgeKind::System);
+
+        // Both observables are "A", but node 1 has oracle expectation "B".
+        // The checker must inspect every member of the closed resting SCC and
+        // report node 1's shortest trace rather than trusting representative node 0 alone.
+        let report = verify_transition_graph(
+            &mut g,
+            |_| "A".into(),
+            |s| if s == 0 { "A".into() } else { "B".into() },
+        );
+        match report.violations.as_slice() {
+            [
+                EsrViolation::OracleDivergence {
+                    trace,
+                    actual,
+                    expected,
+                },
+            ] => {
+                assert_eq!(trace, &vec!["\"Timer\"".to_string()]);
+                assert_eq!(actual, "A");
+                assert_eq!(expected, "B");
+            }
+            other => panic!("expected OracleDivergence for node 1, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_unreachable_scc_outside_root_component() {
+        let mut g = TransitionGraph::new(4);
+        // Reachable resting state 0 -> 1.
+        g.add_edge(0, 1, "Reconcile", EdgeKind::System);
+        // Unreachable non-timer livelock cycle 2 <-> 3.
+        g.add_edge(2, 3, "Spin", EdgeKind::System);
+        g.add_edge(3, 2, "Spin", EdgeKind::System);
+
+        let report = verify_transition_graph(
+            &mut g,
+            |s| if s <= 1 { "ok".into() } else { "bad".into() },
+            |_| "ok".into(),
+        );
+        assert!(report.violations.is_empty());
+        assert_eq!(report.resting_components, 1);
     }
 }

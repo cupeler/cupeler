@@ -65,7 +65,10 @@ fn check_unknown_fields_against_schema(
                         &eff.additional_properties
                     {
                         check_unknown_fields_against_schema(child, ap, &child_path)?;
-                    } else if eff.additional_properties.is_none() {
+                    } else if matches!(
+                        &eff.additional_properties,
+                        None | Some(JSONSchemaPropsOrBool::Bool(false))
+                    ) {
                         return Err(CliError::Validation(format!(
                             "unknown field `{child_path}`"
                         )));
@@ -76,6 +79,19 @@ fn check_unknown_fields_against_schema(
                     let child_path = format!("{path}.{k}");
                     check_unknown_fields_against_schema(child, ap, &child_path)?;
                 }
+            } else if matches!(
+                &eff.additional_properties,
+                Some(JSONSchemaPropsOrBool::Bool(false))
+            ) && let Some((k, _)) = map.iter().next()
+            {
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                return Err(CliError::Validation(format!(
+                    "unknown field `{child_path}`"
+                )));
             }
             Ok(())
         }
@@ -223,6 +239,37 @@ pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
             }
             let raw_json: serde_json::Value = serde_yaml_ng::from_value(raw.clone())
                 .map_err(|e| CliError::Validation(e.to_string()))?;
+            if let Some(meta_val) = raw_json.get("metadata") {
+                let Some(meta_obj) = meta_val.as_object() else {
+                    return Err(CliError::Validation(
+                        "`metadata` must be a YAML mapping".into(),
+                    ));
+                };
+                for k in meta_obj.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        "annotations"
+                            | "creationTimestamp"
+                            | "deletionGracePeriodSeconds"
+                            | "deletionTimestamp"
+                            | "finalizers"
+                            | "generateName"
+                            | "generation"
+                            | "labels"
+                            | "managedFields"
+                            | "name"
+                            | "namespace"
+                            | "ownerReferences"
+                            | "resourceVersion"
+                            | "selfLink"
+                            | "uid"
+                    ) {
+                        return Err(CliError::Validation(format!(
+                            "unknown field `metadata.{k}`"
+                        )));
+                    }
+                }
+            }
             let crd = Cupel::crd();
             if let Some(root_schema) = crd
                 .spec
@@ -390,6 +437,10 @@ mod tests {
                 "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namespace: tenant\nspec:\n  targetRef:\n    kind: StatefulSet\n    name: op\n    namespace: kube-system\n  prodQuietPeriodSeconds: 0\n",
                 "Deployment",
             ),
+            (
+                "apiVersion: cupeler.org/v1alpha1\nkind: Cupel\nmetadata:\n  name: x\n  namesapce: tenant\nspec:\n  targetRef:\n    name: op\n    namespace: kube-system\n",
+                "metadata.namesapce",
+            ),
         ];
 
         for (yaml, needle) in invalid_cases {
@@ -405,5 +456,51 @@ mod tests {
                 "expected `{needle}` in validation error `{msg}`"
             );
         }
+    }
+
+    #[test]
+    fn check_unknown_fields_rejects_additional_properties_false() {
+        let mut props = std::collections::BTreeMap::new();
+        props.insert(
+            "known".to_string(),
+            JSONSchemaProps {
+                type_: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        let strict_with_props = JSONSchemaProps {
+            type_: Some("object".to_string()),
+            properties: Some(props),
+            additional_properties: Some(JSONSchemaPropsOrBool::Bool(false)),
+            ..Default::default()
+        };
+        assert!(
+            check_unknown_fields_against_schema(
+                &serde_json::json!({"known": "ok"}),
+                &strict_with_props,
+                "spec"
+            )
+            .is_ok()
+        );
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"known": "ok", "extra": 1}),
+            &strict_with_props,
+            "spec",
+        )
+        .expect_err("additionalProperties: false must reject unknown field");
+        assert!(err.to_string().contains("spec.extra"));
+
+        let strict_empty_object = JSONSchemaProps {
+            type_: Some("object".to_string()),
+            additional_properties: Some(JSONSchemaPropsOrBool::Bool(false)),
+            ..Default::default()
+        };
+        let err = check_unknown_fields_against_schema(
+            &serde_json::json!({"unexpected": true}),
+            &strict_empty_object,
+            "spec",
+        )
+        .expect_err("additionalProperties: false without properties must reject keys");
+        assert!(err.to_string().contains("spec.unexpected"));
     }
 }

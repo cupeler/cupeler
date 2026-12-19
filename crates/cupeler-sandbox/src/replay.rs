@@ -25,6 +25,9 @@ fn contains_fragment(existing: &Value, fragment: &Value) -> bool {
         (Value::Object(e), Value::Object(f)) => f
             .iter()
             .all(|(k, v)| e.get(k).is_some_and(|ev| contains_fragment(ev, v))),
+        (Value::Array(e), Value::Array(f)) => f
+            .iter()
+            .all(|fi| e.iter().any(|ei| contains_fragment(ei, fi))),
         (a, b) => a == b,
     }
 }
@@ -34,6 +37,13 @@ fn deep_merge(dst: &mut Value, src: &Value) {
         (Value::Object(d), Value::Object(s)) => {
             for (k, v) in s {
                 deep_merge(d.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (Value::Array(d), Value::Array(s)) => {
+            for item in s {
+                if !d.iter().any(|existing| contains_fragment(existing, item)) {
+                    d.push(item.clone());
+                }
             }
         }
         (d, s) => *d = s.clone(),
@@ -110,6 +120,49 @@ mod tests {
         apply_status_replay(&mut obj.raw, &patches[0].status_fragment);
         scratch.insert(obj);
 
+        assert!(compute_status_replays(&scratch, &replay_map).is_empty());
+    }
+
+    #[test]
+    fn replays_shared_slice_external_entries_without_overwriting_target_entries() {
+        let route_key = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
+            "apps",
+            "r1",
+        );
+        let replay_map = BTreeMap::from([(
+            route_key.clone(),
+            json!({"parents": [{"controllerName": "other.io/gw", "accepted": true}]}),
+        )]);
+        let mut scratch = ClusterSnapshot::default();
+        scratch.insert(StoredObject::new(
+            route_key.clone(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "TCPRoute",
+                "metadata": {"name": "r1", "namespace": "apps"},
+                "status": {
+                    "parents": [{"controllerName": "minkgw.io/gw", "accepted": true}]
+                }
+            }),
+        ));
+
+        let patches = compute_status_replays(&scratch, &replay_map);
+        assert_eq!(patches.len(), 1);
+        let mut obj = scratch.get(&route_key).expect("route").clone();
+        apply_status_replay(&mut obj.raw, &patches[0].status_fragment);
+        scratch.insert(obj);
+
+        let parents = scratch.get(&route_key).expect("route").raw["status"]["parents"]
+            .as_array()
+            .expect("parents array");
+        assert_eq!(parents.len(), 2);
+        assert!(
+            parents
+                .iter()
+                .any(|p| p["controllerName"] == "minkgw.io/gw")
+        );
+        assert!(parents.iter().any(|p| p["controllerName"] == "other.io/gw"));
         assert!(compute_status_replays(&scratch, &replay_map).is_empty());
     }
 }

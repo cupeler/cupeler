@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use cupeler_types::{PodOverrides, SandboxImages};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EmptyDirVolumeSource, EnvVar, KeyToPath, LocalObjectReference,
-    Namespace, Pod, PodSecurityContext, PodSpec, ProjectedVolumeSource, ResourceRequirements,
-    SeccompProfile, SecretProjection, SecurityContext, Volume, VolumeMount, VolumeProjection,
+    Affinity, Capabilities, Container, EmptyDirVolumeSource, EnvVar, KeyToPath,
+    LocalObjectReference, Namespace, Pod, PodSecurityContext, PodSpec, ProjectedVolumeSource,
+    ResourceRequirements, SeccompProfile, SecretProjection, SecurityContext, Volume, VolumeMount,
+    VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -93,6 +94,12 @@ fn clamp_dns_label(raw: &str) -> String {
     }
 }
 
+/// Computes the DNS-clamped (<= 63 char) isolated sandbox namespace name for `assay_id`.
+#[must_use]
+pub fn sandbox_namespace_name(assay_id: &str) -> String {
+    clamp_dns_label(&format!("cupeler-assay-{assay_id}"))
+}
+
 fn scratch_pod_security_context() -> PodSecurityContext {
     PodSecurityContext {
         run_as_non_root: Some(true),
@@ -107,7 +114,7 @@ fn scratch_pod_security_context() -> PodSecurityContext {
     }
 }
 
-fn scratch_container_security_context(add_net_bind_service: bool) -> SecurityContext {
+fn scratch_container_security_context() -> SecurityContext {
     SecurityContext {
         allow_privilege_escalation: Some(false),
         run_as_non_root: Some(true),
@@ -116,7 +123,7 @@ fn scratch_container_security_context(add_net_bind_service: bool) -> SecurityCon
         read_only_root_filesystem: Some(true),
         capabilities: Some(Capabilities {
             drop: Some(vec!["ALL".into()]),
-            add: add_net_bind_service.then(|| vec!["NET_BIND_SERVICE".into()]),
+            add: None,
         }),
         seccomp_profile: Some(SeccompProfile {
             type_: "RuntimeDefault".into(),
@@ -145,7 +152,8 @@ fn default_resources(
     }
 }
 
-/// Builds the isolated `cupeler-assay-<assay_id>` [`Namespace`].
+/// Builds the isolated `cupeler-assay-<assay_id>` [`Namespace`] enforcing the
+/// Kubernetes `restricted` Pod Security Standard.
 #[must_use]
 pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str) -> Namespace {
     let mut labels = BTreeMap::new();
@@ -159,6 +167,10 @@ pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str)
         "cupeler.org/cupel-name".into(),
         clamp_label_value(cupel_name),
     );
+    labels.insert(
+        "pod-security.kubernetes.io/enforce".into(),
+        "restricted".into(),
+    );
 
     let annotations = BTreeMap::from([
         ("cupeler.org/assay-id".into(), assay_id.into()),
@@ -168,7 +180,7 @@ pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str)
 
     Namespace {
         metadata: ObjectMeta {
-            name: Some(clamp_dns_label(&format!("cupeler-assay-{assay_id}"))),
+            name: Some(sandbox_namespace_name(assay_id)),
             labels: Some(labels),
             annotations: Some(annotations),
             ..Default::default()
@@ -315,7 +327,7 @@ fn canary_pod(
                     probe_host.into(),
                     probe_port.to_string(),
                 ]),
-                security_context: Some(scratch_container_security_context(false)),
+                security_context: Some(scratch_container_security_context()),
                 resources: Some(default_resources("10m", "32Mi", "100m", "64Mi")),
                 ..Default::default()
             }],
@@ -339,6 +351,7 @@ pub fn build_network_policy_canary_pods(
     images: &SandboxImages,
 ) -> Result<(Pod, Pod), SandboxError> {
     if probe_host.is_empty()
+        || probe_host.starts_with('-')
         || !probe_host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
@@ -415,6 +428,7 @@ pub fn build_scratch_apiserver_pod(
         },
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
             security_context: Some(scratch_pod_security_context()),
             init_containers: Some(vec![Container {
                 name: "copy-kine-seed".into(),
@@ -424,7 +438,7 @@ pub fn build_scratch_apiserver_pod(
                     "-c".into(),
                     "cat /seed/part-* > /var/lib/kine/state.db".into(),
                 ]),
-                security_context: Some(scratch_container_security_context(false)),
+                security_context: Some(scratch_container_security_context()),
                 resources: Some(default_resources("50m", "64Mi", "250m", "128Mi")),
                 volume_mounts: Some(vec![
                     VolumeMount {
@@ -447,9 +461,10 @@ pub fn build_scratch_apiserver_pod(
                     image: Some(images.kine_image.clone()),
                     args: Some(vec![
                         "--listen-address=127.0.0.1:2379".into(),
-                        "--endpoint=sqlite:///var/lib/kine/state.db".into(),
+                        "--endpoint=sqlite:///var/lib/kine/state.db?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate".into(),
+                        "--metrics-bind-address=0".into(),
                     ]),
-                    security_context: Some(scratch_container_security_context(false)),
+                    security_context: Some(scratch_container_security_context()),
                     resources: Some(default_resources("50m", "128Mi", "500m", "512Mi")),
                     volume_mounts: Some(vec![
                         VolumeMount {
@@ -468,11 +483,12 @@ pub fn build_scratch_apiserver_pod(
                 Container {
                     name: "kube-apiserver".into(),
                     image: Some(images.apiserver_image.clone()),
+                    command: Some(vec!["kube-apiserver".into()]),
                     args: Some(vec![
-                        "kube-apiserver".into(),
                         "--etcd-servers=http://127.0.0.1:2379".into(),
                         "--storage-media-type=application/json".into(),
                         "--authorization-mode=AlwaysAllow".into(),
+                        "--disable-admission-plugins=MutatingAdmissionWebhook,ValidatingAdmissionWebhook,ResourceQuota".into(),
                         "--secure-port=6443".into(),
                         "--allow-privileged=false".into(),
                         "--service-cluster-ip-range=10.96.0.0/16".into(),
@@ -483,7 +499,7 @@ pub fn build_scratch_apiserver_pod(
                         "--tls-private-key-file=/var/run/cupeler-tls/tls.key".into(),
                         "--client-ca-file=/var/run/cupeler-tls/ca.crt".into(),
                     ]),
-                    security_context: Some(scratch_container_security_context(true)),
+                    security_context: Some(scratch_container_security_context()),
                     resources: Some(default_resources("100m", "256Mi", "1000m", "1Gi")),
                     volume_mounts: Some(vec![
                         VolumeMount {
@@ -739,14 +755,52 @@ fn build_shadow_pod_security_context(
     }
 }
 
+fn validate_shadow_volume(vol: &Volume) -> Result<(), SandboxError> {
+    let has_safe_source = vol.empty_dir.is_some()
+        || vol.config_map.is_some()
+        || vol.secret.is_some()
+        || vol.downward_api.is_some()
+        || vol.projected.as_ref().is_some_and(|p| {
+            let sources = p.sources.as_deref().unwrap_or(&[]);
+            !sources.is_empty()
+                && sources.iter().all(|s| {
+                    s.service_account_token.is_none()
+                        && (s.config_map.is_some()
+                            || s.secret.is_some()
+                            || s.downward_api.is_some()
+                            || s.cluster_trust_bundle.is_some())
+                })
+        });
+    let sanitized = Volume {
+        name: vol.name.clone(),
+        empty_dir: vol.empty_dir.clone(),
+        config_map: vol.config_map.clone(),
+        secret: vol.secret.clone(),
+        downward_api: vol.downward_api.clone(),
+        projected: vol.projected.clone(),
+        ..Default::default()
+    };
+    if !has_safe_source || sanitized != *vol {
+        return Err(SandboxError::InvalidManifest(format!(
+            "allowlisted volume `{}` uses an unsupported or unsafe source for a restricted shadow Pod",
+            vol.name
+        )));
+    }
+    Ok(())
+}
+
 /// Clones the target `Deployment`'s primary container into an isolated shadow
 /// `Pod` connected solely to the scratch `kube-apiserver`.
 ///
-/// Strips production `envFrom`, non-allowlisted `env`, non-allowlisted
-/// `volumes`/`volumeMounts`, `ports`, `volumeDevices`, `imagePullSecrets`
-/// (unless explicitly opted in via `podOverrides.imagePullSecrets`), and
-/// `priorityClassName`, while constructing allowlist-hardened `SecurityContext`
-/// settings (preserving only non-zero numeric IDs and `Localhost` seccomp profiles).
+/// Strips production `envFrom`, non-allowlisted or `valueFrom` `env`,
+/// non-allowlisted `volumes`/`volumeMounts` (rejecting unsafe volume sources
+/// such as `hostPath`, `persistentVolumeClaim`, `csi`, or `projected`
+/// `serviceAccountToken`), `ports`, probes/lifecycle hooks, `volumeDevices`,
+/// `imagePullSecrets` (unless explicitly opted in via
+/// `podOverrides.imagePullSecrets`), `podAffinity`/`podAntiAffinity`,
+/// `topologySpreadConstraints`, and `priorityClassName`, while constructing
+/// allowlist-hardened `SecurityContext` settings and disabling Kubernetes
+/// service link injection (`enableServiceLinks: false`).
 pub fn build_shadow_pod(
     prod_deployment: &Deployment,
     sandbox_ns: &str,
@@ -761,6 +815,10 @@ pub fn build_shadow_pod(
     let mut container = select_target_container(prod_deployment, pod_tpl, overrides)?;
     container.ports = None;
     container.volume_devices = None;
+    container.liveness_probe = None;
+    container.readiness_probe = None;
+    container.startup_probe = None;
+    container.lifecycle = None;
 
     let (new_cmd, new_args) = rewrite_command_and_args(
         container.command.take().unwrap_or_default(),
@@ -800,9 +858,21 @@ pub fn build_shadow_pod(
         .env
         .unwrap_or_default()
         .into_iter()
-        .filter(|ev| allowed_envs.contains(ev.name.as_str()))
+        .filter(|ev| ev.value_from.is_none() && allowed_envs.contains(ev.name.as_str()))
         .map(|ev| (ev.name.clone(), ev))
         .collect();
+    for (k, v) in &overrides.env {
+        env_map.insert(
+            k.clone(),
+            EnvVar {
+                name: k.clone(),
+                value: Some(v.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    // Reserved scratch apiserver routing variables always take precedence over
+    // user overrides so shadow traffic cannot be redirected outside the sandbox.
     for (k, v) in [
         ("KUBECONFIG", "/var/run/cupeler/kubeconfig"),
         ("KUBERNETES_SERVICE_HOST", scratch_service_ip),
@@ -817,16 +887,6 @@ pub fn build_shadow_pod(
             },
         );
     }
-    for (k, v) in &overrides.env {
-        env_map.insert(
-            k.clone(),
-            EnvVar {
-                name: k.clone(),
-                value: Some(v.clone()),
-                ..Default::default()
-            },
-        );
-    }
     container.env = Some(env_map.into_values().collect());
 
     let hardened_container_sc =
@@ -834,13 +894,13 @@ pub fn build_shadow_pod(
     let container_uid = hardened_container_sc.run_as_user.filter(|&u| u > 0);
     container.security_context = Some(hardened_container_sc);
 
-    let mut volumes: Vec<Volume> = pod_tpl
-        .volumes
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|v| v.name != "cupeler-kubeconfig" && allowed_volumes.contains(v.name.as_str()))
-        .collect();
+    let mut volumes = Vec::new();
+    for vol in pod_tpl.volumes.clone().unwrap_or_default() {
+        if vol.name != "cupeler-kubeconfig" && allowed_volumes.contains(vol.name.as_str()) {
+            validate_shadow_volume(&vol)?;
+            volumes.push(vol);
+        }
+    }
     volumes.push(Volume {
         name: "cupeler-kubeconfig".into(),
         secret: Some(k8s_openapi::api::core::v1::SecretVolumeSource {
@@ -891,6 +951,13 @@ pub fn build_shadow_pod(
         )
     };
 
+    let affinity = pod_tpl.affinity.as_ref().and_then(|a| {
+        a.node_affinity.as_ref().map(|na| Affinity {
+            node_affinity: Some(na.clone()),
+            ..Default::default()
+        })
+    });
+
     let dep_name = prod_deployment.metadata.name.as_deref().unwrap_or("target");
 
     Ok(Pod {
@@ -908,6 +975,7 @@ pub fn build_shadow_pod(
         },
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
             service_account_name: None,
             service_account: None,
             security_context: Some(build_shadow_pod_security_context(
@@ -917,9 +985,9 @@ pub fn build_shadow_pod(
             image_pull_secrets,
             node_selector: pod_tpl.node_selector.clone(),
             tolerations: pod_tpl.tolerations.clone(),
-            affinity: pod_tpl.affinity.clone(),
+            affinity,
             priority_class_name: None,
-            topology_spread_constraints: pod_tpl.topology_spread_constraints.clone(),
+            topology_spread_constraints: None,
             runtime_class_name: pod_tpl.runtime_class_name.clone(),
             containers: vec![container],
             volumes: Some(volumes),
@@ -949,6 +1017,12 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(labels["cupeler.org/cupel-name"].len(), 63);
+        assert_eq!(
+            labels
+                .get("pod-security.kubernetes.io/enforce")
+                .map(String::as_str),
+            Some("restricted")
+        );
         let annotations = ns.metadata.annotations.expect("annotations");
         assert_eq!(annotations["cupeler.org/cupel-name"], long_name);
 
@@ -1002,7 +1076,13 @@ mod tests {
         assert_eq!(api_pod_sc.run_as_group, Some(65534));
         assert_eq!(api_pod_sc.fs_group, Some(65534));
         assert_eq!(api_spec.automount_service_account_token, Some(false));
+        assert_eq!(api_spec.enable_service_links, Some(false));
         assert_eq!(api_spec.containers.len(), 2);
+        let kine_args = api_spec.containers[0].args.as_ref().expect("kine args");
+        assert!(kine_args.iter().any(|a| {
+            a.contains("?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate")
+        }));
+        assert!(kine_args.contains(&"--metrics-bind-address=0".to_string()));
         let apiserver_sc = api_spec.containers[1]
             .security_context
             .as_ref()
@@ -1014,15 +1094,24 @@ mod tests {
                 .capabilities
                 .as_ref()
                 .and_then(|c| c.add.as_ref()),
-            Some(&vec!["NET_BIND_SERVICE".to_string()])
+            None
         );
         assert_eq!(api_spec.init_containers.expect("init").len(), 1);
+        assert_eq!(
+            api_spec.containers[1].command,
+            Some(vec!["kube-apiserver".to_string()])
+        );
         let api_args = api_spec.containers[1]
             .args
             .as_ref()
             .expect("apiserver args");
+        assert!(!api_args.contains(&"kube-apiserver".to_string()));
         assert!(api_args.contains(&"--storage-media-type=application/json".to_string()));
         assert!(api_args.contains(&"--authorization-mode=AlwaysAllow".to_string()));
+        assert!(api_args.contains(
+            &"--disable-admission-plugins=MutatingAdmissionWebhook,ValidatingAdmissionWebhook,ResourceQuota"
+                .to_string()
+        ));
         assert!(
             api_args
                 .iter()
@@ -1105,6 +1194,15 @@ mod tests {
         assert!(
             build_network_policy_canary_pods(
                 "cupeler-assay-abc123",
+                "-e",
+                443,
+                &SandboxImages::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_network_policy_canary_pods(
+                "cupeler-assay-abc123",
                 "10.0.0.1",
                 0,
                 &SandboxImages::default(),
@@ -1153,6 +1251,12 @@ mod tests {
                             },
                             Volume {
                                 name: "allowed-cfg".into(),
+                                config_map: Some(
+                                    k8s_openapi::api::core::v1::ConfigMapVolumeSource {
+                                        name: "cfg".into(),
+                                        ..Default::default()
+                                    },
+                                ),
                                 ..Default::default()
                             },
                         ]),
@@ -1664,5 +1768,168 @@ mod tests {
                 .and_then(|e| e.size_limit.as_ref())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn shadow_pod_clears_probes_strips_value_from_protects_reserved_env_and_rejects_unsafe_volumes()
+    {
+        use k8s_openapi::api::core::v1::{
+            EnvVarSource, HostPathVolumeSource, Lifecycle, NodeAffinity, ObjectFieldSelector,
+            PersistentVolumeClaimVolumeSource, PodAffinity, PodAntiAffinity, Probe,
+            ServiceAccountTokenProjection, TopologySpreadConstraint,
+        };
+
+        let dep = Deployment {
+            metadata: ObjectMeta {
+                name: Some("hardened-op".into()),
+                namespace: Some("apps".into()),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                template: PodTemplateSpec {
+                    spec: Some(PodSpec {
+                        affinity: Some(Affinity {
+                            node_affinity: Some(NodeAffinity::default()),
+                            pod_affinity: Some(PodAffinity::default()),
+                            pod_anti_affinity: Some(PodAntiAffinity::default()),
+                        }),
+                        topology_spread_constraints: Some(vec![TopologySpreadConstraint {
+                            max_skew: 1,
+                            topology_key: "topology.kubernetes.io/zone".into(),
+                            when_unsatisfiable: "DoNotSchedule".into(),
+                            ..Default::default()
+                        }]),
+                        containers: vec![Container {
+                            name: "ctrl".into(),
+                            image: Some("op:v1".into()),
+                            liveness_probe: Some(Probe::default()),
+                            readiness_probe: Some(Probe::default()),
+                            startup_probe: Some(Probe::default()),
+                            lifecycle: Some(Lifecycle::default()),
+                            env: Some(vec![
+                                EnvVar {
+                                    name: "POD_NAMESPACE".into(),
+                                    value_from: Some(EnvVarSource {
+                                        field_ref: Some(ObjectFieldSelector {
+                                            field_path: "metadata.namespace".into(),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                                EnvVar {
+                                    name: "PLAIN_VAR".into(),
+                                    value: Some("ok".into()),
+                                    ..Default::default()
+                                },
+                            ]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let overrides = PodOverrides {
+            allowed_env_names: vec!["POD_NAMESPACE".into(), "PLAIN_VAR".into()],
+            env: BTreeMap::from([
+                ("KUBECONFIG".into(), "/evil/prod-kubeconfig".into()),
+                ("KUBERNETES_SERVICE_HOST".into(), "192.0.2.1".into()),
+            ]),
+            ..PodOverrides::default()
+        };
+        let shadow = build_shadow_pod(&dep, "cupeler-assay-1", "kc", "10.96.0.10", &overrides)
+            .expect("shadow pod");
+        let spec = shadow.spec.expect("spec");
+        assert_eq!(spec.enable_service_links, Some(false));
+        assert!(spec.topology_spread_constraints.is_none());
+        let aff = spec.affinity.expect("node affinity kept");
+        assert!(aff.node_affinity.is_some());
+        assert!(aff.pod_affinity.is_none());
+        assert!(aff.pod_anti_affinity.is_none());
+
+        let c = &spec.containers[0];
+        assert!(c.liveness_probe.is_none());
+        assert!(c.readiness_probe.is_none());
+        assert!(c.startup_probe.is_none());
+        assert!(c.lifecycle.is_none());
+
+        let env_map: BTreeMap<String, Option<String>> = c
+            .env
+            .as_ref()
+            .expect("env")
+            .iter()
+            .map(|e| (e.name.clone(), e.value.clone()))
+            .collect();
+        assert!(
+            !env_map.contains_key("POD_NAMESPACE"),
+            "valueFrom env var must not be copied via allowed_env_names"
+        );
+        assert_eq!(env_map.get("PLAIN_VAR"), Some(&Some("ok".into())));
+        assert_eq!(
+            env_map.get("KUBECONFIG"),
+            Some(&Some("/var/run/cupeler/kubeconfig".into()))
+        );
+        assert_eq!(
+            env_map.get("KUBERNETES_SERVICE_HOST"),
+            Some(&Some("10.96.0.10".into()))
+        );
+
+        // Unsafe allowlisted volumes (hostPath, PVC, projected serviceAccountToken) must be rejected.
+        let unsafe_volumes = [
+            Volume {
+                name: "bad-vol".into(),
+                host_path: Some(HostPathVolumeSource {
+                    path: "/etc".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                    claim_name: "prod-data".into(),
+                    read_only: Some(false),
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "bad-vol".into(),
+                projected: Some(ProjectedVolumeSource {
+                    sources: Some(vec![VolumeProjection {
+                        service_account_token: Some(ServiceAccountTokenProjection {
+                            path: "token".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        for bad_vol in unsafe_volumes {
+            let mut bad_dep = dep.clone();
+            bad_dep.spec.template.spec.as_mut().expect("spec").volumes = Some(vec![bad_vol]);
+            let bad_overrides = PodOverrides {
+                allowed_volume_names: vec!["bad-vol".into()],
+                ..PodOverrides::default()
+            };
+            assert!(
+                build_shadow_pod(
+                    &bad_dep,
+                    "cupeler-assay-1",
+                    "kc",
+                    "10.96.0.10",
+                    &bad_overrides
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -136,20 +136,35 @@ while :; do
     cleanup
     work=$(mktemp -d)
     rmdir "$work"
-    if git -c maintenance.auto=false -c gc.auto=0 fetch -q "$remote" "$badges_branch" 2>/dev/null; then
+    ls_rc=0
+    git ls-remote --exit-code "$remote" "refs/heads/$badges_branch" >/dev/null 2>&1 || ls_rc=$?
+    if [ "$ls_rc" -eq 0 ]; then
+        if ! git -c maintenance.auto=false -c gc.auto=0 fetch -q "$remote" "$badges_branch"; then
+            echo "publish-badges: could not fetch $badges_branch from $remote; not publishing" >&2
+            exit 1
+        fi
         add_worktree "$work" FETCH_HEAD
-    else
+    elif [ "$ls_rc" -eq 2 ]; then
         # First publication: an empty orphan branch.
+        git branch -D "$badges_branch" >/dev/null 2>&1 || true
         add_worktree "$work"
         (cd "$work" && git checkout -q --orphan "$badges_branch" && git rm -rfq . >/dev/null)
+    else
+        echo "publish-badges: could not query $remote for $badges_branch (exit $ls_rc); not publishing" >&2
+        exit 1
     fi
 
     out="$work/$branch"
     mkdir -p "$out"
     sh "$here/badge.sh" coverage "${percent}%" "$color" > "$out/coverage.svg"
     sh "$here/badge.sh" tests "$passed passed" brightgreen > "$out/tests.svg"
-    printf '{"branch":"%s","commit":"%s","lines_percent":%s,"tests_passed":%s}\n' \
-        "$branch" "$sha" "$percent" "$passed" > "$out/summary.json"
+    jq -n -c \
+        --arg branch "$branch" \
+        --arg commit "$sha" \
+        --argjson lines_percent "$percent" \
+        --argjson tests_passed "$passed" \
+        '{branch: $branch, commit: $commit, lines_percent: $lines_percent, tests_passed: $tests_passed}' \
+        > "$out/summary.json"
 
     git -C "$work" add -A
     if git -C "$work" diff --cached --quiet; then
