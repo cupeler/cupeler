@@ -446,7 +446,7 @@ fn persist_remediation_receipt(
 #[allow(clippy::too_many_arguments)]
 fn abort_fence_scrub(
     ctx: &ReconcileCtx<'_>,
-    target_st: &TargetWorkloadStatus,
+    carried_managers: Option<(Vec<String>, String, i64)>,
     receipt_assay_id: &str,
     restart_token: &str,
     summary_detail: String,
@@ -459,7 +459,6 @@ fn abort_fence_scrub(
         summary.message = Some(summary_detail);
         summary
     });
-    let carried_managers = carry_managers_before_mutation(ctx, target_st, true);
     let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(
         ctx,
         receipt_assay_id,
@@ -806,36 +805,48 @@ pub(super) fn drive_active_fence(
         .get(FENCE_PLAN_ANNOTATION)
         .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok());
 
-    let mut carried_fence_managers =
-        carry_managers_before_mutation(ctx, target_st, true).or_else(|| {
-            // After mark_target_scrub_completed bumps metadata.generation from
-            // plan.target_generation to plan.target_generation + 1, a crash
-            // before persist_remediation_receipt can leave Cupel status pinned
-            // at the pre-fence generation (target_generation - 1).
-            let plan = parsed_plan.as_ref()?;
-            if !plan.scrub_completed || ctx.target_changed || ctx.prev_observed_managers.is_empty()
+    let mut carried_fence_managers = match parsed_plan.as_ref().and_then(|plan| {
+        let expected_uid = plan.target_uid.as_deref()?;
+        let expected_gen = plan.target_generation?;
+        Some((plan, expected_uid, expected_gen))
+    }) {
+        Some((plan, expected_uid, expected_gen)) => {
+            if ctx.target_changed
+                || ctx.prev_observed_managers.is_empty()
+                || target_st.uid != expected_uid
             {
-                return None;
-            }
-            let expected_uid = plan.target_uid.as_deref()?;
-            let expected_gen = plan.target_generation?;
-            let prev_uid = ctx.prev_observed_managers_target_uid.as_deref()?;
-            let prev_gen = ctx.prev_observed_managers_target_gen?;
-            if target_st.uid == expected_uid
-                && target_st.generation == expected_gen.saturating_add(1)
-                && prev_uid == expected_uid
-                && prev_gen >= expected_gen.saturating_sub(1)
-                && prev_gen <= expected_gen
-            {
-                Some((
-                    ctx.prev_observed_managers.clone(),
-                    target_st.uid.clone(),
-                    target_st.generation,
-                ))
-            } else {
                 None
+            } else {
+                // Only a non-empty plan calls `mark_target_scrub_completed` and
+                // bumps `metadata.generation` from `expected_gen` to
+                // `expected_gen + 1`. An empty plan is created with
+                // `scrub_completed == true` and never calls it, so any
+                // generation above `expected_gen` indicates an external edit.
+                let completed_nonempty_scrub = plan.scrub_completed && !plan.actions.is_empty();
+                let target_gen_matches = if completed_nonempty_scrub {
+                    target_st.generation == expected_gen
+                        || target_st.generation == expected_gen.saturating_add(1)
+                } else {
+                    target_st.generation == expected_gen
+                };
+                let prev_uid = ctx.prev_observed_managers_target_uid.as_deref();
+                let prev_gen_matches = prev_uid == Some(expected_uid)
+                    && ctx.prev_observed_managers_target_gen.is_some_and(|g| {
+                        g >= expected_gen.saturating_sub(1) && g <= target_st.generation
+                    });
+                if target_gen_matches && prev_gen_matches {
+                    Some((
+                        ctx.prev_observed_managers.clone(),
+                        target_st.uid.clone(),
+                        target_st.generation,
+                    ))
+                } else {
+                    None
+                }
             }
-        });
+        }
+        None => carry_managers_before_mutation(ctx, target_st, true),
+    };
 
     let plan_obsolete = ctx.cupel.spec.mode != AssayMode::Remediate
         || parsed_plan
@@ -917,7 +928,7 @@ pub(super) fn drive_active_fence(
             .unwrap_or_else(|| "scrub plan previously aborted before unfencing".into());
         return abort_fence_scrub(
             ctx,
-            target_st,
+            carried_fence_managers.clone(),
             &receipt_assay_id,
             &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
             detail.clone(),
@@ -939,7 +950,7 @@ pub(super) fn drive_active_fence(
     }) else {
         return abort_fence_scrub(
             ctx,
-            target_st,
+            carried_fence_managers.clone(),
             &receipt_assay_id,
             &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
             "aborted scrub plan because cupeler.org/fence-plan annotation was missing, malformed, or incomplete"
@@ -957,7 +968,7 @@ pub(super) fn drive_active_fence(
     {
         return abort_fence_scrub(
             ctx,
-            target_st,
+            carried_fence_managers.clone(),
             &receipt_assay_id,
             &format!("target-mutated-g{}-r{}", ctx.generation, ctx.prev_counter),
             format!(
@@ -979,7 +990,7 @@ pub(super) fn drive_active_fence(
         if drain_timed_out {
             return abort_fence_scrub(
                 ctx,
-                target_st,
+                carried_fence_managers.clone(),
                 &receipt_assay_id,
                 &format!("drain-timeout-g{}-r{}", ctx.generation, ctx.prev_counter),
                 "aborted scrub plan after pod termination drain timeout".into(),
@@ -1039,7 +1050,7 @@ pub(super) fn drive_active_fence(
                 ) => {
                     return abort_fence_scrub(
                         ctx,
-                        target_st,
+                        carried_fence_managers.clone(),
                         &receipt_assay_id,
                         &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
                         format!("aborted scrub plan and restored target: {msg}"),

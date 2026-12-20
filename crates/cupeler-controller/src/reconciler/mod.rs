@@ -80,6 +80,21 @@ fn has_ready_reason(st: &CupelStatus, reasons: &[&str]) -> bool {
         .any(|c| c.type_ == "Ready" && reasons.contains(&c.reason.as_str()))
 }
 
+pub(crate) fn prod_quiescence_poll_secs(
+    quiet_period_secs: u64,
+    verdict: &QuiescenceVerdict,
+) -> u64 {
+    let q = quiet_period_secs.max(1);
+    let half_q = (q / 2).max(1);
+    match verdict {
+        QuiescenceVerdict::InsufficientSamples => half_q,
+        QuiescenceVerdict::Settling { elapsed_quiet_secs } => {
+            q.saturating_sub(*elapsed_quiet_secs).max(1).min(half_q)
+        }
+        _ => q,
+    }
+}
+
 fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64) -> bool {
     match st.phase {
         CupelPhase::Converged | CupelPhase::Inconclusive => true,
@@ -678,16 +693,19 @@ pub fn reconcile_cupel(
     }
 
     // 11. Evaluate production quiescence and oscillation/write wars.
-    let frames = cluster.observation_frames(
+    let frames = cluster.observation_frames_with_quiet_period(
         ctx.target_ns,
         &cupel.spec.target_ref,
         &footprint,
         ctx.prev_last_rem_at,
+        cupel.spec.prod_quiet_period_seconds,
     )?;
     let verdict = evaluate_prod_quiescence(&ctx, &footprint, &frames, cluster)?;
 
     match verdict {
         QuiescenceVerdict::InsufficientSamples | QuiescenceVerdict::Settling { .. } => {
+            let requeue_secs =
+                prod_quiescence_poll_secs(cupel.spec.prod_quiet_period_seconds, &verdict);
             let status = ctx
                 .status(CupelPhase::WaitingProdQuiescent)
                 .snapshot_invalidations(ctx.prev_snapshot_invalidations)
@@ -703,7 +721,7 @@ pub fn reconcile_cupel(
                 &ctx,
                 ctx.rv,
                 status,
-                ReconcileOutcome::RequeueAfterSecs(cupel.spec.prod_quiet_period_seconds.max(1)),
+                ReconcileOutcome::RequeueAfterSecs(requeue_secs),
                 cluster,
                 sandboxes,
             )

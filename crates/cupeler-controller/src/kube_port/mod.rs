@@ -82,11 +82,23 @@ const OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS: u64 = 120;
 /// oscillation detection).
 const OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION: usize = PROD_OSCILLATION_CHURN_THRESHOLD + 1;
 
+/// Computes the wall-clock protection window for single-sample residents and
+/// deferred contenders so a scope polling at `quiet_period_secs` is never
+/// expired before its second poll arrives.
+pub(super) fn protect_secs_for_quiet_period(quiet_period_secs: u64) -> u64 {
+    quiet_period_secs
+        .saturating_mul(2)
+        .saturating_add(60)
+        .max(OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS)
+}
+
 #[derive(Debug)]
 pub(super) struct ObservationHistoryEntry {
     admitted_seq: u64,
     last_access: u64,
     last_seen_ts: u64,
+    protect_secs: u64,
+    stale_secs: u64,
     pub(super) sample_count: usize,
     pub(super) frames: VecDeque<ObservationFrame>,
 }
@@ -94,6 +106,7 @@ pub(super) struct ObservationHistoryEntry {
 #[derive(Debug)]
 struct WaitingScope {
     last_seen_ts: u64,
+    protect_secs: u64,
     hits: u64,
 }
 
@@ -103,34 +116,48 @@ pub(super) struct ObservationHistoryCache {
     entries: BTreeMap<(String, String, String), ObservationHistoryEntry>,
     /// Bounded map of recently missed scopes deferred to avoid churning
     /// resident entries on one-off scans. Entries expire only by wall clock
-    /// (`OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS`) and are never evicted by
-    /// arrival overflow; a recurring miss (`hits >= 2`) rotates out the oldest
-    /// admitted resident with at least
-    /// `OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION` samples.
+    /// (`w.protect_secs`) and are never evicted by arrival overflow; a
+    /// recurring miss (`hits >= 2`) rotates out the oldest admitted resident
+    /// with at least `OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION` samples.
     waiting: BTreeMap<(String, String, String), WaitingScope>,
 }
 
 impl ObservationHistoryCache {
+    #[cfg(test)]
     pub(super) fn get_or_admit(
         &mut self,
         key: (String, String, String),
         now_ts: u64,
         max_scopes: usize,
     ) -> Option<&mut ObservationHistoryEntry> {
+        self.get_or_admit_with_protect(
+            key,
+            now_ts,
+            max_scopes,
+            OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
+        )
+    }
+
+    pub(super) fn get_or_admit_with_protect(
+        &mut self,
+        key: (String, String, String),
+        now_ts: u64,
+        max_scopes: usize,
+        protect_secs: u64,
+    ) -> Option<&mut ObservationHistoryEntry> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let limit = max_scopes.max(1);
+        let protect_secs = protect_secs.max(OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS);
+        let stale_secs = OBSERVATION_SCOPE_STALE_SECS.max(protect_secs.saturating_mul(2));
 
         if !self.entries.contains_key(&key) && self.entries.len() >= limit {
-            self.waiting.retain(|_, w| {
-                now_ts.saturating_sub(w.last_seen_ts) < OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS
-            });
+            self.waiting
+                .retain(|_, w| now_ts.saturating_sub(w.last_seen_ts) < w.protect_secs);
             let stale_victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| {
-                    now_ts.saturating_sub(e.last_seen_ts) >= OBSERVATION_SCOPE_STALE_SECS
-                })
+                .filter(|(_, e)| now_ts.saturating_sub(e.last_seen_ts) >= e.stale_secs)
                 .min_by_key(|(_, e)| e.last_access)
                 .map(|(k, _)| k.clone());
             let cold_victim = stale_victim.is_none().then(|| {
@@ -138,8 +165,7 @@ impl ObservationHistoryCache {
                     .iter()
                     .filter(|(_, e)| {
                         e.sample_count <= 1
-                            && now_ts.saturating_sub(e.last_seen_ts)
-                                >= OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS
+                            && now_ts.saturating_sub(e.last_seen_ts) >= e.protect_secs
                     })
                     .min_by_key(|(_, e)| e.last_access)
                     .map(|(k, _)| k.clone())
@@ -148,6 +174,7 @@ impl ObservationHistoryCache {
                 if let Some(w) = self.waiting.get_mut(&key) {
                     w.hits = w.hits.saturating_add(1);
                     w.last_seen_ts = w.last_seen_ts.max(now_ts);
+                    w.protect_secs = protect_secs;
                     if w.hits >= 2 {
                         return self
                             .entries
@@ -165,6 +192,7 @@ impl ObservationHistoryCache {
                         key.clone(),
                         WaitingScope {
                             last_seen_ts: now_ts,
+                            protect_secs,
                             hits: 1,
                         },
                     );
@@ -183,11 +211,15 @@ impl ObservationHistoryCache {
                 admitted_seq: seq,
                 last_access: seq,
                 last_seen_ts: now_ts,
+                protect_secs,
+                stale_secs,
                 sample_count: 0,
                 frames: VecDeque::new(),
             });
         entry.last_access = seq;
         entry.last_seen_ts = entry.last_seen_ts.max(now_ts);
+        entry.protect_secs = protect_secs;
+        entry.stale_secs = stale_secs;
         Some(entry)
     }
 
@@ -215,6 +247,7 @@ pub struct KubeClusterPort {
     clock: ClockFn,
     observation_history: Mutex<ObservationHistoryCache>,
     resource_meta: Mutex<BTreeMap<(String, String, String), CachedResourceMeta>>,
+    crd_status_defaults: Mutex<BTreeMap<(String, String, String), Option<Value>>>,
 }
 
 impl KubeClusterPort {
@@ -235,6 +268,7 @@ impl KubeClusterPort {
             clock,
             observation_history: Mutex::new(ObservationHistoryCache::default()),
             resource_meta: Mutex::new(BTreeMap::new()),
+            crd_status_defaults: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -255,6 +289,7 @@ impl KubeClusterPort {
             clock,
             observation_history: Mutex::new(ObservationHistoryCache::default()),
             resource_meta: Mutex::new(BTreeMap::new()),
+            crd_status_defaults: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -384,7 +419,24 @@ impl ClusterPort for KubeClusterPort {
         footprint: &DiscoveredFootprint,
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError> {
-        self.run_sync(self.observation_frames_async(ns, target_ref, footprint, since_ts))
+        self.observation_frames_with_quiet_period(ns, target_ref, footprint, since_ts, 0)
+    }
+
+    fn observation_frames_with_quiet_period(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+        quiet_period_secs: u64,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        self.run_sync(self.observation_frames_async(
+            ns,
+            target_ref,
+            footprint,
+            since_ts,
+            quiet_period_secs,
+        ))
     }
 
     fn snapshot_cluster(

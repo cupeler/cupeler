@@ -1024,11 +1024,12 @@ pub(super) fn poll_active_assay(
                 Err(early) => return Ok(Some(early)),
             };
             footprint.add_confirmed_managers(&active.confirmed_field_managers);
-            let frames = cluster.observation_frames(
+            let frames = cluster.observation_frames_with_quiet_period(
                 ctx.target_ns,
                 &ctx.cupel.spec.target_ref,
                 &footprint,
                 ctx.prev_last_rem_at,
+                ctx.cupel.spec.prod_quiet_period_seconds,
             )?;
             let q_verdict = evaluate_prod_quiescence(ctx, &footprint, &frames, cluster)?;
             match q_verdict {

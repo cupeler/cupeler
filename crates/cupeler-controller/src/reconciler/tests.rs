@@ -265,7 +265,7 @@ fn waiting_prod_quiescent_and_oscillation_audit_and_circuit_break() {
     reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("fin");
     let wait_out =
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("wait");
-    assert_eq!(wait_out, ReconcileOutcome::RequeueAfterSecs(30));
+    assert_eq!(wait_out, ReconcileOutcome::RequeueAfterSecs(15));
     assert_eq!(
         cluster
             .get_cupel("minkgw-system", "cpl")
@@ -1851,7 +1851,7 @@ fn single_controller_hot_loop_does_not_circuit_break_and_kubelet_writes_are_igno
     reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("fin");
     let wait_out =
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("wait");
-    assert_eq!(wait_out, ReconcileOutcome::RequeueAfterSecs(30));
+    assert_eq!(wait_out, ReconcileOutcome::RequeueAfterSecs(15));
     assert_eq!(
         cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].replicas,
         1
@@ -8130,7 +8130,7 @@ fn post_remediation_waiting_prod_quiescent_does_not_reset_quiet_anchor_or_livelo
     cluster.return_settling_once = true;
     assert_eq!(
         reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sb).expect("insufficient"),
-        ReconcileOutcome::RequeueAfterSecs(30)
+        ReconcileOutcome::RequeueAfterSecs(15)
     );
     let st_wait = cluster
         .inner

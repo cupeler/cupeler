@@ -303,6 +303,20 @@ pub trait ClusterPort {
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError>;
 
+    /// Returns recent observation frames for prod quiescence & oscillation checks,
+    /// sizing scope-cache retention to cover `quiet_period_secs`.
+    fn observation_frames_with_quiet_period(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+        quiet_period_secs: u64,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        let _ = quiet_period_secs;
+        self.observation_frames(ns, target_ref, footprint, since_ts)
+    }
+
     /// Captures a consistent snapshot of target-related cluster objects scoped
     /// to `footprint` (plus target namespace `coordination.k8s.io/v1` `Lease`s).
     ///

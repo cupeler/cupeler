@@ -366,6 +366,9 @@ impl KubeClusterPort {
         if let Ok(mut guard) = self.resource_meta.lock() {
             guard.retain(|(g, v, _), _| !(g == group && v == version));
         }
+        if let Ok(mut guard) = self.crd_status_defaults.lock() {
+            guard.retain(|(g, v, _), _| !(g == group && v == version));
+        }
     }
 
     fn cache_key_for_gvr(&self, gvr: &GvrSelector) -> (String, String, String) {
@@ -382,6 +385,52 @@ impl KubeClusterPort {
         if let Ok(mut guard) = self.resource_meta.lock() {
             guard.remove(&cache_key);
         }
+        if let Ok(mut guard) = self.crd_status_defaults.lock() {
+            guard.remove(&cache_key);
+        }
+    }
+
+    pub(super) async fn crd_whole_status_default(
+        &self,
+        gvr: &GvrSelector,
+    ) -> Result<Option<Value>, PortError> {
+        if builtin_group_default_version(&gvr.group).is_some() {
+            return Ok(None);
+        }
+        let cache_key = self.cache_key_for_gvr(gvr);
+        if let Ok(guard) = self.crd_status_defaults.lock()
+            && let Some(cached) = guard.get(&cache_key)
+        {
+            return Ok(cached.clone());
+        }
+        let crd_ar = ApiResource {
+            group: "apiextensions.k8s.io".into(),
+            version: "v1".into(),
+            api_version: "apiextensions.k8s.io/v1".into(),
+            kind: "CustomResourceDefinition".into(),
+            plural: "customresourcedefinitions".into(),
+        };
+        let crd_name = format!("{}.{}", gvr.resource, gvr.group);
+        let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &crd_ar);
+        let fetched = match api.get_opt(&crd_name).await {
+            Ok(opt) => opt,
+            Err(ref err) if is_status_code(err, 403) || is_status_code(err, 404) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(map_kube_error(err)),
+        };
+        let computed = match fetched {
+            None => None,
+            Some(crd_obj) => {
+                let crd_json = serde_json::to_value(&crd_obj)
+                    .map_err(|err| PortError::Invalid(err.to_string()))?;
+                extract_crd_status_default(&crd_json, &gvr.version)
+            }
+        };
+        if let Ok(mut guard) = self.crd_status_defaults.lock() {
+            guard.insert(cache_key, computed.clone());
+        }
+        Ok(computed)
     }
 
     pub(super) async fn gvr_has_status_subresource(
@@ -921,6 +970,7 @@ impl KubeClusterPort {
         target_ref: &TargetRef,
         footprint: &DiscoveredFootprint,
         since_ts: Option<u64>,
+        quiet_period_secs: u64,
     ) -> Result<Vec<ObservationFrame>, PortError> {
         validate_target_ref(target_ref)?;
         let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
@@ -955,14 +1005,16 @@ impl KubeClusterPort {
         let scan_finished_at = (self.clock)();
 
         let scan_ts = scan_finished_at.max(scan_started_at);
+        let protect_secs = super::protect_secs_for_quiet_period(quiet_period_secs);
         let mut guard = self
             .observation_history
             .lock()
             .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
-        let Some(entry) = guard.get_or_admit(
+        let Some(entry) = guard.get_or_admit_with_protect(
             (target_ns.to_string(), target_ref.name.clone(), scope_key),
             scan_ts,
             self.config.max_observation_scopes,
+            protect_secs,
         ) else {
             let frame = ObservationFrame {
                 timestamp_secs: scan_ts,
@@ -1013,6 +1065,50 @@ impl KubeClusterPort {
             .cloned()
             .collect())
     }
+}
+
+fn extract_crd_status_default(crd_json: &Value, version: &str) -> Option<Value> {
+    let versions = crd_json.pointer("/spec/versions")?.as_array()?;
+    let ver_entry = if version.is_empty() {
+        versions
+            .iter()
+            .find(|v| v.get("served").and_then(Value::as_bool).unwrap_or(false))
+            .or_else(|| versions.first())
+    } else {
+        versions
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(version))
+    }?;
+    let status_schema = ver_entry.pointer("/schema/openAPIV3Schema/properties/status")?;
+    let val = materialize_schema_default(status_schema)?;
+    (!super::remediate::is_recursively_empty_value(&val)).then_some(val)
+}
+
+fn materialize_schema_default(schema: &Value) -> Option<Value> {
+    if let Some(default_val) = schema.get("default") {
+        let mut val = default_val.clone();
+        if let (Some(obj), Some(props)) = (
+            val.as_object_mut(),
+            schema.get("properties").and_then(Value::as_object),
+        ) {
+            for (prop_name, prop_schema) in props {
+                if !obj.contains_key(prop_name)
+                    && let Some(prop_default) = materialize_schema_default(prop_schema)
+                {
+                    obj.insert(prop_name.clone(), prop_default);
+                }
+            }
+        }
+        return Some(val);
+    }
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    let mut obj = serde_json::Map::new();
+    for (prop_name, prop_schema) in props {
+        if let Some(prop_default) = materialize_schema_default(prop_schema) {
+            obj.insert(prop_name.clone(), prop_default);
+        }
+    }
+    (!obj.is_empty()).then_some(Value::Object(obj))
 }
 
 fn normalize_crd_conversion(

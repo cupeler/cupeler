@@ -323,10 +323,15 @@ impl KubeClusterPort {
 
         let orig_val: Value =
             serde_json::to_value(&obj).map_err(|err| PortError::Invalid(err.to_string()))?;
+        let whole_status_default = if rules.iter().any(|r| r.kind == StatusStripKind::WholeStatus) {
+            self.crd_whole_status_default(&key.gvr).await?
+        } else {
+            None
+        };
         let mut candidate = orig_val.clone();
         let mut changed = false;
         for rule in rules {
-            if rule_needs_strip(&orig_val, rule) {
+            if rule_needs_strip_with_default(&orig_val, rule, whole_status_default.as_ref()) {
                 changed = true;
                 apply_status_strip_rule(&mut candidate, rule);
             }
@@ -367,27 +372,12 @@ impl KubeClusterPort {
             let returned_val: Value = serde_json::to_value(&updated)
                 .map_err(|err| PortError::Invalid(err.to_string()))?;
             let mut still_dirty = false;
-            if subresource == Some("status") {
-                let mut check = returned_val.clone();
-                for rule in rules {
-                    match rule.kind {
-                        StatusStripKind::WholeStatus => {
-                            let returned_status = returned_val.get("status");
-                            let unchanged = returned_status == orig_val.get("status");
-                            if unchanged && !returned_status.is_none_or(is_recursively_empty_value)
-                            {
-                                still_dirty = true;
-                            }
-                        }
-                        StatusStripKind::SharedSliceByField => {
-                            still_dirty |= apply_status_strip_rule(&mut check, rule);
-                        }
-                    }
-                }
-            } else {
-                for rule in rules {
-                    still_dirty |= rule_needs_strip(&returned_val, rule);
-                }
+            for rule in rules {
+                still_dirty |= rule_needs_strip_with_default(
+                    &returned_val,
+                    rule,
+                    whole_status_default.as_ref(),
+                );
             }
             if still_dirty {
                 self.invalidate_resource_meta(&key.gvr);
@@ -400,7 +390,7 @@ impl KubeClusterPort {
     }
 }
 
-fn is_recursively_empty_value(val: &Value) -> bool {
+pub(super) fn is_recursively_empty_value(val: &Value) -> bool {
     match val {
         Value::Null => true,
         Value::Object(m) => m.values().all(is_recursively_empty_value),
@@ -408,9 +398,42 @@ fn is_recursively_empty_value(val: &Value) -> bool {
     }
 }
 
-fn rule_needs_strip(obj: &Value, rule: &StatusStripRule) -> bool {
+fn strip_recursively_empty_fields(val: &Value) -> Value {
+    match val {
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, v) in m {
+                if !is_recursively_empty_value(v) {
+                    out.insert(k.clone(), strip_recursively_empty_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_clean_whole_status(actual: Option<&Value>, schema_default: Option<&Value>) -> bool {
+    if actual.is_none_or(is_recursively_empty_value) {
+        return true;
+    }
+    match (actual, schema_default) {
+        (Some(act), Some(def)) if !is_recursively_empty_value(def) => {
+            strip_recursively_empty_fields(act) == strip_recursively_empty_fields(def)
+        }
+        _ => false,
+    }
+}
+
+fn rule_needs_strip_with_default(
+    obj: &Value,
+    rule: &StatusStripRule,
+    whole_status_default: Option<&Value>,
+) -> bool {
     match rule.kind {
-        StatusStripKind::WholeStatus => !obj.get("status").is_none_or(is_recursively_empty_value),
+        StatusStripKind::WholeStatus => {
+            !is_clean_whole_status(obj.get("status"), whole_status_default)
+        }
         StatusStripKind::SharedSliceByField => {
             let mut cloned = obj.clone();
             apply_status_strip_rule(&mut cloned, rule)
