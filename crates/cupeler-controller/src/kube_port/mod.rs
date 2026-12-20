@@ -70,21 +70,44 @@ pub(super) struct CachedResourceMeta {
 /// even if it is not yet cold by request count.
 const OBSERVATION_SCOPE_STALE_SECS: u64 = 600;
 
+/// Wall-clock idle time before a single-sample resident scope (or deferred
+/// contender entry) may be evicted due to inactivity. Protecting 1-sample
+/// entries by wall clock rather than request count prevents high-cardinality
+/// bursts from resetting slow-polling scopes' baselines.
+const OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS: u64 = 120;
+
+/// Minimum poll count a resident scope must observe before a recurring
+/// contender may rotate it out (`PROD_OSCILLATION_CHURN_THRESHOLD + 1` = 4
+/// samples, enough for both quiet-window settlement and 3-transition
+/// oscillation detection).
+const OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION: usize = PROD_OSCILLATION_CHURN_THRESHOLD + 1;
+
 #[derive(Debug)]
-struct ObservationHistoryEntry {
+pub(super) struct ObservationHistoryEntry {
+    admitted_seq: u64,
     last_access: u64,
     last_seen_ts: u64,
-    frames: VecDeque<ObservationFrame>,
+    pub(super) sample_count: usize,
+    pub(super) frames: VecDeque<ObservationFrame>,
+}
+
+#[derive(Debug)]
+struct WaitingScope {
+    last_seen_ts: u64,
+    hits: u64,
 }
 
 #[derive(Default, Debug)]
 pub(super) struct ObservationHistoryCache {
     next_seq: u64,
     entries: BTreeMap<(String, String, String), ObservationHistoryEntry>,
-    /// Bounded FIFO of recently missed scopes that were deferred to avoid
-    /// churning resident entries on one-off scans. A second miss while still
-    /// queued promotes the contender to evict the oldest multi-frame entry.
-    waiting: VecDeque<(String, String, String)>,
+    /// Bounded map of recently missed scopes deferred to avoid churning
+    /// resident entries on one-off scans. Entries expire only by wall clock
+    /// (`OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS`) and are never evicted by
+    /// arrival overflow; a recurring miss (`hits >= 2`) rotates out the oldest
+    /// admitted resident with at least
+    /// `OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION` samples.
+    waiting: BTreeMap<(String, String, String), WaitingScope>,
 }
 
 impl ObservationHistoryCache {
@@ -93,13 +116,15 @@ impl ObservationHistoryCache {
         key: (String, String, String),
         now_ts: u64,
         max_scopes: usize,
-    ) -> Option<&mut VecDeque<ObservationFrame>> {
+    ) -> Option<&mut ObservationHistoryEntry> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let limit = max_scopes.max(1);
 
         if !self.entries.contains_key(&key) && self.entries.len() >= limit {
-            let cold_threshold = (limit as u64).saturating_mul(2);
+            self.waiting.retain(|_, w| {
+                now_ts.saturating_sub(w.last_seen_ts) < OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS
+            });
             let stale_victim = self
                 .entries
                 .iter()
@@ -112,43 +137,58 @@ impl ObservationHistoryCache {
                 self.entries
                     .iter()
                     .filter(|(_, e)| {
-                        e.frames.len() == 1 && seq.saturating_sub(e.last_access) >= cold_threshold
+                        e.sample_count <= 1
+                            && now_ts.saturating_sub(e.last_seen_ts)
+                                >= OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS
                     })
                     .min_by_key(|(_, e)| e.last_access)
                     .map(|(k, _)| k.clone())
             });
             let victim = stale_victim.or_else(|| cold_victim.flatten()).or_else(|| {
-                let is_contender = self.waiting.iter().any(|k| k == &key);
-                if !is_contender {
-                    while self.waiting.len() >= limit {
-                        self.waiting.pop_front();
+                if let Some(w) = self.waiting.get_mut(&key) {
+                    w.hits = w.hits.saturating_add(1);
+                    w.last_seen_ts = w.last_seen_ts.max(now_ts);
+                    if w.hits >= 2 {
+                        return self
+                            .entries
+                            .iter()
+                            .filter(|(_, e)| {
+                                e.sample_count >= OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION
+                            })
+                            .min_by_key(|(_, e)| e.admitted_seq)
+                            .map(|(k, _)| k.clone());
                     }
-                    self.waiting.push_back(key.clone());
                     return None;
                 }
-                // Promote recurring contender only once a resident scope has
-                // collected at least two frames so admitted windows progress.
-                self.entries
-                    .iter()
-                    .filter(|(_, e)| e.frames.len() >= 2)
-                    .min_by_key(|(_, e)| e.last_access)
-                    .map(|(k, _)| k.clone())
+                if self.waiting.len() < limit {
+                    self.waiting.insert(
+                        key.clone(),
+                        WaitingScope {
+                            last_seen_ts: now_ts,
+                            hits: 1,
+                        },
+                    );
+                }
+                None
             })?;
             self.entries.remove(&victim);
-            self.waiting.retain(|k| k != &key);
+            self.waiting.remove(&key);
         }
 
+        self.waiting.remove(&key);
         let entry = self
             .entries
             .entry(key)
             .or_insert_with(|| ObservationHistoryEntry {
+                admitted_seq: seq,
                 last_access: seq,
                 last_seen_ts: now_ts,
+                sample_count: 0,
                 frames: VecDeque::new(),
             });
         entry.last_access = seq;
         entry.last_seen_ts = entry.last_seen_ts.max(now_ts);
-        Some(&mut entry.frames)
+        Some(entry)
     }
 
     #[cfg(test)]

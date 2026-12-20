@@ -32,7 +32,7 @@
 - **`KubeClusterPortConfig` & `ObservationHistoryCache`:**
   - `max_observation_frames` is clamped to `>= MIN_OBSERVATION_FRAMES`.
   - `max_observation_scopes` defaults to `256` and is clamped to `>= 1`.
-  - `ObservationHistoryCache` bounds both resident scopes and the deferred contender FIFO to `max_observation_scopes`. Resident entries stay protected against floods of one-off scans while stale entries (`>= 600s`), cold single-frame entries (`>= 2 * limit` accesses idle), and completed (`>= 2`-frame) entries rotated out for recurring contenders ensure eventual progress for every scope under capacity-plus-one contention.
+  - `ObservationHistoryCache` bounds both resident scopes and the deferred contender `BTreeMap` to `max_observation_scopes` without popping waiting entries on overflow (expired contenders prune after `OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS = 120s`). Single-sample resident entries are protected strictly by wall clock (`120s`, never evicted by request count), stale entries evict after `OBSERVATION_SCOPE_STALE_SECS = 600s`, and recurring contenders (`hits >= 2`) rotate out the oldest admitted resident (`admitted_seq`) once it has accumulated at least `OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION` (`PROD_OSCILLATION_CHURN_THRESHOLD + 1 = 4` polls, incremented even when identical middle frames collapse) so both quiet-window settlement and 3-transition oscillation detection complete for every scope under `2 * cap` / `2 * cap + 1` round-robin contention.
 
 ## Next Phase
 

@@ -4171,6 +4171,233 @@ fn observation_frames_cap_plus_one_round_robin_makes_eventual_progress() {
 }
 
 #[test]
+fn observation_frames_two_cap_plus_one_stable_round_robin_all_quiescent() {
+    use cupeler_core::quiescence::{
+        QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence_with_attribution,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let cap = 4usize;
+    let total_scopes = 2 * cap + 1;
+    let port = KubeClusterPort::with_clock(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_scopes: cap,
+            ..Default::default()
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let footprints: Vec<DiscoveredFootprint> = (0..total_scopes)
+        .map(|i| {
+            let mut fp = DiscoveredFootprint::default();
+            fp.input_gvrs.insert(cm_gvr.clone());
+            fp.input_scopes.insert(
+                cm_gvr.clone(),
+                ResourceScope::from_namespace(Some(&format!("rr2-{i}"))),
+            );
+            fp
+        })
+        .collect();
+
+    let attr = QuiescenceAttribution::default();
+    let mut reached_quiescent = vec![false; total_scopes];
+    for pass in 0..12u64 {
+        now.store(1_000 + pass * 10, Ordering::SeqCst);
+        for (idx, fp) in footprints.iter().enumerate() {
+            let frames = port
+                .observation_frames("apps", &target_ref(), fp, None)
+                .expect("rr2 frames");
+            if matches!(
+                evaluate_quiescence_with_attribution(&frames, 30, 3, &attr, None),
+                QuiescenceVerdict::Quiescent { .. }
+            ) {
+                reached_quiescent[idx] = true;
+            }
+            let guard = port.observation_history.lock().expect("lock");
+            assert!(
+                guard.len() <= cap,
+                "resident observation cache must stay bounded at max_observation_scopes={cap}"
+            );
+            assert!(
+                guard.waiting.len() <= cap,
+                "waiting map must stay bounded at max_observation_scopes={cap}"
+            );
+        }
+    }
+
+    for (idx, ok) in reached_quiescent.iter().enumerate() {
+        assert!(
+            *ok,
+            "scope rr2-{idx} failed to reach Quiescent under 2*cap+1 round-robin"
+        );
+    }
+}
+
+#[test]
+fn observation_frames_two_cap_oscillating_round_robin_all_hot_loop() {
+    use cupeler_core::quiescence::{
+        QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence_with_attribution,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let cap = 4usize;
+    let total_scopes = 2 * cap;
+    let port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_scopes: cap,
+            ..Default::default()
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let footprints: Vec<DiscoveredFootprint> = (0..total_scopes)
+        .map(|i| {
+            let mut fp = DiscoveredFootprint::default();
+            fp.input_gvrs.insert(cm_gvr.clone());
+            fp.input_scopes.insert(
+                cm_gvr.clone(),
+                ResourceScope::from_namespace(Some(&format!("osc-{i}"))),
+            );
+            fp
+        })
+        .collect();
+
+    let mut target_managers = BTreeSet::new();
+    target_managers.insert("demo-op".to_string());
+    let attr = QuiescenceAttribution {
+        target_managers: Some(&target_managers),
+        ..Default::default()
+    };
+
+    let mut detected_hot_loop = vec![false; total_scopes];
+    for pass in 0..8u64 {
+        now.store(1_000 + pass * 10, Ordering::SeqCst);
+        for (idx, fp) in footprints.iter().enumerate() {
+            let ns = format!("osc-{idx}");
+            let name = format!("cm-{idx}");
+            state.lock().expect("lock").configmaps.insert(
+                (ns.clone(), name.clone()),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": name,
+                        "namespace": ns,
+                        "uid": format!("uid-{idx}"),
+                        "generation": 1,
+                        "resourceVersion": (pass + 1).to_string(),
+                        "managedFields": [{"manager": "demo-op", "operation": "Update"}]
+                    }
+                }),
+            );
+            let frames = port
+                .observation_frames("apps", &target_ref(), fp, None)
+                .expect("osc frames");
+            if matches!(
+                evaluate_quiescence_with_attribution(&frames, 30, 3, &attr, None),
+                QuiescenceVerdict::SingleControllerHotLoop { .. }
+            ) {
+                detected_hot_loop[idx] = true;
+            }
+            let guard = port.observation_history.lock().expect("lock");
+            assert!(
+                guard.len() <= cap,
+                "resident observation cache must stay bounded at max_observation_scopes={cap}"
+            );
+            assert!(
+                guard.waiting.len() <= cap,
+                "waiting map must stay bounded at max_observation_scopes={cap}"
+            );
+        }
+    }
+
+    for (idx, detected) in detected_hot_loop.iter().enumerate() {
+        assert!(
+            *detected,
+            "scope osc-{idx} failed to detect SingleControllerHotLoop under 2*cap round-robin"
+        );
+    }
+}
+
+#[test]
+fn observation_history_protects_one_sample_entries_by_wall_clock() {
+    let mut cache = super::ObservationHistoryCache::default();
+    let cap = 2usize;
+    let key = |s: &str| ("apps".to_string(), "demo-op".to_string(), s.to_string());
+
+    // Admit two 1-sample resident scopes at t=1000.
+    for s in ["a", "b"] {
+        let entry = cache.get_or_admit(key(s), 1_000, cap).expect("admitted");
+        entry.sample_count = 1;
+    }
+
+    // Flood with repeated misses before OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS (120s).
+    for i in 0..10u64 {
+        let contender = format!("miss-{i}");
+        assert!(
+            cache
+                .get_or_admit(key(&contender), 1_000 + i * 5, cap)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_or_admit(key(&contender), 1_000 + i * 5 + 1, cap)
+                .is_none()
+        );
+        assert!(cache.waiting.len() <= cap);
+    }
+    assert!(cache.entries.contains_key(&key("a")));
+    assert!(cache.entries.contains_key(&key("b")));
+    // First contenders were kept in waiting without FIFO pop on overflow.
+    assert!(cache.waiting.contains_key(&key("miss-0")));
+    assert!(cache.waiting.contains_key(&key("miss-1")));
+
+    // At t=1120 (120s since a/b were seen), cold 1-sample entry becomes evictable
+    // while miss-0 (t=1001, idle 119s) and miss-1 (t=1006, idle 114s) are still fresh.
+    let admitted = cache
+        .get_or_admit(key("late"), 1_120, cap)
+        .expect("evicts expired 1-sample resident");
+    admitted.sample_count = 1;
+    assert_eq!(cache.len(), cap);
+    assert!(cache.entries.contains_key(&key("late")));
+    assert_eq!(cache.waiting.len(), cap);
+
+    // At t=1126 (>=120s since miss-0 and miss-1), expired contenders are pruned.
+    let admitted2 = cache
+        .get_or_admit(key("late-2"), 1_126, cap)
+        .expect("evicts remaining expired 1-sample resident");
+    admitted2.sample_count = 1;
+    assert_eq!(cache.len(), cap);
+    assert!(cache.waiting.is_empty());
+}
+
+#[test]
 fn observation_frames_rejects_multi_namespace_partial_404_without_polluting_history() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

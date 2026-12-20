@@ -959,7 +959,7 @@ impl KubeClusterPort {
             .observation_history
             .lock()
             .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
-        let Some(history) = guard.get_or_admit(
+        let Some(entry) = guard.get_or_admit(
             (target_ns.to_string(), target_ref.name.clone(), scope_key),
             scan_ts,
             self.config.max_observation_scopes,
@@ -974,6 +974,8 @@ impl KubeClusterPort {
                 Vec::new()
             });
         };
+        entry.sample_count = entry.sample_count.saturating_add(1);
+        let history = &mut entry.frames;
 
         let (timestamp_secs, changed) = match history.back() {
             None => (scan_ts, true),
