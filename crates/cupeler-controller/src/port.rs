@@ -1127,21 +1127,36 @@ impl ClusterPort for InMemoryCluster {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
         ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, fenced_by, false)?;
+        let mut changed = false;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+            changed = true;
         }
-        w.annotations.insert(pause_annotation.into(), "true".into());
+        changed |= w
+            .annotations
+            .insert(pause_annotation.into(), "true".into())
+            .as_deref()
+            != Some("true");
         if let Some(owner) = fenced_by {
-            w.annotations
-                .insert(FENCED_BY_ANNOTATION.into(), owner.into());
+            changed |= w
+                .annotations
+                .insert(FENCED_BY_ANNOTATION.into(), owner.into())
+                .as_deref()
+                != Some(owner);
         }
         if let Some(plan) = fence_plan_json {
-            w.annotations
-                .insert(FENCE_PLAN_ANNOTATION.into(), plan.into());
+            changed |= w
+                .annotations
+                .insert(FENCE_PLAN_ANNOTATION.into(), plan.into())
+                .as_deref()
+                != Some(plan);
         }
         if w.replicas != 0 {
             w.replicas = 0;
+            changed = true;
+        }
+        if changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         w.surge_replicas = 0;

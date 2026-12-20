@@ -531,9 +531,14 @@ fn route_cluster(
                 .and_then(Value::as_i64)
                 .unwrap_or(1);
             let spec_changed = incoming.get("spec") != cur.get("spec");
+            let anns_changed =
+                incoming.pointer("/metadata/annotations") != cur.pointer("/metadata/annotations");
             incoming["metadata"]["resourceVersion"] = json!(next_rv);
-            incoming["metadata"]["generation"] =
-                json!(if spec_changed { prev_gen + 1 } else { prev_gen });
+            incoming["metadata"]["generation"] = json!(if spec_changed || anns_changed {
+                prev_gen + 1
+            } else {
+                prev_gen
+            });
             st.deployments.insert(key, incoming.clone());
             (StatusCode::OK, incoming)
         }
@@ -556,6 +561,7 @@ fn route_cluster(
                 return status_err(409, "Conflict", "dep rv mismatch");
             }
             let prev_spec = cur.get("spec").cloned();
+            let prev_anns = cur.pointer("/metadata/annotations").cloned();
             let prev_gen = cur
                 .pointer("/metadata/generation")
                 .and_then(Value::as_i64)
@@ -563,9 +569,13 @@ fn route_cluster(
             apply_merge_patch(&mut cur, &patch);
             let next_rv = st.bump_rv();
             let spec_changed = cur.get("spec") != prev_spec.as_ref();
+            let anns_changed = cur.pointer("/metadata/annotations") != prev_anns.as_ref();
             cur["metadata"]["resourceVersion"] = json!(next_rv);
-            cur["metadata"]["generation"] =
-                json!(if spec_changed { prev_gen + 1 } else { prev_gen });
+            cur["metadata"]["generation"] = json!(if spec_changed || anns_changed {
+                prev_gen + 1
+            } else {
+                prev_gen
+            });
             st.deployments.insert(key, cur.clone());
             (StatusCode::OK, cur)
         }
@@ -2221,8 +2231,9 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         "403 on /status PUT+PATCH must never fall back to main resource PUT/PATCH"
     );
 
-    // 2c. Statusful CRD: PUT /status 403 + PATCH /status 404 returns NotFound when the object still exists,
-    // and Ok(()) only when the unimpersonated follow-up GET confirms the object is gone.
+    // 2c. Statusful CRD: PUT /status 403 + PATCH /status 404 returns Conflict and invalidates
+    // resource_meta when the object still exists, and Ok(()) only when the unimpersonated
+    // follow-up GET confirms the object is gone.
     {
         let mut st = state.lock().expect("lock");
         st.injected_errors.clear();
@@ -2235,6 +2246,14 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         );
         st.widget_status_subresource_404 = true;
     }
+    let meta_key = ("example.org".into(), "v1".into(), "widgets".into());
+    assert!(
+        port.resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&meta_key),
+        "expected widgets resource_meta to be cached before 404 drift"
+    );
     assert!(matches!(
         port.strip_object_status(
             "apps",
@@ -2244,8 +2263,36 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
             std::slice::from_ref(&rule),
             &w_pre,
         ),
-        Err(PortError::NotFound(_))
+        Err(PortError::Conflict(_))
     ));
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&meta_key),
+        "expected widgets resource_meta to be invalidated when write endpoint returns 404 on live object"
+    );
+    let disc_before = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == "/apis/example.org/v1")
+        .count();
+    let _ = rt.block_on(port.gvr_has_status_subresource(&w_key.gvr));
+    let disc_after = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == "/apis/example.org/v1")
+        .count();
+    assert_eq!(
+        disc_after,
+        disc_before + 1,
+        "subsequent discovery check must re-fetch /apis/example.org/v1 after invalidation"
+    );
     // 2c-ii. Simulate object vanishing between initial GET and PATCH-after-403 and verify Ok(())
     // only when the unimpersonated follow-up GET confirms the object is absent.
     {
@@ -3571,4 +3618,520 @@ fn inspect_target_excludes_rolebindings_in_sandbox_namespaces() {
                 && r.resources.contains(&"endpoints".to_string())),
         "RoleBindings in normal namespaces must still be collected"
     );
+}
+
+#[test]
+fn drive_active_fence_restores_target_when_status_endpoint_disappears() {
+    use cupeler_sandbox::backend::InMemorySandboxBackend;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let widget_gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let widget_key = ObjectKey::namespaced(widget_gvr.clone(), "apps", "w1");
+    let plan = crate::port::PersistedFencePlan {
+        assay_id: Some("assay-drift-1".into()),
+        scrub_completed: false,
+        actions: vec![crate::port::PersistedScrubAction::StripStatus {
+            key: widget_key.clone(),
+            rules: vec![StatusStripRule::whole_status(widget_gvr.clone())],
+            preconditions: ObjectPreconditions {
+                uid: Some("w1-uid".into()),
+                resource_version: Some("20".into()),
+            },
+        }],
+        generation: Some(1),
+        fenced_at_secs: Some(1_000),
+        target_uid: Some("uid-dep-1".into()),
+        target_generation: Some(3),
+    };
+    let plan_json = serde_json::to_string(&plan).expect("plan json");
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["metadata"]["generation"] = json!(3);
+        dep["metadata"]["annotations"] = json!({
+            DEFAULT_PAUSE_ANNOTATION: "true",
+            FENCED_BY_ANNOTATION: "apps/demo",
+            PRE_FENCE_REPLICAS_ANNOTATION: "2",
+            FENCE_PLAN_ANNOTATION: plan_json,
+        });
+        dep["spec"]["replicas"] = json!(0);
+        dep["status"] = json!({
+            "observedGeneration": 3,
+            "replicas": 0,
+            "updatedReplicas": 0,
+            "availableReplicas": 0,
+            "terminatingReplicas": 0
+        });
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "20"},
+                "status": {"phase": "Ready"}
+            }),
+        );
+        // Simulate `/status` subresource disappearing on a still-live object.
+        st.widget_status_subresource_404 = true;
+        let spec: CupelSpec = serde_json::from_value(json!({
+            "targetRef": target_ref(),
+            "mode": AssayMode::Remediate,
+            "prodQuietPeriodSeconds": 15,
+            "oracleQuietPeriodSeconds": 15,
+            "maxSettleTimeoutSeconds": 180
+        }))
+        .expect("spec");
+        let mut cupel = Cupel::new("demo", spec);
+        cupel.metadata = ObjectMeta {
+            name: Some("demo".into()),
+            namespace: Some("apps".into()),
+            uid: Some("cupel-uid-1".into()),
+            generation: Some(1),
+            resource_version: Some("1".into()),
+            finalizers: Some(vec![FINALIZER_NAME.into()]),
+            ..Default::default()
+        };
+        cupel.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            observed_generation: Some(1),
+            ..Default::default()
+        });
+        st.cupels.insert(
+            ("apps".into(), "demo".into()),
+            serde_json::to_value(&cupel).expect("cupel json"),
+        );
+    }
+
+    let mut port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+        clock,
+    );
+    let mut sandboxes = InMemorySandboxBackend::default();
+    let outcome = reconcile_cupel("apps", "demo", &mut port, &mut sandboxes)
+        .expect("drive_active_fence must abort cleanly rather than strand Deployment at 0");
+    assert_eq!(outcome, ReconcileOutcome::RequeueAfterSecs(300));
+
+    let st = state.lock().expect("lock");
+    let dep = &st.deployments[&("apps".into(), "demo-op".into())];
+    assert_eq!(
+        dep.pointer("/spec/replicas").and_then(Value::as_i64),
+        Some(2),
+        "Deployment replicas must be restored to pre-fence count"
+    );
+    assert!(
+        dep.pointer("/metadata/annotations")
+            .and_then(|a| a.get(FENCED_BY_ANNOTATION))
+            .is_none(),
+        "fenced-by annotation must be cleared after abort"
+    );
+    let cupel: Cupel = serde_json::from_value(st.cupels[&("apps".into(), "demo".into())].clone())
+        .expect("cupel decode");
+    let reason = cupel
+        .status
+        .and_then(|s| s.conditions.into_iter().find(|c| c.type_ == "Ready"))
+        .map(|c| c.reason);
+    assert_eq!(reason.as_deref(), Some("ScrubAbandoned"));
+    assert!(
+        !port.resource_meta.lock().expect("lock").contains_key(&(
+            "example.org".into(),
+            "v1".into(),
+            "widgets".into()
+        )),
+        "widgets discovery cache must be invalidated on 404 write-endpoint drift"
+    );
+}
+
+#[test]
+fn strip_object_status_detects_ignored_status_write_and_invalidates_cache() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["spec"]["replicas"] = json!(0);
+        dep["metadata"]["annotations"] = json!({
+            FENCED_BY_ANNOTATION: "apps/demo",
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+        });
+        // Cache CRD as statusless (no widgets/status entry).
+        st.group_resources.insert(
+            "/apis/example.org/v1".into(),
+            (
+                StatusCode::OK,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "example.org/v1",
+                    "resources": [
+                        {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}
+                    ]
+                }),
+            ),
+        );
+        st.widgets.insert(
+            ("apps".into(), "w-echo".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-echo", "namespace": "apps", "uid": "w-echo-uid", "resourceVersion": "5"},
+                "spec": {"size": 1},
+                "status": {"phase": "Stale"}
+            }),
+        );
+    }
+
+    let svc = {
+        let st_arc = Arc::clone(&state);
+        service_fn(move |req: Request<Body>| {
+            let st_arc = Arc::clone(&st_arc);
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().map(str::to_string);
+                let body_bytes = req.into_body().collect().await.expect("collect").to_bytes();
+                let mut st = st_arc.lock().expect("lock");
+                st.requests.push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query: query.clone(),
+                    impersonate_user: None,
+                    impersonate_groups: Vec::new(),
+                });
+                // Simulate CRD that gained `/status` before remediation: main PUT returns 200 OK
+                // echoing the original object with untouched `status`.
+                if (method == "PUT" || method == "PATCH")
+                    && path == "/apis/example.org/v1/namespaces/apps/widgets/w-echo"
+                {
+                    let untouched = st.widgets[&("apps".into(), "w-echo".into())].clone();
+                    return Ok::<_, std::convert::Infallible>(json_response(
+                        StatusCode::OK,
+                        &untouched,
+                    ));
+                }
+                let (code, val) =
+                    route_cluster(&mut st, &method, &path, query.as_deref(), &body_bytes);
+                Ok::<_, std::convert::Infallible>(json_response(code, &val))
+            }
+        })
+    };
+    let client = {
+        let _guard = rt.handle().enter();
+        kube::Client::new(svc, "apps")
+    };
+    let mut port = KubeClusterPort::new(
+        client,
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let guard = ScrubTargetGuard {
+        expected: TargetExpectedRevision::new("uid-dep-1", 2),
+        fenced_by: "apps/demo".into(),
+        assay_id: Some("assay-1".into()),
+    };
+    let w_key = ObjectKey::namespaced(
+        GvrSelector::new("example.org", "v1", "widgets"),
+        "apps",
+        "w-echo",
+    );
+    let rule = StatusStripRule::whole_status(w_key.gvr.clone());
+    let pre = ObjectPreconditions {
+        uid: Some("w-echo-uid".into()),
+        resource_version: Some("5".into()),
+    };
+
+    let err = port
+        .strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &pre,
+        )
+        .expect_err("200 OK echoing untouched status must fail with Conflict");
+    assert!(
+        matches!(err, PortError::Conflict(_)),
+        "expected Conflict, got {err:?}"
+    );
+    let meta_key = ("example.org".into(), "v1".into(), "widgets".into());
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&meta_key),
+        "cached resource_meta must be invalidated when status strip write leaves stripped fields intact"
+    );
+
+    let disc_before = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == "/apis/example.org/v1")
+        .count();
+    let err2 = port
+        .strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &pre,
+        )
+        .expect_err("second call should re-run discovery and still detect untouched status");
+    assert!(matches!(err2, PortError::Conflict(_)));
+    let disc_after = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == "/apis/example.org/v1")
+        .count();
+    assert_eq!(
+        disc_after,
+        disc_before + 1,
+        "next strip_object_status call must re-fetch /apis/example.org/v1 after invalidation"
+    );
+}
+
+#[test]
+fn first_fence_on_zero_replica_deployment_advances_generation_and_restores_zero() {
+    use cupeler_core::snapshot::ClusterSnapshot;
+    use cupeler_sandbox::backend::{InMemorySandboxBackend, ShadowPollStatus};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        seed_demo_rbac(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        // Previously unfenced zero-replica Deployment at generation 1.
+        dep["metadata"]["generation"] = json!(1);
+        dep["spec"]["replicas"] = json!(0);
+        dep["status"] = json!({
+            "observedGeneration": 1,
+            "replicas": 0,
+            "updatedReplicas": 0,
+            "availableReplicas": 0,
+            "terminatingReplicas": 0
+        });
+        st.services.insert(
+            ("apps".into(), "orphan".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "orphan",
+                    "namespace": "apps",
+                    "uid": "svc-orphan-1",
+                    "resourceVersion": "7",
+                    "ownerReferences": [{
+                        "apiVersion": "example.org/v1",
+                        "kind": "Widget",
+                        "name": "gone",
+                        "uid": "gone-uid",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "demo-op", "fieldsV1": {"f:spec": {}}}]
+                },
+                "spec": {"ports": [{"port": 80}]}
+            }),
+        );
+        let spec: CupelSpec = serde_json::from_value(json!({
+            "targetRef": target_ref(),
+            "mode": AssayMode::Remediate,
+            "prodQuietPeriodSeconds": 10,
+            "oracleQuietPeriodSeconds": 10,
+            "maxSettleTimeoutSeconds": 180,
+            "discovery": { "fieldManagers": ["demo-op"] }
+        }))
+        .expect("spec");
+        let mut cupel = Cupel::new("demo", spec);
+        cupel.metadata = ObjectMeta {
+            name: Some("demo".into()),
+            namespace: Some("apps".into()),
+            uid: Some("cupel-uid-1".into()),
+            generation: Some(1),
+            resource_version: Some("1".into()),
+            ..Default::default()
+        };
+        st.cupels.insert(
+            ("apps".into(), "demo".into()),
+            serde_json::to_value(&cupel).expect("cupel json"),
+        );
+    }
+
+    let mut port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+        clock,
+    );
+    let mut sandboxes = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+        ..Default::default()
+    };
+
+    // Pass 1: finalize
+    reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("finalize");
+    // Pass 2: initial observation frame (t=1000)
+    reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("obs 1");
+    // Pass 3: quiet observation frame (t=1015) -> provisions sandbox (InMemory returns Quiescent)
+    // -> detects orphan -> fences zero-replica Deployment (gen 1 -> 2).
+    now.store(1_015, Ordering::SeqCst);
+    assert_eq!(
+        reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("fence"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    {
+        let st = state.lock().expect("lock");
+        let dep = &st.deployments[&("apps".into(), "demo-op".into())];
+        assert_eq!(
+            dep.pointer("/metadata/generation").and_then(Value::as_i64),
+            Some(2),
+            "first fence on zero-replica Deployment must advance metadata.generation from 1 to 2"
+        );
+        let plan_raw = dep
+            .pointer("/metadata/annotations")
+            .and_then(|a| a.get(FENCE_PLAN_ANNOTATION))
+            .and_then(Value::as_str)
+            .expect("fence plan");
+        let plan: crate::port::PersistedFencePlan =
+            serde_json::from_str(plan_raw).expect("plan decode");
+        assert_eq!(plan.target_generation, Some(2));
+    }
+    // Pass 4: before Deployment controller observes gen=2, drive_active_fence waits for drain.
+    assert_eq!(
+        reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("wait drain"),
+        ReconcileOutcome::RequeueAfterSecs(2)
+    );
+    state
+        .lock()
+        .expect("lock")
+        .deployments
+        .get_mut(&("apps".into(), "demo-op".into()))
+        .expect("dep")["status"]["observedGeneration"] = json!(2);
+
+    // Pass 5: drive_active_fence sees matching gen=2, drains (0 pods), deletes orphan, unfences to 0.
+    let scrub_outcome = reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("scrub");
+    assert_eq!(scrub_outcome, ReconcileOutcome::RequeueAfterSecs(10));
+    let st = state.lock().expect("lock");
+    assert!(
+        !st.services.contains_key(&("apps".into(), "orphan".into())),
+        "orphan service must be deleted"
+    );
+    let dep = &st.deployments[&("apps".into(), "demo-op".into())];
+    assert_eq!(
+        dep.pointer("/spec/replicas").and_then(Value::as_i64),
+        Some(0)
+    );
+    assert!(
+        dep.pointer("/metadata/annotations")
+            .and_then(|a| a.get(FENCED_BY_ANNOTATION))
+            .is_none()
+    );
+}
+
+#[test]
+fn observation_frames_cap_plus_one_round_robin_makes_eventual_progress() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let cap = 4usize;
+    let total_scopes = cap + 1;
+    let port = KubeClusterPort::with_clock(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_scopes: cap,
+            ..Default::default()
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let footprints: Vec<DiscoveredFootprint> = (0..total_scopes)
+        .map(|i| {
+            let mut fp = DiscoveredFootprint::default();
+            fp.input_gvrs.insert(cm_gvr.clone());
+            fp.input_scopes.insert(
+                cm_gvr.clone(),
+                ResourceScope::from_namespace(Some(&format!("rr-{i}"))),
+            );
+            fp
+        })
+        .collect();
+
+    let mut max_len_by_scope = vec![0usize; total_scopes];
+    for pass in 0..8u64 {
+        now.store(1_000 + pass * 10, Ordering::SeqCst);
+        for (idx, fp) in footprints.iter().enumerate() {
+            let frames = port
+                .observation_frames("apps", &target_ref(), fp, None)
+                .expect("rr frames");
+            max_len_by_scope[idx] = max_len_by_scope[idx].max(frames.len());
+            let guard = port.observation_history.lock().expect("lock");
+            assert!(
+                guard.len() <= cap,
+                "resident observation cache must stay bounded at max_observation_scopes={cap}"
+            );
+            assert!(
+                guard.waiting.len() <= cap,
+                "waiting queue must stay bounded at max_observation_scopes={cap}"
+            );
+        }
+    }
+
+    for (idx, max_len) in max_len_by_scope.iter().enumerate() {
+        assert!(
+            *max_len >= 2,
+            "scope rr-{idx} starved under cap+1 round-robin (max retained frames = {max_len})"
+        );
+    }
 }

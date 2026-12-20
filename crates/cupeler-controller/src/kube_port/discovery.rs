@@ -359,16 +359,28 @@ impl KubeClusterPort {
         }
     }
 
-    pub(super) async fn gvr_has_status_subresource(
-        &self,
-        gvr: &GvrSelector,
-    ) -> Result<bool, PortError> {
+    fn cache_key_for_gvr(&self, gvr: &GvrSelector) -> (String, String, String) {
         let ver = if gvr.version.is_empty() {
             builtin_group_default_version(&gvr.group).unwrap_or("v1")
         } else {
             gvr.version.as_str()
         };
-        let cache_key = (gvr.group.clone(), ver.to_string(), gvr.resource.clone());
+        (gvr.group.clone(), ver.to_string(), gvr.resource.clone())
+    }
+
+    pub(super) fn invalidate_resource_meta(&self, gvr: &GvrSelector) {
+        let cache_key = self.cache_key_for_gvr(gvr);
+        if let Ok(mut guard) = self.resource_meta.lock() {
+            guard.remove(&cache_key);
+        }
+    }
+
+    pub(super) async fn gvr_has_status_subresource(
+        &self,
+        gvr: &GvrSelector,
+    ) -> Result<bool, PortError> {
+        let cache_key = self.cache_key_for_gvr(gvr);
+        let ver = cache_key.1.as_str();
         if let Ok(guard) = self.resource_meta.lock()
             && let Some(meta) = guard.get(&cache_key)
         {
@@ -917,21 +929,33 @@ impl KubeClusterPort {
         }
         let scan_finished_at = (self.clock)();
 
+        let scan_ts = scan_finished_at.max(scan_started_at);
         let mut guard = self
             .observation_history
             .lock()
             .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
-        let history = guard.get_or_insert_lru(
+        let Some(history) = guard.get_or_admit(
             (target_ns.to_string(), target_ref.name.clone(), scope_key),
+            scan_ts,
             self.config.max_observation_scopes,
-        );
+        ) else {
+            let frame = ObservationFrame {
+                timestamp_secs: scan_ts,
+                versions,
+            };
+            return Ok(if since_ts.is_none_or(|s| frame.timestamp_secs >= s) {
+                vec![frame]
+            } else {
+                Vec::new()
+            });
+        };
 
         let (timestamp_secs, changed) = match history.back() {
-            None => (scan_finished_at.max(scan_started_at), true),
+            None => (scan_ts, true),
             Some(prev) => {
                 let differs = version_maps_differ(&prev.versions, &versions);
                 let ts = if differs {
-                    scan_finished_at.max(scan_started_at)
+                    scan_ts
                 } else {
                     scan_started_at.max(prev.timestamp_secs)
                 };

@@ -408,11 +408,12 @@ fn finish_quiescent_assay(
                     _ => None,
                 })
                 .collect();
-            let post_fence_target_generation = if data.target_st.spec_replicas == 0 {
-                data.target_st.generation.max(1)
-            } else {
-                data.target_st.generation.max(1).saturating_add(1)
-            };
+            // Kubernetes increments Deployment `metadata.generation` on both
+            // `spec` and `metadata.annotations` changes. `shadow_assay` only
+            // writes brand-new fences (active fences are handled earlier by
+            // `drive_active_fence`), so even an already-zero-replica Deployment
+            // receives new fence annotations and advances its generation.
+            let post_fence_target_generation = data.target_st.generation.max(1).saturating_add(1);
             serde_json::to_string(&PersistedFencePlan {
                 assay_id: Some(data.assay_id.clone()),
                 scrub_completed: scrub_actions.is_empty(),

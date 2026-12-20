@@ -3,7 +3,7 @@
 //! and object UID/`resourceVersion` preconditions for [`KubeClusterPort`].
 
 use cupeler_core::sanitize::apply_status_strip_rule;
-use cupeler_types::{ObjectKey, StatusStripRule, TargetRef};
+use cupeler_types::{GvrSelector, ObjectKey, StatusStripRule, TargetRef};
 use http::header::{HeaderName, HeaderValue};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::api::{Api, DeleteParams, GetParams, Patch, PatchParams, PostParams};
@@ -171,17 +171,35 @@ impl KubeClusterPort {
         }
     }
 
+    async fn handle_write_404(
+        &self,
+        kube_req: &KubeRequest,
+        gvr: &GvrSelector,
+        name: &str,
+    ) -> Result<Option<DynamicObject>, PortError> {
+        match self.get_opt_unimpersonated(kube_req, name).await? {
+            None => Ok(None),
+            Some(_) => {
+                self.invalidate_resource_meta(gvr);
+                Err(PortError::Conflict(format!(
+                    "write endpoint vanished while object {name} still exists; invalidated GVR discovery cache for reassessment"
+                )))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_put_then_patch_endpoint(
         &self,
         kube_req: &KubeRequest,
+        gvr: &GvrSelector,
         name: &str,
         subresource: Option<&str>,
         put_body: &[u8],
         patch_val: &Value,
         impersonate_ns: &str,
         sa_name: &str,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<DynamicObject>, PortError> {
         let mut put_req = match subresource {
             Some(sub) => {
                 kube_req.replace_subresource(sub, name, &PostParams::default(), put_body.to_vec())
@@ -191,12 +209,9 @@ impl KubeClusterPort {
         .map_err(|err| PortError::Invalid(err.to_string()))?;
         attach_sa_impersonation(&mut put_req, impersonate_ns, sa_name)?;
         match self.client.request::<DynamicObject>(put_req).await {
-            Ok(_) => Ok(()),
-            Err(err) if is_status_code(&err, 404) => {
-                match self.get_opt_unimpersonated(kube_req, name).await? {
-                    None => Ok(()),
-                    Some(_) => Err(map_kube_error(err)),
-                }
+            Ok(updated) => Ok(Some(updated)),
+            Err(ref err) if is_status_code(err, 404) => {
+                self.handle_write_404(kube_req, gvr, name).await
             }
             // On 403 (e.g. patch-only RBAC grant), retry with conditional RFC 7396
             // merge PATCH on the *same* endpoint. Never cross from `/status` 403
@@ -212,12 +227,9 @@ impl KubeClusterPort {
                 .map_err(|err| PortError::Invalid(err.to_string()))?;
                 attach_sa_impersonation(&mut patch_req, impersonate_ns, sa_name)?;
                 match self.client.request::<DynamicObject>(patch_req).await {
-                    Ok(_) => Ok(()),
-                    Err(inner) if is_status_code(&inner, 404) => {
-                        match self.get_opt_unimpersonated(kube_req, name).await? {
-                            None => Ok(()),
-                            Some(_) => Err(map_kube_error(inner)),
-                        }
+                    Ok(updated) => Ok(Some(updated)),
+                    Err(ref inner) if is_status_code(inner, 404) => {
+                        self.handle_write_404(kube_req, gvr, name).await
                     }
                     Err(inner) => Err(map_kube_error(inner)),
                 }
@@ -336,15 +348,32 @@ impl KubeClusterPort {
 
         let has_status_sub = self.gvr_has_status_subresource(&key.gvr).await?;
         let subresource = has_status_sub.then_some("status");
-        self.try_put_then_patch_endpoint(
-            &kube_req,
-            &key.name,
-            subresource,
-            &put_body,
-            &patch_val,
-            &eff_ns,
-            &sa,
-        )
-        .await
+        if let Some(updated) = self
+            .try_put_then_patch_endpoint(
+                &kube_req,
+                &key.gvr,
+                &key.name,
+                subresource,
+                &put_body,
+                &patch_val,
+                &eff_ns,
+                &sa,
+            )
+            .await?
+        {
+            let mut returned_val: Value = serde_json::to_value(&updated)
+                .map_err(|err| PortError::Invalid(err.to_string()))?;
+            let mut still_dirty = false;
+            for rule in rules {
+                still_dirty |= apply_status_strip_rule(&mut returned_val, rule);
+            }
+            if still_dirty {
+                self.invalidate_resource_meta(&key.gvr);
+                return Err(PortError::Conflict(format!(
+                    "status strip write succeeded for {key} but returned object still contains stripped fields; invalidated GVR discovery cache for reassessment"
+                )));
+            }
+        }
+        Ok(())
     }
 }

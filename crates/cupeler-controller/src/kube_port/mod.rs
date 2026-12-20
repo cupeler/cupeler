@@ -66,9 +66,14 @@ pub(super) struct CachedResourceMeta {
     pub(super) has_status_subresource: bool,
 }
 
+/// Wall-clock idle time after which a cached observation scope may be evicted
+/// even if it is not yet cold by request count.
+const OBSERVATION_SCOPE_STALE_SECS: u64 = 600;
+
 #[derive(Debug)]
 struct ObservationHistoryEntry {
     last_access: u64,
+    last_seen_ts: u64,
     frames: VecDeque<ObservationFrame>,
 }
 
@@ -76,39 +81,74 @@ struct ObservationHistoryEntry {
 pub(super) struct ObservationHistoryCache {
     next_seq: u64,
     entries: BTreeMap<(String, String, String), ObservationHistoryEntry>,
+    /// Bounded FIFO of recently missed scopes that were deferred to avoid
+    /// churning resident entries on one-off scans. A second miss while still
+    /// queued promotes the contender to evict the oldest multi-frame entry.
+    waiting: VecDeque<(String, String, String)>,
 }
 
 impl ObservationHistoryCache {
-    pub(super) fn get_or_insert_lru(
+    pub(super) fn get_or_admit(
         &mut self,
         key: (String, String, String),
+        now_ts: u64,
         max_scopes: usize,
-    ) -> &mut VecDeque<ObservationFrame> {
+    ) -> Option<&mut VecDeque<ObservationFrame>> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let limit = max_scopes.max(1);
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= limit {
-                let Some(oldest_key) = self
-                    .entries
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= limit {
+            let cold_threshold = (limit as u64).saturating_mul(2);
+            let stale_victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| {
+                    now_ts.saturating_sub(e.last_seen_ts) >= OBSERVATION_SCOPE_STALE_SECS
+                })
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(k, _)| k.clone());
+            let cold_victim = stale_victim.is_none().then(|| {
+                self.entries
                     .iter()
-                    .min_by_key(|(_, entry)| entry.last_access)
+                    .filter(|(_, e)| {
+                        e.frames.len() == 1 && seq.saturating_sub(e.last_access) >= cold_threshold
+                    })
+                    .min_by_key(|(_, e)| e.last_access)
                     .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                self.entries.remove(&oldest_key);
-            }
+            });
+            let victim = stale_victim.or_else(|| cold_victim.flatten()).or_else(|| {
+                let is_contender = self.waiting.iter().any(|k| k == &key);
+                if !is_contender {
+                    while self.waiting.len() >= limit {
+                        self.waiting.pop_front();
+                    }
+                    self.waiting.push_back(key.clone());
+                    return None;
+                }
+                // Promote recurring contender only once a resident scope has
+                // collected at least two frames so admitted windows progress.
+                self.entries
+                    .iter()
+                    .filter(|(_, e)| e.frames.len() >= 2)
+                    .min_by_key(|(_, e)| e.last_access)
+                    .map(|(k, _)| k.clone())
+            })?;
+            self.entries.remove(&victim);
+            self.waiting.retain(|k| k != &key);
         }
+
         let entry = self
             .entries
             .entry(key)
             .or_insert_with(|| ObservationHistoryEntry {
                 last_access: seq,
+                last_seen_ts: now_ts,
                 frames: VecDeque::new(),
             });
         entry.last_access = seq;
-        &mut entry.frames
+        entry.last_seen_ts = entry.last_seen_ts.max(now_ts);
+        Some(&mut entry.frames)
     }
 
     #[cfg(test)]
