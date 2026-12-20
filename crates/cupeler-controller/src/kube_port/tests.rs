@@ -6249,3 +6249,215 @@ fn discovery_refreshes_crd_status_defaults_and_keys_unversioned_v1beta1_crd() {
         "invalidate_resource_meta with empty version must evict v1beta1 cache entry"
     );
 }
+
+#[test]
+fn observation_history_shared_key_preserves_protect_and_stale_windows() {
+    let key = |s: &str| ("apps".into(), "op".into(), s.into());
+    let cap = 1usize;
+    let slow_q = 1_800u64;
+    let fast_q = 30u64;
+    let slow_protect = super::protect_secs_for_quiet_period(slow_q);
+    let slow_stale = super::stale_secs_for_protect(slow_protect);
+    let fast_protect = super::protect_secs_for_quiet_period(fast_q);
+    assert_eq!(slow_protect, 900);
+    assert_eq!(slow_stale, 1_800);
+    assert_eq!(fast_protect, 120);
+
+    // 1. Resident entry: faster Cupel hitting a shared key must not shrink protect_secs or stale_secs.
+    let mut resident_cache = super::ObservationHistoryCache::default();
+    let slow = resident_cache
+        .get_or_admit_with_protect(key("shared-resident"), 1_000, cap, slow_protect, slow_q)
+        .expect("admitted slow resident");
+    slow.sample_count = 1;
+    let hit = resident_cache
+        .get_or_admit_with_protect(key("shared-resident"), 1_010, cap, fast_protect, fast_q)
+        .expect("hit fast resident");
+    assert_eq!(hit.protect_secs, slow_protect);
+    assert_eq!(hit.stale_secs, slow_stale);
+    assert_eq!(hit.required_quiet_secs, slow_q);
+    assert!(
+        resident_cache
+            .get_or_admit_with_protect(key("evictor"), 1_130, cap, fast_protect, fast_q)
+            .is_none(),
+        "1-sample resident must not become evictable at fast protect_secs=120"
+    );
+    assert!(
+        resident_cache
+            .get_or_admit_with_protect(key("evictor-before"), 1_909, cap, fast_protect, fast_q)
+            .is_none(),
+        "1-sample resident must remain protected at elapsed=899s"
+    );
+    assert!(
+        resident_cache
+            .get_or_admit_with_protect(key("evictor-after"), 1_910, cap, fast_protect, fast_q)
+            .is_some(),
+        "1-sample resident must expire at slow protect_secs=900"
+    );
+
+    // 2. Waiting entry: faster Cupel hitting a shared contender must not shrink waiting.protect_secs.
+    let mut waiting_cache = super::ObservationHistoryCache::default();
+    let blocker = waiting_cache
+        .get_or_admit_with_protect(key("blocker"), 1_000, cap, slow_protect, slow_q)
+        .expect("admitted blocker");
+    blocker.sample_count = 2;
+    assert!(
+        waiting_cache
+            .get_or_admit_with_protect(key("shared-waiting"), 1_000, cap, slow_protect, slow_q)
+            .is_none()
+    );
+    assert!(
+        waiting_cache
+            .get_or_admit_with_protect(key("shared-waiting"), 1_010, cap, fast_protect, fast_q)
+            .is_none()
+    );
+    assert_eq!(
+        waiting_cache
+            .waiting
+            .get(&key("shared-waiting"))
+            .expect("shared-waiting still queued")
+            .protect_secs,
+        slow_protect
+    );
+    // At t=1130 (120s since 1010) and t=1909 (899s since 1010), waiting entry must stay alive.
+    assert!(
+        waiting_cache
+            .get_or_admit_with_protect(key("probe-120"), 1_130, cap, fast_protect, fast_q)
+            .is_none()
+    );
+    assert!(waiting_cache.waiting.contains_key(&key("shared-waiting")));
+    assert!(
+        waiting_cache
+            .get_or_admit_with_protect(key("probe-899"), 1_909, cap, fast_protect, fast_q)
+            .is_none()
+    );
+    assert!(waiting_cache.waiting.contains_key(&key("shared-waiting")));
+    // At t=1910 (900s since 1010), waiting entry expires under its preserved slow protect_secs.
+    assert!(
+        waiting_cache
+            .get_or_admit_with_protect(key("probe-900"), 1_910, cap, fast_protect, fast_q)
+            .is_none()
+    );
+    assert!(!waiting_cache.waiting.contains_key(&key("shared-waiting")));
+}
+
+#[test]
+fn observation_frames_since_ts_aligns_quiet_span_with_earliest_retained_frame() {
+    use cupeler_core::quiescence::{
+        QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence_with_attribution,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(100));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let cap = 1usize;
+    let quiet_period = 60u64;
+    let port = KubeClusterPort::with_clock(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_scopes: cap,
+            ..Default::default()
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(cm_gvr.clone());
+    fp.input_scopes
+        .insert(cm_gvr, ResourceScope::from_namespace(Some("shared-since")));
+    let attr = QuiescenceAttribution::default();
+
+    // Shared scope records identical frames at t=100 and t=190.
+    now.store(100, Ordering::SeqCst);
+    let f100 = port
+        .observation_frames_with_quiet_period("apps", &target_ref(), &fp, None, quiet_period)
+        .expect("t=100");
+    assert_eq!(f100.len(), 1);
+    now.store(190, Ordering::SeqCst);
+    let f190 = port
+        .observation_frames_with_quiet_period("apps", &target_ref(), &fp, None, quiet_period)
+        .expect("t=190");
+    assert_eq!(f190.len(), 2);
+
+    // Caller with since_ts=Some(150) polls unchanged at t=210: earliest retained frame >= 150 is
+    // t=190, so observed_quiet_secs must be 20 (not 210-150=60) and the entry must not rotate.
+    now.store(210, Ordering::SeqCst);
+    let f210 = port
+        .observation_frames_with_quiet_period("apps", &target_ref(), &fp, Some(150), quiet_period)
+        .expect("t=210");
+    assert_eq!(
+        f210.iter().map(|f| f.timestamp_secs).collect::<Vec<_>>(),
+        vec![190, 210]
+    );
+    assert!(
+        !matches!(
+            evaluate_quiescence_with_attribution(&f210, quiet_period, 3, &attr, None),
+            QuiescenceVerdict::Quiescent { .. }
+        ),
+        "t=210 must not be quiescent yet with frames [190, 210] and q=60"
+    );
+    {
+        let mut guard = port.observation_history.lock().expect("lock");
+        let entry = guard.entries.values().next().expect("resident entry");
+        assert_eq!(entry.observed_quiet_secs, 20);
+        assert!(
+            !entry.is_rotatable(210),
+            "entry must not be prematurely rotatable at t=210"
+        );
+        let contender = ("apps".into(), "op".into(), "contender".into());
+        assert!(
+            guard
+                .get_or_admit_with_protect(contender.clone(), 210, cap, 120, quiet_period)
+                .is_none()
+        );
+        assert!(
+            guard
+                .get_or_admit_with_protect(contender, 210, cap, 120, quiet_period)
+                .is_none(),
+            "recurring contender must not rotate out entry before quiet span reaches 60s"
+        );
+    }
+
+    // At t=249, observed_quiet_secs is 59 (still not quiescent).
+    now.store(249, Ordering::SeqCst);
+    let f249 = port
+        .observation_frames_with_quiet_period("apps", &target_ref(), &fp, Some(150), quiet_period)
+        .expect("t=249");
+    assert!(
+        !matches!(
+            evaluate_quiescence_with_attribution(&f249, quiet_period, 3, &attr, None),
+            QuiescenceVerdict::Quiescent { .. }
+        ),
+        "t=249 must not be quiescent yet with q=60"
+    );
+    {
+        let guard = port.observation_history.lock().expect("lock");
+        let entry = guard.entries.values().next().expect("resident entry");
+        assert_eq!(entry.observed_quiet_secs, 59);
+    }
+
+    // At t=250, observed_quiet_secs reaches 60, matching evaluate_quiescence_with_attribution.
+    now.store(250, Ordering::SeqCst);
+    let f250 = port
+        .observation_frames_with_quiet_period("apps", &target_ref(), &fp, Some(150), quiet_period)
+        .expect("t=250");
+    assert_eq!(
+        evaluate_quiescence_with_attribution(&f250, quiet_period, 3, &attr, None),
+        QuiescenceVerdict::Quiescent { quiet_secs: 60 }
+    );
+    {
+        let guard = port.observation_history.lock().expect("lock");
+        let entry = guard.entries.values().next().expect("resident entry");
+        assert_eq!(entry.observed_quiet_secs, 60);
+        assert!(entry.is_rotatable(250));
+    }
+}

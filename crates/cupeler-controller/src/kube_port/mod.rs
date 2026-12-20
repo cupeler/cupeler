@@ -222,7 +222,7 @@ impl ObservationHistoryCache {
                 if let Some(w) = self.waiting.get_mut(&key) {
                     w.hits = w.hits.saturating_add(1);
                     w.last_seen_ts = w.last_seen_ts.max(now_ts);
-                    w.protect_secs = protect_secs;
+                    w.protect_secs = w.protect_secs.max(protect_secs);
                     if w.hits >= 2 {
                         return self
                             .entries
@@ -270,8 +270,8 @@ impl ObservationHistoryCache {
             });
         entry.last_access = seq;
         entry.last_seen_ts = entry.last_seen_ts.max(now_ts);
-        entry.protect_secs = protect_secs;
-        entry.stale_secs = stale_secs;
+        entry.protect_secs = entry.protect_secs.max(protect_secs);
+        entry.stale_secs = entry.stale_secs.max(stale_secs);
         entry.required_quiet_secs = entry.required_quiet_secs.max(required_quiet_secs);
         entry.max_residency_secs = entry.max_residency_secs.max(max_residency_secs);
         Some(entry)

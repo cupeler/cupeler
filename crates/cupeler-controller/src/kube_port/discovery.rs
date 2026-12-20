@@ -1089,8 +1089,16 @@ impl KubeClusterPort {
                     entry.stable_since_ts = timestamp_secs;
                     entry.observed_quiet_secs = 0;
                 } else {
-                    let effective_since =
-                        since_ts.map_or(entry.stable_since_ts, |s| entry.stable_since_ts.max(s));
+                    let effective_since = match since_ts {
+                        None => entry.stable_since_ts,
+                        Some(s) => entry
+                            .frames
+                            .iter()
+                            .find(|f| f.timestamp_secs >= s)
+                            .map_or(timestamp_secs, |f| {
+                                entry.stable_since_ts.max(f.timestamp_secs)
+                            }),
+                    };
                     entry.observed_quiet_secs = timestamp_secs.saturating_sub(effective_since);
                 }
             }
