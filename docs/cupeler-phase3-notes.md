@@ -4,7 +4,7 @@
 
 - **Phase:** 3 — Live `cupeler run` controller runtime, `coordination.k8s.io/v1` `Lease` leader election, zero-extra-dependency HTTP/1.1 probe/metrics server, and structured `tracing::Subscriber`
 - **Branch:** `antigravity/add-controller-runtime`
-- **Base:** `main` (`13130c7`)
+- **Base:** `main` (`46fe349`, PR #5)
 
 ## Offline Cargo Constraints
 
@@ -51,7 +51,7 @@ Phase 3 therefore uses only cached, minimal dependencies:
 
 4. **`crates/cupeler-controller/src/runtime.rs`**
    - `RuntimeConfig` with `Default` (`concurrency: 1`) and `validate()` covering non-empty/non-whitespace `namespace` (when `Some`, trimmed before `Api::namespaced`), controller namespace, leader election, HTTP bind address, concurrency, optional paired egress canary, observation buffer bounds, and error requeue backoff (unused `log_format`/`log_level` fields removed).
-   - **Revocable `LeadershipEpoch` & `ActiveEpochSlot`:** each leader epoch creates a fresh `LeadershipEpoch` (`Arc<AtomicBool>`) registered in a shared `ActiveEpochSlot`; non-leader-elect mode keeps one active epoch for the process lifetime and clears it on shutdown/exit. On leadership loss — including during graceful shutdown drain (`future::select` continues watching `leader_rx.changed()` alongside `&mut epoch`) — `epoch.revoke()` and `epoch_slot.revoke_and_clear()` run immediately. Reconciles check `epoch.is_active()` before acquiring `ports.lock_owned().await`, right after acquiring the lock, inside `tokio::task::spawn_blocking`, and on every `EpochGuardedClusterPort` (including `observation_frames_with_quiet_period`) and `EpochGuardedSandboxBackend` call.
+   - **Revocable `LeadershipEpoch` & `ActiveEpochSlot`:** each leader epoch creates a fresh `LeadershipEpoch` (`Arc<AtomicBool>`) registered in a shared `ActiveEpochSlot`; non-leader-elect mode keeps one active epoch for the process lifetime and clears it on shutdown/exit. The leader-elected supervisor loop is factored into `run_leader_supervisor` (shared by `run_controller_inner` and deterministic unit tests): the outer loop reads `*leader_rx.borrow_and_update()` so subsequent `false -> true` transitions bump the watch version relative to epoch start, and the post-`epoch_slot.set`, inner, and drain loops (including graceful shutdown drain, where `future::select` continues watching `leader_rx.changed()` alongside `&mut epoch`) all check `!epoch_token.is_active() || !*leader_rx.borrow()` so a revoked epoch always shuts down and restarts cleanly even when `LeaseElector` reacquires and coalesces `false -> true` in `tokio::sync::watch`. Reconciles check `epoch.is_active()` before acquiring `ports.lock_owned().await`, right after acquiring the lock, inside `tokio::task::spawn_blocking`, and on every `EpochGuardedClusterPort` (including `observation_frames_with_quiet_period`) and `EpochGuardedSandboxBackend` call.
    - **Per-write HTTP dispatch guard (`epoch_guarded_kube_client`):** `tower::service_fn` middleware (with `tower.workspace = true` promoted to `[dependencies]` without modifying `Cargo.lock`) wraps the `kube::Client` passed to both `KubeClusterPort` and `KubeSandboxBackend` (while keeping `LeaseElector` and the `Cupel` watcher unguarded). Every non-`GET`/`HEAD`/`OPTIONS` HTTP request checks `epoch_slot.is_active()` immediately before touching the transport and returns `kube::Error::Service(Box<LeadershipLostError>)` if inactive (never HTTP `409`, so neither `delete_object_async` nor `KubeSandboxBackend`'s `AlreadyExists` handlers can swallow it). `kube_port::map_kube_error` maps `LeadershipLostError` to `PortError::Conflict("leadership lost")`.
    - `RuntimePorts<C, S>` wrapped in `Arc<tokio::sync::Mutex<_>>`; lock wait duration is recorded separately in `cupeler_last_lock_wait_ms` before running synchronous `reconcile_cupel` inside `tokio::task::spawn_blocking`.
    - `map_outcome_to_action` maps `AwaitChange` -> `Action::await_change()`, `RequeueImmediate` -> `Action::requeue(Duration::ZERO)`, and `RequeueAfterSecs(n)` -> `Action::requeue(Duration::from_secs(n.max(1)))`.
@@ -96,24 +96,24 @@ All value flags accept both `--flag value` and `--flag=value`.
 
 ## Verification Results
 
-All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warnings (Round 3):
+All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warnings (Round 4):
 
 - `cargo fmt --all -- --check`: passed
 - `cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings`: passed
-- `cargo test --offline --workspace --all-targets --all-features --locked`: **286 passed, 0 failed**
+- `cargo test --offline --workspace --all-targets --all-features --locked`: **289 passed, 0 failed**
   - `cupeler` (lib): 9 passed (`bin`: 0)
-  - `cupeler-controller`: 161 passed (148 unit + 13 ESR model tests)
+  - `cupeler-controller`: 164 passed (151 unit + 13 ESR model tests)
   - `cupeler-core`: 72 passed
   - `cupeler-sandbox`: 36 passed
   - `cupeler-types`: 8 passed
 - `cargo test --offline --workspace --doc --all-features --locked`: 0 passed, 0 failed
 - `RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features --locked`: passed
-- `cargo coverage --offline --locked`: **92.49% line coverage** (30,167 lines, 2,265 missed; gate `>= 85%`), 92.39% region coverage, 89.09% function coverage
+- `cargo coverage --offline --locked`: **92.57% line coverage** (30,340 lines, 2,253 missed; gate `>= 85%`), 92.46% region coverage, 89.14% function coverage
   - `cupeler-controller/src/http_server.rs`: 97.18% lines
-  - `cupeler-controller/src/kube_port/mod.rs`: 97.01% lines
-  - `cupeler-controller/src/leader.rs`: 96.39% lines (98.89% functions)
+  - `cupeler-controller/src/kube_port/mod.rs`: 97.15% lines
+  - `cupeler-controller/src/leader.rs`: 96.49% lines (98.89% functions)
   - `cupeler-controller/src/logging.rs`: 90.60% lines
-  - `cupeler-controller/src/runtime.rs`: 79.67% lines
+  - `cupeler-controller/src/runtime.rs`: 81.18% lines
   - `cupeler/src/cli.rs`: 95.21% lines
 
 ## Next Phase

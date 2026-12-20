@@ -874,7 +874,7 @@ where
     metrics.set_ready(false);
     tracing::info!(addr = %local_addr, "started HTTP probe and metrics server");
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
         let _ = shutdown_tx.send(true);
@@ -932,160 +932,24 @@ where
     } else {
         let elector =
             LeaseElector::new(client.clone(), config.leader).with_epoch_slot(epoch_slot.clone());
-        let mut leader_rx = elector.subscribe();
-        let mut lease_healthy_rx = elector.subscribe_lease_healthy();
+        let leader_rx = elector.subscribe();
+        let lease_healthy_rx = elector.subscribe_lease_healthy();
         let (elector_stop_tx, elector_stop_rx) = watch::channel(false);
         let elector_task = tokio::spawn(elector.run(elector_stop_rx));
 
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            if *leader_rx.borrow() {
-                let epoch_token = LeadershipEpoch::new();
-                epoch_slot.set(epoch_token.clone());
-                if !*leader_rx.borrow() {
-                    epoch_slot.revoke_and_clear();
-                    continue;
-                }
-                let epoch_ctx = Arc::new(ControllerCtx {
-                    ports: Arc::clone(&shared_ports),
-                    metrics: Arc::clone(&metrics),
-                    error_requeue_secs: config.error_requeue_secs,
-                    epoch: epoch_token.clone(),
-                });
-                metrics.set_leader_elected(true);
-                metrics.set_ready(false);
-                let (epoch_stop_tx, epoch_stop_rx) = watch::channel(false);
-                let mut epoch = tokio::spawn(run_controller_epoch(
-                    client.clone(),
-                    config.namespace.clone(),
-                    config.concurrency,
-                    epoch_ctx,
-                    epoch_stop_rx,
-                ));
-
-                // Wait until process shutdown, loss of leadership, or unexpected epoch exit.
-                let mut should_exit = false;
-                let mut epoch_already_done = false;
-                loop {
-                    if *shutdown_rx.borrow() {
-                        should_exit = true;
-                        break;
-                    }
-                    if !*leader_rx.borrow() {
-                        epoch_token.revoke();
-                        epoch_slot.revoke_and_clear();
-                        break;
-                    }
-                    let shut_fut = shutdown_rx.changed();
-                    let lead_fut = leader_rx.changed();
-                    pin_mut!(shut_fut, lead_fut);
-                    let sig_fut = future::select(shut_fut, lead_fut);
-                    pin_mut!(sig_fut);
-                    match future::select(sig_fut, &mut epoch).await {
-                        Either::Left((Either::Left(_), _)) => {
-                            should_exit = true;
-                            break;
-                        }
-                        Either::Left((Either::Right((changed, _)), _)) => {
-                            if changed.is_err() {
-                                epoch_token.revoke();
-                                epoch_slot.revoke_and_clear();
-                                should_exit = true;
-                                break;
-                            }
-                        }
-                        Either::Right((join_res, _)) => {
-                            epoch_already_done = true;
-                            epoch_token.revoke();
-                            epoch_slot.revoke_and_clear();
-                            metrics.set_ready(false);
-                            metrics.set_leader_elected(false);
-                            match join_res {
-                                Ok(()) => {
-                                    tracing::error!("leader controller epoch exited unexpectedly");
-                                }
-                                Err(err) => {
-                                    tracing::error!(error = %err, "leader controller epoch task failed");
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                let _ = epoch_stop_tx.send(true);
-                metrics.set_ready(false);
-                metrics.set_leader_elected(false);
-                if !epoch_already_done {
-                    let mut leader_lost_during_drain = !*leader_rx.borrow();
-                    if leader_lost_during_drain {
-                        epoch_token.revoke();
-                        epoch_slot.revoke_and_clear();
-                    }
-                    loop {
-                        if leader_lost_during_drain {
-                            let _ = epoch.await;
-                            break;
-                        }
-                        let changed = {
-                            let lead_fut = leader_rx.changed();
-                            pin_mut!(lead_fut);
-                            match future::select(lead_fut, &mut epoch).await {
-                                Either::Left((res, _)) => Some(res),
-                                Either::Right(_) => None,
-                            }
-                        };
-                        match changed {
-                            Some(res) => {
-                                if res.is_err() || !*leader_rx.borrow() {
-                                    epoch_token.revoke();
-                                    epoch_slot.revoke_and_clear();
-                                    leader_lost_during_drain = true;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                epoch_slot.revoke_and_clear();
-                if should_exit {
-                    break;
-                }
-                if epoch_already_done {
-                    let shut_fut = shutdown_rx.changed();
-                    let delay_fut = tokio::time::sleep(Duration::from_secs(1));
-                    pin_mut!(shut_fut, delay_fut);
-                    if matches!(future::select(shut_fut, delay_fut).await, Either::Left(_)) {
-                        break;
-                    }
-                }
-            } else {
-                metrics.set_leader_elected(false);
-                metrics.set_ready(*lease_healthy_rx.borrow_and_update());
-                let shut_fut = shutdown_rx.changed();
-                let lead_fut = leader_rx.changed();
-                let health_fut = lease_healthy_rx.changed();
-                pin_mut!(shut_fut, lead_fut, health_fut);
-                let sig_fut = future::select(shut_fut, lead_fut);
-                pin_mut!(sig_fut);
-                match future::select(sig_fut, health_fut).await {
-                    Either::Left((Either::Left(_), _)) => break,
-                    Either::Left((Either::Right((changed, _)), _)) => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    Either::Right((changed, _)) => {
-                        if changed.is_err() {
-                            metrics.set_ready(false);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        run_leader_supervisor(
+            leader_rx,
+            lease_healthy_rx,
+            epoch_slot.clone(),
+            shutdown_rx,
+            client.clone(),
+            config.namespace.clone(),
+            config.concurrency,
+            shared_ports,
+            Arc::clone(&metrics),
+            config.error_requeue_secs,
+        )
+        .await;
 
         let _ = elector_stop_tx.send(true);
         let _ = elector_task.await;
@@ -1099,6 +963,174 @@ where
     match exit_err {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_leader_supervisor<C, S>(
+    mut leader_rx: watch::Receiver<bool>,
+    mut lease_healthy_rx: watch::Receiver<bool>,
+    epoch_slot: ActiveEpochSlot,
+    mut shutdown_rx: watch::Receiver<bool>,
+    client: kube::Client,
+    namespace: Option<String>,
+    concurrency: u16,
+    shared_ports: Arc<Mutex<RuntimePorts<C, S>>>,
+    metrics: Arc<RuntimeMetrics>,
+    error_requeue_secs: u64,
+) where
+    C: ClusterPort + Send + 'static,
+    S: SandboxBackend + Send + 'static,
+{
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if *leader_rx.borrow_and_update() {
+            let epoch_token = LeadershipEpoch::new();
+            epoch_slot.set(epoch_token.clone());
+            if !epoch_token.is_active() || !*leader_rx.borrow() {
+                epoch_token.revoke();
+                epoch_slot.revoke_and_clear();
+                continue;
+            }
+            let epoch_ctx = Arc::new(ControllerCtx {
+                ports: Arc::clone(&shared_ports),
+                metrics: Arc::clone(&metrics),
+                error_requeue_secs,
+                epoch: epoch_token.clone(),
+            });
+            metrics.set_leader_elected(true);
+            metrics.set_ready(false);
+            let (epoch_stop_tx, epoch_stop_rx) = watch::channel(false);
+            let mut epoch = tokio::spawn(run_controller_epoch(
+                client.clone(),
+                namespace.clone(),
+                concurrency,
+                epoch_ctx,
+                epoch_stop_rx,
+            ));
+
+            // Wait until process shutdown, loss of leadership, or unexpected epoch exit.
+            let mut should_exit = false;
+            let mut epoch_already_done = false;
+            loop {
+                if *shutdown_rx.borrow() {
+                    should_exit = true;
+                    break;
+                }
+                if !epoch_token.is_active() || !*leader_rx.borrow() {
+                    epoch_token.revoke();
+                    epoch_slot.revoke_and_clear();
+                    break;
+                }
+                let shut_fut = shutdown_rx.changed();
+                let lead_fut = leader_rx.changed();
+                pin_mut!(shut_fut, lead_fut);
+                let sig_fut = future::select(shut_fut, lead_fut);
+                pin_mut!(sig_fut);
+                match future::select(sig_fut, &mut epoch).await {
+                    Either::Left((Either::Left(_), _)) => {
+                        should_exit = true;
+                        break;
+                    }
+                    Either::Left((Either::Right((changed, _)), _)) => {
+                        if changed.is_err() {
+                            epoch_token.revoke();
+                            epoch_slot.revoke_and_clear();
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    Either::Right((join_res, _)) => {
+                        epoch_already_done = true;
+                        epoch_token.revoke();
+                        epoch_slot.revoke_and_clear();
+                        metrics.set_ready(false);
+                        metrics.set_leader_elected(false);
+                        match join_res {
+                            Ok(()) => {
+                                tracing::error!("leader controller epoch exited unexpectedly");
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "leader controller epoch task failed");
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let _ = epoch_stop_tx.send(true);
+            metrics.set_ready(false);
+            metrics.set_leader_elected(false);
+            if !epoch_already_done {
+                let mut leader_lost_during_drain = !epoch_token.is_active() || !*leader_rx.borrow();
+                if leader_lost_during_drain {
+                    epoch_token.revoke();
+                    epoch_slot.revoke_and_clear();
+                }
+                loop {
+                    if leader_lost_during_drain {
+                        let _ = epoch.await;
+                        break;
+                    }
+                    let changed = {
+                        let lead_fut = leader_rx.changed();
+                        pin_mut!(lead_fut);
+                        match future::select(lead_fut, &mut epoch).await {
+                            Either::Left((res, _)) => Some(res),
+                            Either::Right(_) => None,
+                        }
+                    };
+                    match changed {
+                        Some(res) => {
+                            if res.is_err() || !epoch_token.is_active() || !*leader_rx.borrow() {
+                                epoch_token.revoke();
+                                epoch_slot.revoke_and_clear();
+                                leader_lost_during_drain = true;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            epoch_slot.revoke_and_clear();
+            if should_exit {
+                break;
+            }
+            if epoch_already_done {
+                let shut_fut = shutdown_rx.changed();
+                let delay_fut = tokio::time::sleep(Duration::from_secs(1));
+                pin_mut!(shut_fut, delay_fut);
+                if matches!(future::select(shut_fut, delay_fut).await, Either::Left(_)) {
+                    break;
+                }
+            }
+        } else {
+            metrics.set_leader_elected(false);
+            metrics.set_ready(*lease_healthy_rx.borrow_and_update());
+            let shut_fut = shutdown_rx.changed();
+            let lead_fut = leader_rx.changed();
+            let health_fut = lease_healthy_rx.changed();
+            pin_mut!(shut_fut, lead_fut, health_fut);
+            let sig_fut = future::select(shut_fut, lead_fut);
+            pin_mut!(sig_fut);
+            match future::select(sig_fut, health_fut).await {
+                Either::Left((Either::Left(_), _)) => break,
+                Either::Left((Either::Right((changed, _)), _)) => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                Either::Right((changed, _)) => {
+                    if changed.is_err() {
+                        metrics.set_ready(false);
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3216,6 +3248,144 @@ mod tests {
 
             let _ = stop_tx.send(());
             assert!(task.await.expect("join").is_ok());
+        });
+    }
+
+    #[test]
+    fn revoked_epoch_ends_and_restarts_after_coalesced_false_to_true_reacquire() {
+        run_async(async {
+            let cupel_json = json!({
+                "apiVersion": "cupeler.org/v1alpha1",
+                "kind": "Cupel",
+                "metadata": {
+                    "name": "coalesced",
+                    "namespace": "default",
+                    "resourceVersion": "1",
+                    "generation": 1
+                },
+                "spec": {
+                    "targetRef": {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "missing-op",
+                        "namespace": "default"
+                    }
+                }
+            });
+            let cupel: Cupel = serde_json::from_value(cupel_json.clone()).expect("cupel");
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let client = mock_cupel_api_client(Arc::clone(&list_calls), cupel_json);
+
+            let mut cluster = InMemoryCluster::default();
+            cluster.upsert_cupel(cupel);
+            let shared_ports = Arc::new(Mutex::new(RuntimePorts {
+                cluster,
+                sandboxes: InMemorySandboxBackend::default(),
+            }));
+            let metrics = Arc::new(RuntimeMetrics::new());
+            let epoch_slot = ActiveEpochSlot::new();
+
+            let (leader_tx, leader_rx) = watch::channel(false);
+            let (_health_tx, lease_healthy_rx) = watch::channel(true);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let supervisor = tokio::spawn(run_leader_supervisor(
+                leader_rx,
+                lease_healthy_rx,
+                epoch_slot.clone(),
+                shutdown_rx,
+                client,
+                Some("default".into()),
+                1,
+                shared_ports,
+                Arc::clone(&metrics),
+                1,
+            ));
+
+            // Acquire leadership and wait for initial store sync + first reconcile.
+            let _ = leader_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if list_calls.load(Ordering::SeqCst) == 1
+                        && metrics.ready.load(Ordering::Acquire)
+                        && epoch_slot.is_active()
+                        && metrics.reconciles_total.load(Ordering::Relaxed) >= 1
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("initial leader epoch must sync, become ready, and reconcile");
+
+            assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+            let reconciles_before = metrics.reconciles_total.load(Ordering::Relaxed);
+            let errors_before = metrics.reconcile_errors_total.load(Ordering::Relaxed);
+            let old_epoch = epoch_slot
+                .current
+                .lock()
+                .expect("epoch slot lock")
+                .clone()
+                .expect("active epoch token");
+            assert!(old_epoch.is_active());
+
+            // Simulate LeaseElector revoking the active epoch and reacquiring before
+            // the supervisor observes `false`, coalescing false -> true in the watch channel.
+            epoch_slot.revoke_and_clear();
+            let _ = leader_tx.send(false);
+            let _ = leader_tx.send(true);
+
+            // Without any further leader_tx update, the old revoked epoch must exit,
+            // a fresh epoch must start, perform a fresh store sync, become ready, and reconcile.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if list_calls.load(Ordering::SeqCst) >= 2
+                        && epoch_slot.is_active()
+                        && metrics.ready.load(Ordering::Acquire)
+                        && metrics.reconciles_total.load(Ordering::Relaxed) > reconciles_before
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("revoked epoch must exit and fresh epoch must sync and reconcile");
+
+            assert!(
+                !old_epoch.is_active(),
+                "old epoch token must remain revoked"
+            );
+            assert!(
+                epoch_slot.is_active(),
+                "fresh epoch token must be active after coalesced reacquire"
+            );
+            assert!(
+                metrics.ready.load(Ordering::Acquire),
+                "metrics.ready must be true after fresh epoch InitDone"
+            );
+            assert!(
+                metrics.leader_elected.load(Ordering::Acquire),
+                "metrics.leader_elected must be true in the fresh leader epoch"
+            );
+            assert!(
+                list_calls.load(Ordering::SeqCst) >= 2,
+                "fresh epoch must perform a new store list sync"
+            );
+            assert!(
+                metrics.reconciles_total.load(Ordering::Relaxed) > reconciles_before,
+                "fresh epoch must execute a new reconcile"
+            );
+            assert_eq!(
+                metrics.reconcile_errors_total.load(Ordering::Relaxed),
+                errors_before,
+                "fresh epoch reconcile must execute cleanly without new errors"
+            );
+
+            let _ = shutdown_tx.send(true);
+            supervisor.await.expect("supervisor join");
+            assert!(!epoch_slot.is_active());
         });
     }
 }
