@@ -95,10 +95,44 @@ fn clamp_dns_label(raw: &str) -> String {
     }
 }
 
+/// DNS-label prefix used for ephemeral assay sandbox namespaces.
+pub const SANDBOX_NAMESPACE_PREFIX: &str = "cupeler-assay-";
+/// Label key marking Kubernetes resources managed by `cupeler`.
+pub const LABEL_MANAGED_BY: &str = "cupeler.org/managed-by";
+/// Label value identifying `cupeler`-managed resources.
+pub const LABEL_MANAGED_BY_VALUE: &str = "cupeler";
+/// Label selector matching `cupeler`-managed sandbox namespaces.
+pub const SANDBOX_NAMESPACE_LABEL_SELECTOR: &str = "cupeler.org/managed-by=cupeler";
+
 /// Computes the DNS-clamped (<= 63 char) isolated sandbox namespace name for `assay_id`.
 #[must_use]
 pub fn sandbox_namespace_name(assay_id: &str) -> String {
-    clamp_dns_label(&format!("cupeler-assay-{assay_id}"))
+    clamp_dns_label(&format!("{SANDBOX_NAMESPACE_PREFIX}{assay_id}"))
+}
+
+/// Returns `true` when `ns` is a `cupeler`-managed ephemeral assay sandbox
+/// namespace (whether incomplete, active, malformed, or terminating).
+#[must_use]
+pub fn is_sandbox_namespace(ns: &Namespace) -> bool {
+    let managed = ns
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(LABEL_MANAGED_BY))
+        .map(String::as_str)
+        == Some(LABEL_MANAGED_BY_VALUE);
+    if !managed {
+        return false;
+    }
+    ns.metadata
+        .labels
+        .as_ref()
+        .is_some_and(|l| l.contains_key(ANN_ASSAY_ID))
+        || ns
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(ANN_CUPEL_NAMESPACE) && a.contains_key(ANN_CUPEL_NAME))
 }
 
 fn scratch_pod_security_context() -> PodSecurityContext {
@@ -158,7 +192,7 @@ fn default_resources(
 #[must_use]
 pub fn build_sandbox_namespace(assay_id: &str, cupel_ns: &str, cupel_name: &str) -> Namespace {
     let mut labels = BTreeMap::new();
-    labels.insert("cupeler.org/managed-by".into(), "cupeler".into());
+    labels.insert(LABEL_MANAGED_BY.into(), LABEL_MANAGED_BY_VALUE.into());
     labels.insert(ANN_ASSAY_ID.into(), clamp_label_value(assay_id));
     labels.insert(ANN_CUPEL_NAMESPACE.into(), clamp_label_value(cupel_ns));
     labels.insert(ANN_CUPEL_NAME.into(), clamp_label_value(cupel_name));
@@ -306,9 +340,9 @@ pub fn parse_sandbox_namespace(ns: &Namespace) -> ParsedSandboxNamespace {
         .metadata
         .labels
         .as_ref()
-        .and_then(|l| l.get("cupeler.org/managed-by"))
+        .and_then(|l| l.get(LABEL_MANAGED_BY))
         .map(String::as_str)
-        == Some("cupeler");
+        == Some(LABEL_MANAGED_BY_VALUE);
     if !managed {
         return ParsedSandboxNamespace::Ignored;
     }

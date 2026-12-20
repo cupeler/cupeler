@@ -398,6 +398,25 @@ pub trait ClusterPort {
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError>;
+
+    /// Fetches the live target `Deployment` manifest for cloning into a
+    /// scratch sandbox shadow Pod.
+    fn target_deployment(
+        &self,
+        _ns: &str,
+        _target_ref: &TargetRef,
+    ) -> Result<Option<std::sync::Arc<k8s_openapi::api::apps::v1::Deployment>>, PortError> {
+        Ok(None)
+    }
+
+    /// Fetches `apiextensions.k8s.io/v1` `CustomResourceDefinition` manifests
+    /// required to pre-seed custom resources referenced by `gvrs` into `kine`.
+    fn crd_manifests_for_gvrs(
+        &self,
+        _gvrs: &BTreeSet<GvrSelector>,
+    ) -> Result<Vec<serde_json::Value>, PortError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Watch event queued by [`InMemoryCluster`].
@@ -619,7 +638,7 @@ impl InMemoryCluster {
     }
 }
 
-fn validate_target_ref(target_ref: &TargetRef) -> Result<(), PortError> {
+pub(crate) fn validate_target_ref(target_ref: &TargetRef) -> Result<(), PortError> {
     if !target_ref.is_supported_deployment() {
         return Err(PortError::Invalid(format!(
             "unsupported targetRef {}/{} {:?}",
@@ -669,7 +688,7 @@ fn restore_pre_fence_replicas(w: &mut TargetWorkloadState) -> bool {
     w.replicas != before
 }
 
-fn ensure_target_control_ownership(
+pub(crate) fn ensure_target_control_ownership(
     annotations: &BTreeMap<String, String>,
     ns: &str,
     target_name: &str,

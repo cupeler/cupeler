@@ -1,0 +1,856 @@
+//! Target workload introspection, RBAC/API-group discovery, CRD manifest
+//! fetching, cluster snapshotting, and bounded quiescence observation frames
+//! for [`KubeClusterPort`].
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+
+use cupeler_core::discovery::{
+    ControllerTargetInfo, DiscoveredFootprint, RbacRule, ResourceScope,
+    builtin_group_default_version,
+};
+use cupeler_core::ownership::is_noise_gvr;
+use cupeler_core::quiescence::{ObjectVersionSample, ObservationFrame};
+use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
+use cupeler_sandbox::manifests::{
+    SANDBOX_NAMESPACE_LABEL_SELECTOR, SANDBOX_NAMESPACE_PREFIX, is_sandbox_namespace,
+};
+use cupeler_types::{GvrSelector, ObjectKey, TargetRef};
+use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::rbac::v1::{
+    ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, Subject,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{APIGroupList, APIResourceList, Time};
+use kube::api::{Api, ListParams};
+use kube::core::{ApiResource, DynamicObject};
+use serde_json::Value;
+
+use super::{
+    CachedResourceMeta, KubeClusterPort, api_resource_for_gvr, is_status_code, list_all_dynamic,
+    list_all_typed, list_all_typed_with_params, map_kube_error,
+};
+use crate::port::{PortError, validate_target_ref};
+
+const KNOWN_CLUSTER_SCOPED_RESOURCES: &[(&str, &str)] = &[
+    ("", "namespaces"),
+    ("", "nodes"),
+    ("", "persistentvolumes"),
+    ("storage.k8s.io", "storageclasses"),
+    ("storage.k8s.io", "csidrivers"),
+    ("storage.k8s.io", "csinodes"),
+    ("rbac.authorization.k8s.io", "clusterroles"),
+    ("rbac.authorization.k8s.io", "clusterrolebindings"),
+    ("apiextensions.k8s.io", "customresourcedefinitions"),
+    ("gateway.networking.k8s.io", "gatewayclasses"),
+    ("scheduling.k8s.io", "priorityclasses"),
+    ("networking.k8s.io", "ingressclasses"),
+    ("node.k8s.io", "runtimeclasses"),
+];
+
+pub(super) fn resolve_target_service_account(dep: &Deployment) -> String {
+    dep.spec
+        .template
+        .spec
+        .as_ref()
+        .and_then(|s| {
+            s.service_account_name
+                .as_deref()
+                .or(s.service_account.as_deref())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn subject_matches_sa(
+    subject: &Subject,
+    binding_ns: Option<&str>,
+    target_ns: &str,
+    sa_name: &str,
+) -> bool {
+    match subject.kind.as_str() {
+        "ServiceAccount" => {
+            if !subject.api_group.as_deref().is_none_or(str::is_empty) {
+                return false;
+            }
+            let subj_ns = subject.namespace.as_deref().or(binding_ns);
+            subject.name == sa_name && subj_ns == Some(target_ns)
+        }
+        "User" => {
+            subject
+                .api_group
+                .as_deref()
+                .is_none_or(|g| g.is_empty() || g == "rbac.authorization.k8s.io")
+                && subject.name == format!("system:serviceaccount:{target_ns}:{sa_name}")
+        }
+        "Group" => {
+            subject
+                .api_group
+                .as_deref()
+                .is_none_or(|g| g.is_empty() || g == "rbac.authorization.k8s.io")
+                && (subject.name == format!("system:serviceaccounts:{target_ns}")
+                    || subject.name == "system:serviceaccounts"
+                    || subject.name == "system:authenticated")
+        }
+        _ => false,
+    }
+}
+
+fn convert_policy_rules(
+    rules: Option<&[PolicyRule]>,
+    namespace: Option<&str>,
+    out: &mut Vec<RbacRule>,
+) {
+    for rule in rules.into_iter().flatten() {
+        let api_groups = rule.api_groups.clone().unwrap_or_default();
+        let resources = rule.resources.clone().unwrap_or_default();
+        let verbs = rule.verbs.clone();
+        if api_groups.is_empty() || resources.is_empty() || verbs.is_empty() {
+            continue;
+        }
+        out.push(RbacRule {
+            api_groups,
+            resources,
+            verbs,
+            namespace: namespace.map(str::to_string),
+            resource_names: rule.resource_names.clone().unwrap_or_default(),
+        });
+    }
+}
+
+fn last_manager_from_object(obj: &StoredObject) -> Option<String> {
+    let entries = obj
+        .raw
+        .pointer("/metadata/managedFields")
+        .and_then(Value::as_array)?;
+    let mut best_timed: Option<(Time, &str)> = None;
+    let mut last_seen: Option<&str> = None;
+    for entry in entries {
+        let Some(mgr) = entry.get("manager").and_then(Value::as_str) else {
+            continue;
+        };
+        last_seen = Some(mgr);
+        if let Some(time_val) = entry.get("time")
+            && let Ok(ts) = serde_json::from_value::<Time>(time_val.clone())
+            && best_timed.as_ref().is_none_or(|(best_t, _)| ts >= *best_t)
+        {
+            best_timed = Some((ts, mgr));
+        }
+    }
+    best_timed
+        .map(|(_, mgr)| mgr)
+        .or(last_seen)
+        .map(str::to_string)
+}
+
+fn dynamic_object_to_stored(
+    gvr: &GvrSelector,
+    ar: &kube::core::ApiResource,
+    list_item_kind: Option<&str>,
+    item: &DynamicObject,
+) -> Result<Option<StoredObject>, PortError> {
+    let Some(name) = item.metadata.name.clone() else {
+        return Ok(None);
+    };
+    let key = match item.metadata.namespace.clone().filter(|n| !n.is_empty()) {
+        Some(ns) => ObjectKey::namespaced(gvr.clone(), ns, name),
+        None => ObjectKey::cluster(gvr.clone(), name),
+    };
+    let mut raw = serde_json::to_value(item).map_err(|err| PortError::Invalid(err.to_string()))?;
+    if let Some(map) = raw.as_object_mut() {
+        if !map
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            map.insert("apiVersion".into(), Value::String(ar.api_version.clone()));
+        }
+        if !map
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            && let Some(kind) = list_item_kind
+        {
+            map.insert("kind".into(), Value::String(kind.to_string()));
+        }
+    }
+    Ok(Some(StoredObject::new(key, raw)))
+}
+
+fn collect_scoped_gvrs(footprint: &DiscoveredFootprint) -> BTreeMap<GvrSelector, ResourceScope> {
+    let mut out: BTreeMap<GvrSelector, ResourceScope> = BTreeMap::new();
+    let merge = |map: &mut BTreeMap<GvrSelector, ResourceScope>,
+                 gvr: &GvrSelector,
+                 scope: ResourceScope| match map.get_mut(gvr) {
+        Some(existing) => existing.union_with(scope),
+        None => {
+            map.insert(gvr.clone(), scope);
+        }
+    };
+    for (gvr, scope) in footprint
+        .input_scopes
+        .iter()
+        .chain(footprint.output_scopes.iter())
+        .chain(footprint.status_output_scopes.iter())
+    {
+        merge(&mut out, gvr, scope.clone());
+    }
+    for gvr in footprint
+        .input_gvrs
+        .iter()
+        .chain(footprint.output_gvrs.iter())
+        .chain(footprint.status_output_gvrs.iter())
+    {
+        out.entry(gvr.clone()).or_insert(ResourceScope::Cluster);
+    }
+    out
+}
+
+#[derive(Default)]
+struct SandboxNamespaceFilter {
+    sandbox_namespaces: BTreeSet<String>,
+    non_sandbox_checked: BTreeSet<String>,
+}
+
+impl SandboxNamespaceFilter {
+    async fn load(client: &kube::Client) -> Result<Self, PortError> {
+        let ns_api: Api<Namespace> = Api::all(client.clone());
+        let lp = ListParams::default().labels(SANDBOX_NAMESPACE_LABEL_SELECTOR);
+        let mut sandbox_namespaces = BTreeSet::new();
+        for ns in list_all_typed_with_params(&ns_api, &lp)
+            .await
+            .map_err(map_kube_error)?
+        {
+            if is_sandbox_namespace(&ns)
+                && let Some(name) = ns.metadata.name.filter(|n| !n.is_empty())
+            {
+                sandbox_namespaces.insert(name);
+            }
+        }
+        Ok(Self {
+            sandbox_namespaces,
+            non_sandbox_checked: BTreeSet::new(),
+        })
+    }
+
+    async fn is_excluded(
+        &mut self,
+        client: &kube::Client,
+        key: &ObjectKey,
+    ) -> Result<bool, PortError> {
+        let candidate = if key.gvr.group.is_empty() && key.gvr.resource == "namespaces" {
+            Some(key.name.as_str())
+        } else {
+            key.namespace.as_deref()
+        };
+        let Some(ns_name) = candidate.filter(|n| !n.is_empty()) else {
+            return Ok(false);
+        };
+        if self.sandbox_namespaces.contains(ns_name) {
+            return Ok(true);
+        }
+        if !ns_name.starts_with(SANDBOX_NAMESPACE_PREFIX)
+            || self.non_sandbox_checked.contains(ns_name)
+        {
+            return Ok(false);
+        }
+        let ns_api: Api<Namespace> = Api::all(client.clone());
+        if let Some(ns_obj) = ns_api.get_opt(ns_name).await.map_err(map_kube_error)?
+            && is_sandbox_namespace(&ns_obj)
+        {
+            self.sandbox_namespaces.insert(ns_name.to_string());
+            return Ok(true);
+        }
+        self.non_sandbox_checked.insert(ns_name.to_string());
+        Ok(false)
+    }
+}
+
+impl KubeClusterPort {
+    fn is_gvr_namespaced(&self, gvr: &GvrSelector) -> bool {
+        let key = (gvr.group.clone(), gvr.version.clone(), gvr.resource.clone());
+        if let Ok(guard) = self.resource_meta.lock() {
+            if let Some(meta) = guard.get(&key) {
+                return meta.namespaced;
+            }
+            if let Some((_, meta)) = guard
+                .iter()
+                .find(|((g, _, r), _)| g == &gvr.group && r == &gvr.resource)
+            {
+                return meta.namespaced;
+            }
+        }
+        !KNOWN_CLUSTER_SCOPED_RESOURCES
+            .iter()
+            .any(|&(g, r)| g == gvr.group && r == gvr.resource)
+    }
+
+    fn cached_kind_for_gvr(&self, gvr: &GvrSelector) -> Option<String> {
+        let key = (gvr.group.clone(), gvr.version.clone(), gvr.resource.clone());
+        let guard = self.resource_meta.lock().ok()?;
+        guard
+            .get(&key)
+            .filter(|m| !m.kind.is_empty())
+            .map(|m| m.kind.clone())
+            .or_else(|| {
+                guard
+                    .iter()
+                    .find(|((g, _, r), m)| {
+                        g == &gvr.group && r == &gvr.resource && !m.kind.is_empty()
+                    })
+                    .map(|(_, m)| m.kind.clone())
+            })
+    }
+
+    fn record_api_resource_list(
+        &self,
+        group: &str,
+        version: &str,
+        list: &APIResourceList,
+        served_versions: &mut BTreeMap<(String, String), String>,
+        non_listable_resources: &mut BTreeSet<(String, String)>,
+    ) {
+        let mut cache = self.resource_meta.lock().ok();
+        for res in &list.resources {
+            if res.name.contains('/') {
+                continue;
+            }
+            if let Entry::Vacant(entry) =
+                served_versions.entry((group.to_string(), res.name.clone()))
+            {
+                entry.insert(version.to_string());
+                if !res.verbs.iter().any(|v| v == "list") {
+                    non_listable_resources.insert((group.to_string(), res.name.clone()));
+                }
+            }
+            if let Some(guard) = cache.as_deref_mut() {
+                guard.insert(
+                    (group.to_string(), version.to_string(), res.name.clone()),
+                    CachedResourceMeta {
+                        namespaced: res.namespaced,
+                        kind: res.kind.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn collect_rbac_rules(
+        &self,
+        target_ns: &str,
+        sa_name: &str,
+    ) -> Result<Vec<RbacRule>, PortError> {
+        let mut out = Vec::new();
+        let mut cluster_role_cache: BTreeMap<String, Option<ClusterRole>> = BTreeMap::new();
+        let mut role_cache: BTreeMap<(String, String), Option<Role>> = BTreeMap::new();
+
+        let crbs: Api<ClusterRoleBinding> = Api::all(self.client.clone());
+        let cr_api: Api<ClusterRole> = Api::all(self.client.clone());
+        for crb in list_all_typed(&crbs).await.map_err(map_kube_error)? {
+            let matches = crb
+                .subjects
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|s| subject_matches_sa(s, None, target_ns, sa_name));
+            if !matches
+                || crb.role_ref.kind != "ClusterRole"
+                || crb
+                    .role_ref
+                    .api_group
+                    .as_deref()
+                    .is_some_and(|g| !g.is_empty() && g != "rbac.authorization.k8s.io")
+            {
+                continue;
+            }
+            let role_name = crb.role_ref.name;
+            if !cluster_role_cache.contains_key(&role_name) {
+                let fetched = cr_api.get_opt(&role_name).await.map_err(map_kube_error)?;
+                cluster_role_cache.insert(role_name.clone(), fetched);
+            }
+            if let Some(Some(cr)) = cluster_role_cache.get(&role_name) {
+                convert_policy_rules(cr.rules.as_deref(), None, &mut out);
+            }
+        }
+
+        let rbs: Api<RoleBinding> = Api::all(self.client.clone());
+        for rb in list_all_typed(&rbs).await.map_err(map_kube_error)? {
+            let Some(rb_ns) = rb.metadata.namespace.as_deref().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let matches = rb
+                .subjects
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|s| subject_matches_sa(s, Some(rb_ns), target_ns, sa_name));
+            if !matches
+                || rb
+                    .role_ref
+                    .api_group
+                    .as_deref()
+                    .is_some_and(|g| !g.is_empty() && g != "rbac.authorization.k8s.io")
+            {
+                continue;
+            }
+            match rb.role_ref.kind.as_str() {
+                "ClusterRole" => {
+                    let role_name = rb.role_ref.name;
+                    if !cluster_role_cache.contains_key(&role_name) {
+                        let fetched = cr_api.get_opt(&role_name).await.map_err(map_kube_error)?;
+                        cluster_role_cache.insert(role_name.clone(), fetched);
+                    }
+                    if let Some(Some(cr)) = cluster_role_cache.get(&role_name) {
+                        convert_policy_rules(cr.rules.as_deref(), Some(rb_ns), &mut out);
+                    }
+                }
+                "Role" => {
+                    let key = (rb_ns.to_string(), rb.role_ref.name.clone());
+                    if !role_cache.contains_key(&key) {
+                        let role_api: Api<Role> = Api::namespaced(self.client.clone(), rb_ns);
+                        let fetched = role_api
+                            .get_opt(&rb.role_ref.name)
+                            .await
+                            .map_err(map_kube_error)?;
+                        role_cache.insert(key.clone(), fetched);
+                    }
+                    if let Some(Some(role)) = role_cache.get(&key) {
+                        convert_policy_rules(role.rules.as_deref(), Some(rb_ns), &mut out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    async fn discover_apis(
+        &self,
+        rbac_rules: &[RbacRule],
+    ) -> Result<
+        (
+            BTreeMap<(String, String), String>,
+            BTreeSet<(String, String)>,
+        ),
+        PortError,
+    > {
+        let mut served_versions = BTreeMap::new();
+        let mut non_listable_resources = BTreeSet::new();
+
+        let core_list: APIResourceList = self
+            .fetch_api_json("/api/v1")
+            .await
+            .map_err(map_kube_error)?;
+        self.record_api_resource_list(
+            "",
+            "v1",
+            &core_list,
+            &mut served_versions,
+            &mut non_listable_resources,
+        );
+
+        let group_list: APIGroupList =
+            self.fetch_api_json("/apis").await.map_err(map_kube_error)?;
+        let has_wildcard_group = rbac_rules
+            .iter()
+            .any(|r| r.api_groups.iter().any(|g| g == "*"));
+        let explicit_groups: BTreeSet<&str> = rbac_rules
+            .iter()
+            .flat_map(|r| r.api_groups.iter().map(String::as_str))
+            .filter(|g| !g.is_empty() && *g != "*")
+            .collect();
+
+        for group in group_list.groups {
+            let group_name = group.name.as_str();
+            let is_explicit = explicit_groups.contains(group_name);
+            if !has_wildcard_group && !is_explicit {
+                continue;
+            }
+            let mut versions_to_query: Vec<&str> = Vec::new();
+            if let Some(preferred) = group
+                .preferred_version
+                .as_ref()
+                .map(|v| v.version.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                versions_to_query.push(preferred);
+            }
+            for gv in &group.versions {
+                let ver = gv.version.as_str();
+                if !ver.is_empty() && !versions_to_query.contains(&ver) {
+                    versions_to_query.push(ver);
+                }
+            }
+            for (idx, version) in versions_to_query.into_iter().enumerate() {
+                let is_preferred = idx == 0;
+                let uri = format!("/apis/{group_name}/{version}");
+                match self.fetch_api_json::<APIResourceList>(&uri).await {
+                    Ok(list) => {
+                        self.record_api_resource_list(
+                            group_name,
+                            version,
+                            &list,
+                            &mut served_versions,
+                            &mut non_listable_resources,
+                        );
+                    }
+                    Err(ref err) if is_status_code(err, 404) => {}
+                    Err(ref err) if (!is_explicit || !is_preferred) && is_status_code(err, 503) => {
+                        tracing::warn!(
+                            group = group_name,
+                            version = version,
+                            error = %err,
+                            "skipping unavailable aggregated APIService during API discovery"
+                        );
+                    }
+                    Err(err) => return Err(map_kube_error(err)),
+                }
+            }
+        }
+        Ok((served_versions, non_listable_resources))
+    }
+
+    async fn fetch_api_json<T: serde::de::DeserializeOwned>(
+        &self,
+        uri: &str,
+    ) -> Result<T, kube::Error> {
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Vec::new())
+            .expect("valid discovery GET URI");
+        self.client.request::<T>(req).await
+    }
+
+    pub(super) async fn inspect_target_async(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<ControllerTargetInfo, PortError> {
+        validate_target_ref(target_ref)?;
+        let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
+        let deployments: Api<Deployment> = Api::namespaced(self.client.clone(), target_ns);
+        let dep = deployments
+            .get(&target_ref.name)
+            .await
+            .map_err(map_kube_error)?;
+
+        let service_account = resolve_target_service_account(&dep);
+        let containers = dep
+            .spec
+            .template
+            .spec
+            .as_ref()
+            .map(|s| s.containers.as_slice())
+            .unwrap_or(&[]);
+        let default_container_ann = dep
+            .spec
+            .template
+            .metadata
+            .as_ref()
+            .and_then(|m| m.annotations.as_ref())
+            .and_then(|a| a.get("kubectl.kubernetes.io/default-container"))
+            .map(String::as_str);
+        let container = default_container_ann
+            .and_then(|name| containers.iter().find(|c| c.name == name))
+            .or_else(|| containers.first());
+        let (container_name, image, args) = match container {
+            Some(c) => (
+                c.name.clone(),
+                c.image.clone().unwrap_or_default(),
+                c.args.clone().unwrap_or_default(),
+            ),
+            None => (String::new(), String::new(), Vec::new()),
+        };
+
+        let rbac_rules = self.collect_rbac_rules(target_ns, &service_account).await?;
+        let (served_versions, non_listable_resources) = self.discover_apis(&rbac_rules).await?;
+
+        Ok(ControllerTargetInfo {
+            deployment_name: target_ref.name.clone(),
+            namespace: target_ns.to_string(),
+            service_account,
+            container_name,
+            image,
+            args,
+            rbac_rules,
+            served_versions,
+            non_listable_resources,
+        })
+    }
+
+    pub(super) async fn crd_manifests_for_gvrs_async(
+        &self,
+        gvrs: &BTreeSet<GvrSelector>,
+    ) -> Result<Vec<Value>, PortError> {
+        let crd_names: BTreeSet<String> = gvrs
+            .iter()
+            .filter(|gvr| builtin_group_default_version(&gvr.group).is_none())
+            .map(|gvr| format!("{}.{}", gvr.resource, gvr.group))
+            .collect();
+        if crd_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let crd_ar = ApiResource {
+            group: "apiextensions.k8s.io".into(),
+            version: "v1".into(),
+            api_version: "apiextensions.k8s.io/v1".into(),
+            kind: "CustomResourceDefinition".into(),
+            plural: "customresourcedefinitions".into(),
+        };
+        let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &crd_ar);
+        let mut out = Vec::with_capacity(crd_names.len());
+        for name in crd_names {
+            let Some(obj) = api.get_opt(&name).await.map_err(map_kube_error)? else {
+                continue;
+            };
+            let mut val =
+                serde_json::to_value(&obj).map_err(|err| PortError::Invalid(err.to_string()))?;
+            if let Some(map) = val.as_object_mut() {
+                if !map
+                    .get("apiVersion")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    map.insert(
+                        "apiVersion".into(),
+                        Value::String("apiextensions.k8s.io/v1".into()),
+                    );
+                }
+                if !map
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    map.insert(
+                        "kind".into(),
+                        Value::String("CustomResourceDefinition".into()),
+                    );
+                }
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    async fn list_gvr_in_scope(
+        &self,
+        gvr: &GvrSelector,
+        scope: &ResourceScope,
+        sandbox_filter: &mut SandboxNamespaceFilter,
+    ) -> Result<Vec<StoredObject>, PortError> {
+        let ar = api_resource_for_gvr(gvr);
+        let namespaced = self.is_gvr_namespaced(gvr);
+        if !namespaced && matches!(scope, ResourceScope::Namespaces(_)) {
+            return Ok(Vec::new());
+        }
+        let cached_kind = self.cached_kind_for_gvr(gvr);
+        let mut out = Vec::new();
+        let apis: Vec<Api<DynamicObject>> = match (namespaced, scope) {
+            (true, ResourceScope::Namespaces(ns_set)) => ns_set
+                .iter()
+                .filter(|ns| !sandbox_filter.sandbox_namespaces.contains(ns.as_str()))
+                .map(|ns| Api::namespaced_with(self.client.clone(), ns, &ar))
+                .collect(),
+            _ => vec![Api::all_with(self.client.clone(), &ar)],
+        };
+        for api in apis {
+            let (items, list_kind) = match list_all_dynamic(&api).await {
+                Ok(pair) => pair,
+                Err(ref err) if is_status_code(err, 404) => continue,
+                Err(err) => return Err(map_kube_error(err)),
+            };
+            let item_kind = list_kind
+                .as_deref()
+                .and_then(|k| k.strip_suffix("List"))
+                .filter(|k| !k.is_empty())
+                .or(cached_kind.as_deref());
+            for item in &items {
+                if let Some(stored) = dynamic_object_to_stored(gvr, &ar, item_kind, item)? {
+                    if sandbox_filter
+                        .is_excluded(&self.client, &stored.key)
+                        .await?
+                    {
+                        continue;
+                    }
+                    out.push(stored);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn snapshot_cluster_async(
+        &self,
+        footprint: &DiscoveredFootprint,
+        target_ns: &str,
+    ) -> Result<ClusterSnapshot, PortError> {
+        let scoped = collect_scoped_gvrs(footprint);
+        let mut sandbox_filter = if scoped.is_empty() && target_ns.is_empty() {
+            SandboxNamespaceFilter::default()
+        } else {
+            SandboxNamespaceFilter::load(&self.client).await?
+        };
+        let mut snap = ClusterSnapshot::default();
+        for (gvr, scope) in &scoped {
+            if is_noise_gvr(gvr) {
+                continue;
+            }
+            for obj in self
+                .list_gvr_in_scope(gvr, scope, &mut sandbox_filter)
+                .await?
+            {
+                if footprint.allows_any(&obj.key) {
+                    snap.insert(obj);
+                }
+            }
+        }
+
+        if !target_ns.is_empty() {
+            let lease_gvr = GvrSelector::new("coordination.k8s.io", "v1", "leases");
+            let lease_scope = ResourceScope::from_namespace(Some(target_ns));
+            for obj in self
+                .list_gvr_in_scope(&lease_gvr, &lease_scope, &mut sandbox_filter)
+                .await?
+            {
+                snap.insert(obj);
+            }
+        }
+
+        let mut referenced_namespaces: BTreeSet<String> = snap
+            .objects
+            .keys()
+            .filter_map(|k| k.namespace.clone())
+            .collect();
+        if !target_ns.is_empty() {
+            referenced_namespaces.insert(target_ns.to_string());
+        }
+        let ns_gvr = GvrSelector::core("v1", "namespaces");
+        let ns_api: Api<Namespace> = Api::all(self.client.clone());
+        for ns in referenced_namespaces {
+            let ns_key = ObjectKey::cluster(ns_gvr.clone(), &ns);
+            if snap.objects.contains_key(&ns_key) {
+                continue;
+            }
+            if let Some(ns_obj) = ns_api.get_opt(&ns).await.map_err(map_kube_error)? {
+                let mut raw = serde_json::to_value(&ns_obj)
+                    .map_err(|err| PortError::Invalid(err.to_string()))?;
+                if let Some(map) = raw.as_object_mut() {
+                    if !map
+                        .get("apiVersion")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        map.insert("apiVersion".into(), Value::String("v1".into()));
+                    }
+                    if !map
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        map.insert("kind".into(), Value::String("Namespace".into()));
+                    }
+                }
+                snap.insert(StoredObject::new(ns_key, raw));
+            }
+        }
+        Ok(snap)
+    }
+
+    pub(super) async fn observation_frames_async(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        validate_target_ref(target_ref)?;
+        let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
+        let scoped = collect_scoped_gvrs(footprint);
+        let mut sandbox_filter = if scoped.is_empty() {
+            SandboxNamespaceFilter::default()
+        } else {
+            SandboxNamespaceFilter::load(&self.client).await?
+        };
+
+        let scan_started_at = (self.clock)();
+        let mut versions = BTreeMap::new();
+        for (gvr, scope) in &scoped {
+            if is_noise_gvr(gvr) {
+                continue;
+            }
+            for obj in self
+                .list_gvr_in_scope(gvr, scope, &mut sandbox_filter)
+                .await?
+            {
+                if !footprint.allows_any(&obj.key) {
+                    continue;
+                }
+                let sample = ObjectVersionSample {
+                    generation: obj.generation(),
+                    resource_version: obj.resource_version().unwrap_or("").to_string(),
+                    last_manager: last_manager_from_object(&obj),
+                    field_owners: obj.managed_field_path_owners(),
+                };
+                versions.insert(obj.key, sample);
+            }
+        }
+        let scan_finished_at = (self.clock)();
+
+        let mut guard = self
+            .observation_history
+            .lock()
+            .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
+        let history = guard
+            .entry((target_ns.to_string(), target_ref.name.clone()))
+            .or_default();
+
+        let (timestamp_secs, changed) = match history.back() {
+            None => (scan_finished_at.max(scan_started_at), true),
+            Some(prev) => {
+                let differs = version_maps_differ(&prev.versions, &versions);
+                let ts = if differs {
+                    scan_finished_at.max(scan_started_at)
+                } else {
+                    scan_started_at.max(prev.timestamp_secs)
+                };
+                (ts, differs)
+            }
+        };
+
+        // Collapse redundant middle identical frames while preserving both the
+        // long-idle baseline and any `since_ts` post-remediation boundary.
+        if !changed
+            && history.len() >= 2
+            && let Some(prev2) = history.get(history.len() - 2)
+            && !version_maps_differ(&prev2.versions, &versions)
+            && since_ts.is_none_or(|s| prev2.timestamp_secs >= s)
+        {
+            history.pop_back();
+        }
+        history.push_back(ObservationFrame {
+            timestamp_secs,
+            versions,
+        });
+        while history.len() > self.config.max_observation_frames {
+            history.pop_front();
+        }
+        Ok(history
+            .iter()
+            .filter(|f| since_ts.is_none_or(|s| f.timestamp_secs >= s))
+            .cloned()
+            .collect())
+    }
+}
+
+fn version_maps_differ(
+    a: &BTreeMap<ObjectKey, ObjectVersionSample>,
+    b: &BTreeMap<ObjectKey, ObjectVersionSample>,
+) -> bool {
+    a.len() != b.len()
+        || b.iter().any(|(k, curr)| {
+            a.get(k)
+                .is_none_or(|prev| prev.resource_version != curr.resource_version)
+        })
+}

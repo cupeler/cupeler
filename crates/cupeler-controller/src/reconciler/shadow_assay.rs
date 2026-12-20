@@ -169,16 +169,39 @@ pub(super) struct ProvisionSandboxParams<'a> {
 /// Provisions a sandbox from `params`, converting deterministic manifest/seed
 /// failures into a terminal [`CupelPhase::Inconclusive`] (`SandboxFailed`)
 /// outcome while surfacing transient errors to the caller.
-///
-/// **Phase 2a integration note:** currently passes `target_deployment: None`
-/// and an empty `crds` list until Phase 2b (`KubeClusterPort`) supplies the
-/// target `Deployment` and required CRD manifests for live sandboxes.
 pub(super) fn provision_sandbox(
     ctx: &ReconcileCtx<'_>,
     params: ProvisionSandboxParams<'_>,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<Option<ReconcileOutcome>, PortError> {
+    let target_deployment = cluster.target_deployment(ctx.target_ns, &ctx.cupel.spec.target_ref)?;
+    if let Some(dep) = &target_deployment {
+        let dep_uid = dep.metadata.uid.as_deref();
+        let dep_gen = dep.metadata.generation.unwrap_or(1).max(1);
+        if dep_uid != Some(params.target_st.uid.as_str()) || dep_gen != params.target_st.generation
+        {
+            return Err(PortError::Conflict(format!(
+                "target {}/{} changed before sandbox provisioning: expected uid={} generation={}, actual uid={dep_uid:?} generation={dep_gen}",
+                ctx.target_ns,
+                ctx.cupel.spec.target_ref.name,
+                params.target_st.uid,
+                params.target_st.generation
+            )));
+        }
+    }
+    let mut crd_gvrs = params.observable_gvrs.clone();
+    for key in params.seed.objects.keys() {
+        crd_gvrs.insert(key.gvr.clone());
+    }
+    for key in &params.seed.stripped_children {
+        crd_gvrs.insert(key.gvr.clone());
+    }
+    for key in params.seed.external_status_replay_map.keys() {
+        crd_gvrs.insert(key.gvr.clone());
+    }
+    let crds = cluster.crd_manifests_for_gvrs(&crd_gvrs)?;
+
     let req = SandboxRequest {
         assay_id: params.assay_id.to_string(),
         run_seq: params.run_seq,
@@ -193,8 +216,8 @@ pub(super) fn provision_sandbox(
         observable_gvrs: params.observable_gvrs,
         images: ctx.cupel.spec.sandbox.clone(),
         pod_overrides: ctx.cupel.spec.pod_overrides.clone(),
-        target_deployment: None,
-        crds: Vec::new(),
+        target_deployment,
+        crds,
         oracle_quiet_period_secs: ctx.cupel.spec.oracle_quiet_period_seconds,
         max_settle_timeout_secs: ctx.cupel.spec.max_settle_timeout_seconds,
     };

@@ -30,9 +30,9 @@ use crate::backend::{
 use crate::kine::{seed_kine_sqlite, validate_seed_namespaces};
 use crate::manifests::{
     ANN_PROVISIONED, ParsedSandboxNamespace, SANDBOX_META_CHUNK_PREFIX, SANDBOX_META_CHUNKS_KEY,
-    SANDBOX_META_DATA_KEY, SANDBOX_META_SECRET_NAME, SCRATCH_APISERVER_POD_NAME,
-    SCRATCH_APISERVER_SERVICE_NAME, SCRATCH_KUBECONFIG_SECRET_NAME, SCRATCH_TLS_SECRET_NAME,
-    build_network_policy_canary_pods, build_sandbox_meta_secrets,
+    SANDBOX_META_DATA_KEY, SANDBOX_META_SECRET_NAME, SANDBOX_NAMESPACE_LABEL_SELECTOR,
+    SCRATCH_APISERVER_POD_NAME, SCRATCH_APISERVER_SERVICE_NAME, SCRATCH_KUBECONFIG_SECRET_NAME,
+    SCRATCH_TLS_SECRET_NAME, build_network_policy_canary_pods, build_sandbox_meta_secrets,
     build_sandbox_namespace_for_request, build_sandbox_network_policies,
     build_scratch_apiserver_pod, build_scratch_apiserver_service, build_seed_chunk_secrets,
     build_shadow_pod, parse_sandbox_namespace, sandbox_namespace_name,
@@ -218,11 +218,6 @@ struct LocalAssayState {
 /// (or a dedicated runtime separate from any `current_thread` caller).
 /// [`SandboxBackend`] calls bridge safely via `block_in_place` on
 /// multi-threaded runtimes and a scoped thread on `current_thread` runtimes.
-///
-/// **Phase 2a integration status:** `cupeler-controller::reconciler::provision_sandbox`
-/// currently passes `target_deployment: None` and an empty `crds` list until
-/// Phase 2b wires the live `KubeClusterPort` to supply the target `Deployment`
-/// and required CRD manifests.
 pub struct KubeSandboxBackend {
     host_client: kube::Client,
     handle: Handle,
@@ -1434,7 +1429,7 @@ impl KubeSandboxBackend {
         cupel_name: &str,
     ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
         let namespaces: Api<Namespace> = Api::all(self.host_client.clone());
-        let lp = ListParams::default().labels("cupeler.org/managed-by=cupeler");
+        let lp = ListParams::default().labels(SANDBOX_NAMESPACE_LABEL_SELECTOR);
         let list = namespaces
             .list(&lp)
             .await
@@ -1501,7 +1496,7 @@ impl KubeSandboxBackend {
         cupel_name: &str,
     ) -> Result<UnusableCleanupReport, SandboxError> {
         let namespaces: Api<Namespace> = Api::all(self.host_client.clone());
-        let lp = ListParams::default().labels("cupeler.org/managed-by=cupeler");
+        let lp = ListParams::default().labels(SANDBOX_NAMESPACE_LABEL_SELECTOR);
         let list = namespaces
             .list(&lp)
             .await

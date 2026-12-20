@@ -27,7 +27,7 @@ and self-verification details.
 | `cupeler-types` | `cupeler.org/v1alpha1` [`Cupel`](https://cupeler.org) CRD schema, discovery/status-strip policies, and assay status types. |
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
 | `cupeler-sandbox` | Direct `k3s-io/kine` SQLite pre-seeder preserving parent `uid` and `generation`, pure-Rust ephemeral ECDSA P-256 PKI, default-deny `NetworkPolicy` and Service/Secret manifests, shadow `Pod` builder with `--leader-elect` overrides, external `.status` replay stub, and `SandboxBackend` + live `KubeSandboxBackend`. |
-| `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + `SandboxBackend`), Tarjan-SCC ESR transition-graph checker, and bounded MIP-0003 model verifier with mutation checks. |
+| `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`), Tarjan-SCC ESR transition-graph checker, and bounded MIP-0003 model verifier with mutation checks. |
 | `cupeler` | CLI and controller binary (`cupeler crd`, `cupeler validate`, `cupeler version`). |
 
 ## Example `Cupel` Resource

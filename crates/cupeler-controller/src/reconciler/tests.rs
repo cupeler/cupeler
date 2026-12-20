@@ -11510,3 +11510,272 @@ fn steady_state_reconcile_calls_active_sandboxes_once() {
         "settled idle reconcile must list active sandboxes once"
     );
 }
+
+#[test]
+fn provision_sandbox_forwards_deployment_and_crds_and_rejects_drifted_target() {
+    use cupeler_sandbox::backend::{
+        ActiveSandboxInfo, SandboxError, SandboxRequest, ShadowPollStatus,
+    };
+    use k8s_openapi::api::apps::v1::Deployment;
+
+    struct CustomTargetPort {
+        inner: InMemoryCluster,
+        deployment: Deployment,
+        crds: Vec<serde_json::Value>,
+    }
+
+    impl ClusterPort for CustomTargetPort {
+        fn now_secs(&self) -> u64 {
+            self.inner.now_secs()
+        }
+        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+            self.inner.get_cupel(ns, name)
+        }
+        fn patch_cupel_finalizers(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            finalizers: Vec<String>,
+        ) -> Result<Cupel, PortError> {
+            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
+        }
+        fn update_cupel_status(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            status: CupelStatus,
+        ) -> Result<Cupel, PortError> {
+            self.inner.update_cupel_status(ns, name, rv, status)
+        }
+        fn inspect_target(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<ControllerTargetInfo, PortError> {
+            self.inner.inspect_target(ns, target_ref)
+        }
+        fn target_workload_status(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<TargetWorkloadStatus, PortError> {
+            self.inner.target_workload_status(ns, target_ref)
+        }
+        fn observation_frames(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+            fp: &DiscoveredFootprint,
+            since_ts: Option<u64>,
+        ) -> Result<Vec<ObservationFrame>, PortError> {
+            self.inner.observation_frames(ns, target_ref, fp, since_ts)
+        }
+        fn snapshot_cluster(
+            &self,
+            fp: &DiscoveredFootprint,
+            target_ns: &str,
+        ) -> Result<ClusterSnapshot, PortError> {
+            self.inner.snapshot_cluster(fp, target_ns)
+        }
+        fn apply_target_fence(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause: &str,
+            fenced_by: Option<&str>,
+            plan: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.inner
+                .apply_target_fence(ns, target_ref, expected, pause, fenced_by, plan)
+        }
+        fn mark_target_scrub_completed(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            fenced_by: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.inner
+                .mark_target_scrub_completed(ns, target_ref, fenced_by)
+        }
+        fn unfence_and_restart_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause: &str,
+            fenced_by: Option<&str>,
+            token: &str,
+        ) -> Result<(), PortError> {
+            self.inner
+                .unfence_and_restart_target(ns, target_ref, pause, fenced_by, token)
+        }
+        fn bounce_target_pods(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            token: &str,
+        ) -> Result<(), PortError> {
+            self.inner
+                .bounce_target_pods(ns, target_ref, expected, token)
+        }
+        fn circuit_break_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause: &str,
+            owner: &str,
+            generation: i64,
+            allow_scale_zero: bool,
+        ) -> Result<(), PortError> {
+            self.inner.circuit_break_target(
+                ns,
+                target_ref,
+                expected,
+                pause,
+                owner,
+                generation,
+                allow_scale_zero,
+            )
+        }
+        fn clear_circuit_breaker(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause: &str,
+            owner: &str,
+            token: &str,
+        ) -> Result<(), PortError> {
+            self.inner
+                .clear_circuit_breaker(ns, target_ref, pause, owner, token)
+        }
+        fn delete_object(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            key: &ObjectKey,
+            pre: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.inner.delete_object(target_ns, target_ref, key, pre)
+        }
+        fn strip_object_status(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            key: &ObjectKey,
+            rules: &[StatusStripRule],
+            pre: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.inner
+                .strip_object_status(target_ns, target_ref, key, rules, pre)
+        }
+        fn target_deployment(
+            &self,
+            _ns: &str,
+            _target_ref: &TargetRef,
+        ) -> Result<Option<Arc<Deployment>>, PortError> {
+            Ok(Some(Arc::new(self.deployment.clone())))
+        }
+        fn crd_manifests_for_gvrs(
+            &self,
+            _gvrs: &BTreeSet<GvrSelector>,
+        ) -> Result<Vec<serde_json::Value>, PortError> {
+            Ok(self.crds.clone())
+        }
+    }
+
+    struct CaptureSandbox {
+        captured: Option<SandboxRequest>,
+    }
+
+    impl SandboxBackend for CaptureSandbox {
+        fn ensure_sandbox(
+            &mut self,
+            req: SandboxRequest,
+        ) -> Result<ActiveSandboxInfo, SandboxError> {
+            let info = ActiveSandboxInfo {
+                assay_id: req.assay_id.clone(),
+                run_seq: req.run_seq,
+                sandbox_namespace: req.sandbox_namespace.clone(),
+                cupel_ns: req.cupel_ns.clone(),
+                cupel_name: req.cupel_name.clone(),
+                started_generation: req.started_generation,
+                target_uid: req.target_uid.clone(),
+                target_generation: req.target_generation,
+                snapshot_digest: req.snapshot_digest.clone(),
+            };
+            self.captured = Some(req);
+            Ok(info)
+        }
+        fn poll_sandbox(&self, _assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
+            Ok(ShadowPollStatus::Settling { elapsed_secs: 0 })
+        }
+        fn teardown_sandbox(&mut self, _assay_id: &str) -> Result<(), SandboxError> {
+            Ok(())
+        }
+        fn active_sandboxes(
+            &self,
+            _cupel_ns: &str,
+            _cupel_name: &str,
+        ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let base = setup_cluster(AssayMode::Audit);
+    let target_st = base
+        .target_workload_status(
+            "minkgw-system",
+            &TargetRef {
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                name: "minkgw-controller".into(),
+                namespace: None,
+            },
+        )
+        .expect("target status");
+
+    let mut matching_dep = Deployment::default();
+    matching_dep.metadata.name = Some("minkgw-controller".into());
+    matching_dep.metadata.uid = Some(target_st.uid.clone());
+    matching_dep.metadata.generation = Some(target_st.generation);
+    let crd = json!({"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "tcproutes.gateway.networking.k8s.io"}});
+
+    let mut port = CustomTargetPort {
+        inner: base.clone(),
+        deployment: matching_dep,
+        crds: vec![crd.clone()],
+    };
+    let mut sb = CaptureSandbox { captured: None };
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("add fin");
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("provision");
+    let req = sb.captured.expect("captured request");
+    assert_eq!(
+        req.target_deployment
+            .as_ref()
+            .and_then(|d| d.metadata.uid.as_deref()),
+        Some(target_st.uid.as_str())
+    );
+    assert_eq!(req.crds, vec![crd.clone()]);
+
+    // Drifted Deployment UID must fail closed with PortError::Conflict without provisioning.
+    let mut drifted_dep = Deployment::default();
+    drifted_dep.metadata.name = Some("minkgw-controller".into());
+    drifted_dep.metadata.uid = Some("drifted-uid".into());
+    drifted_dep.metadata.generation = Some(target_st.generation);
+    let mut drifted_port = CustomTargetPort {
+        inner: base,
+        deployment: drifted_dep,
+        crds: vec![crd],
+    };
+    let mut drifted_sb = CaptureSandbox { captured: None };
+    reconcile_cupel("minkgw-system", "cpl", &mut drifted_port, &mut drifted_sb).expect("add fin");
+    assert!(matches!(
+        reconcile_cupel("minkgw-system", "cpl", &mut drifted_port, &mut drifted_sb),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(drifted_sb.captured.is_none());
+}

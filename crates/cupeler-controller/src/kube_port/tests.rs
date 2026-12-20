@@ -1,0 +1,2254 @@
+//! Comprehensive unit tests for [`KubeClusterPort`] and an end-to-end
+//! `reconcile_cupel` integration test pairing live [`KubeClusterPort`] with live
+//! [`KubeSandboxBackend`] against mock host and scratch Kubernetes API servers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use cupeler_core::discovery::{DiscoveredFootprint, ResourceScope};
+use cupeler_sandbox::kube_backend::{KubeSandboxBackend, KubeSandboxConfig, ScratchClientFactory};
+use cupeler_sandbox::manifests::SCRATCH_APISERVER_POD_NAME;
+use cupeler_types::{
+    AssayMode, Cupel, CupelPhase, CupelSpec, CupelStatus, GvrSelector, ObjectKey, StatusStripRule,
+    TargetRef,
+};
+use http::{Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::client::Body;
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tower::service_fn;
+
+use super::{ClockFn, KubeClusterPort, KubeClusterPortConfig, map_kube_error};
+use crate::port::{
+    CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, ClusterPort, DEFAULT_PAUSE_ANNOTATION,
+    FENCE_PLAN_ANNOTATION, FENCED_BY_ANNOTATION, ObjectPreconditions,
+    PRE_FENCE_REPLICAS_ANNOTATION, PortError, TargetExpectedRevision,
+};
+use crate::reconciler::{FINALIZER_NAME, ReconcileOutcome, reconcile_cupel};
+
+type JsonResult = (StatusCode, Value);
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    impersonate_user: Option<String>,
+    impersonate_groups: Vec<String>,
+}
+
+struct MockClusterState {
+    next_rv: u64,
+    cupels: BTreeMap<(String, String), Value>,
+    deployments: BTreeMap<(String, String), Value>,
+    replicasets: BTreeMap<(String, String), Value>,
+    pods: BTreeMap<(String, String), Value>,
+    namespaces: BTreeMap<String, Value>,
+    network_policies: BTreeMap<(String, String), Value>,
+    services: BTreeMap<(String, String), Value>,
+    secrets: BTreeMap<(String, String), Value>,
+    cluster_roles: BTreeMap<String, Value>,
+    cluster_role_bindings: BTreeMap<String, Value>,
+    roles: BTreeMap<(String, String), Value>,
+    role_bindings: BTreeMap<(String, String), Value>,
+    crds: BTreeMap<String, Value>,
+    widgets: BTreeMap<(String, String), Value>,
+    configmaps: BTreeMap<(String, String), Value>,
+    leases: BTreeMap<(String, String), Value>,
+    api_v1_resources: Vec<Value>,
+    api_groups: Vec<Value>,
+    group_resources: BTreeMap<String, JsonResult>,
+    injected_errors: BTreeMap<(String, String), JsonResult>,
+    widget_status_subresource_404: bool,
+    requests: Vec<RecordedRequest>,
+    next_pod_uid: u64,
+    paginate_widgets: bool,
+    force_replace_conflict: bool,
+}
+
+impl MockClusterState {
+    fn new() -> Self {
+        Self {
+            next_rv: 1,
+            cupels: BTreeMap::new(),
+            deployments: BTreeMap::new(),
+            replicasets: BTreeMap::new(),
+            pods: BTreeMap::new(),
+            namespaces: BTreeMap::new(),
+            network_policies: BTreeMap::new(),
+            services: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            cluster_roles: BTreeMap::new(),
+            cluster_role_bindings: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            role_bindings: BTreeMap::new(),
+            crds: BTreeMap::new(),
+            widgets: BTreeMap::new(),
+            configmaps: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            api_v1_resources: vec![
+                json!({"name": "services", "namespaced": true, "kind": "Service", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}),
+                json!({"name": "services/status", "namespaced": true, "kind": "Service", "verbs": ["get", "update", "patch"]}),
+                json!({"name": "configmaps", "namespaced": true, "kind": "ConfigMap", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}),
+                json!({"name": "bindings", "namespaced": true, "kind": "Binding", "verbs": ["create"]}),
+                json!({"name": "namespaces", "namespaced": false, "kind": "Namespace", "verbs": ["get", "list", "watch"]}),
+            ],
+            api_groups: vec![
+                json!({
+                    "name": "example.org",
+                    "preferredVersion": {"groupVersion": "example.org/v1", "version": "v1"},
+                    "versions": [
+                        {"groupVersion": "example.org/v1", "version": "v1"},
+                        {"groupVersion": "example.org/v1alpha2", "version": "v1alpha2"}
+                    ]
+                }),
+                json!({
+                    "name": "metrics.k8s.io",
+                    "preferredVersion": {"groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1"},
+                    "versions": [{"groupVersion": "metrics.k8s.io/v1beta1", "version": "v1beta1"}]
+                }),
+            ],
+            group_resources: BTreeMap::from([
+                (
+                    "/apis/example.org/v1".into(),
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "kind": "APIResourceList",
+                            "apiVersion": "v1",
+                            "groupVersion": "example.org/v1",
+                            "resources": [
+                                {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+                                {"name": "widgets/status", "namespaced": true, "kind": "Widget", "verbs": ["get", "update", "patch"]}
+                            ]
+                        }),
+                    ),
+                ),
+                (
+                    "/apis/example.org/v1alpha2".into(),
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "kind": "APIResourceList",
+                            "apiVersion": "v1",
+                            "groupVersion": "example.org/v1alpha2",
+                            "resources": [
+                                {"name": "tcproutes", "namespaced": true, "kind": "TCPRoute", "verbs": ["get", "list", "watch"]},
+                                {"name": "widgets", "namespaced": true, "kind": "WidgetV1Alpha2", "verbs": ["get"]}
+                            ]
+                        }),
+                    ),
+                ),
+                (
+                    "/apis/metrics.k8s.io/v1beta1".into(),
+                    status_err(503, "ServiceUnavailable", "metrics unavailable"),
+                ),
+            ]),
+            injected_errors: BTreeMap::new(),
+            widget_status_subresource_404: false,
+            requests: Vec::new(),
+            next_pod_uid: 1,
+            paginate_widgets: false,
+            force_replace_conflict: false,
+        }
+    }
+
+    fn bump_rv(&mut self) -> String {
+        self.next_rv += 1;
+        self.next_rv.to_string()
+    }
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
+    let bytes = serde_json::to_vec(body).expect("json");
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(bytes))
+        .expect("response")
+}
+
+fn status_err(code: u16, reason: &str, msg: &str) -> JsonResult {
+    (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": reason,
+            "message": msg,
+            "code": code
+        }),
+    )
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
+fn merge_annotations(target: &mut Value, patch: &Value) {
+    if let Some(patch_anns) = patch
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    {
+        let meta = target
+            .as_object_mut()
+            .expect("obj")
+            .entry("metadata")
+            .or_insert_with(|| json!({}));
+        let anns = meta
+            .as_object_mut()
+            .expect("meta")
+            .entry("annotations")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("anns");
+        for (k, v) in patch_anns {
+            if v.is_null() {
+                anns.remove(k);
+            } else {
+                anns.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn make_client(state: Arc<Mutex<MockClusterState>>, handle: &Handle) -> kube::Client {
+    let _guard = handle.enter();
+    let svc = service_fn(move |req: Request<Body>| {
+        let state = Arc::clone(&state);
+        async move {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let query = req.uri().query().map(str::to_string);
+            let impersonate_user = req
+                .headers()
+                .get("impersonate-user")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let impersonate_groups: Vec<String> = req
+                .headers()
+                .get_all("impersonate-group")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                .collect();
+            let body_bytes: Bytes = req.into_body().collect().await.expect("collect").to_bytes();
+
+            let mut st = state.lock().expect("lock");
+            st.requests.push(RecordedRequest {
+                method: method.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                impersonate_user: impersonate_user.clone(),
+                impersonate_groups: impersonate_groups.clone(),
+            });
+            if let Some(err) = st.injected_errors.get(&(method.clone(), path.clone())) {
+                let (code, body) = err.clone();
+                return Ok::<_, std::convert::Infallible>(json_response(code, &body));
+            }
+            let (code, val) = route_cluster(&mut st, &method, &path, query.as_deref(), &body_bytes);
+            Ok::<_, std::convert::Infallible>(json_response(code, &val))
+        }
+    });
+    kube::Client::new(svc, "apps")
+}
+
+fn route_list_paginated(
+    items: Vec<Value>,
+    kind: &str,
+    api_version: &str,
+    query: Option<&str>,
+    paginate: bool,
+) -> JsonResult {
+    if paginate && items.len() > 1 {
+        let cont = query_param(query, "continue");
+        if cont.is_none() {
+            return (
+                StatusCode::OK,
+                json!({
+                    "apiVersion": api_version,
+                    "kind": kind,
+                    "metadata": {"continue": "page-2"},
+                    "items": [items[0].clone()]
+                }),
+            );
+        }
+        return (
+            StatusCode::OK,
+            json!({
+                "apiVersion": api_version,
+                "kind": kind,
+                "metadata": {},
+                "items": items[1..].to_vec()
+            }),
+        );
+    }
+    (
+        StatusCode::OK,
+        json!({"apiVersion": api_version, "kind": kind, "items": items}),
+    )
+}
+
+fn handle_delete_with_preconditions(
+    map: &mut BTreeMap<(String, String), Value>,
+    ns: &str,
+    name: &str,
+    body: &[u8],
+    bump_rv: String,
+) -> JsonResult {
+    let key = (ns.to_string(), name.to_string());
+    let Some(existing) = map.get(&key).cloned() else {
+        return status_err(404, "NotFound", "object not found");
+    };
+    if !body.is_empty()
+        && let Ok(dp) = serde_json::from_slice::<Value>(body)
+    {
+        if let Some(exp_uid) = dp.pointer("/preconditions/uid").and_then(Value::as_str)
+            && existing.pointer("/metadata/uid").and_then(Value::as_str) != Some(exp_uid)
+        {
+            return status_err(412, "Conflict", "uid precondition failed");
+        }
+        if let Some(exp_rv) = dp
+            .pointer("/preconditions/resourceVersion")
+            .and_then(Value::as_str)
+            && existing
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str)
+                != Some(exp_rv)
+        {
+            return status_err(412, "Conflict", "rv precondition failed");
+        }
+    }
+    let has_finalizers = existing
+        .pointer("/metadata/finalizers")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_finalizers {
+        let obj = map.get_mut(&key).expect("exists");
+        obj["metadata"]["deletionTimestamp"] = json!("2026-12-19T12:00:00Z");
+        obj["metadata"]["resourceVersion"] = json!(bump_rv);
+        (StatusCode::OK, obj.clone())
+    } else {
+        map.remove(&key);
+        (
+            StatusCode::OK,
+            json!({"kind": "Status", "apiVersion": "v1", "status": "Success"}),
+        )
+    }
+}
+
+fn route_cluster(
+    st: &mut MockClusterState,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+) -> JsonResult {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, parts.as_slice()) {
+        // API discovery
+        ("GET", ["api", "v1"]) => (
+            StatusCode::OK,
+            json!({
+                "kind": "APIResourceList",
+                "groupVersion": "v1",
+                "resources": st.api_v1_resources
+            }),
+        ),
+        ("GET", ["apis"]) => (
+            StatusCode::OK,
+            json!({
+                "kind": "APIGroupList",
+                "apiVersion": "v1",
+                "groups": st.api_groups
+            }),
+        ),
+        ("GET", ["apis", _group, _version]) => st
+            .group_resources
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| status_err(404, "NotFound", path)),
+
+        // Cupels
+        (
+            "GET",
+            [
+                "apis",
+                "cupeler.org",
+                "v1alpha1",
+                "namespaces",
+                ns,
+                "cupels",
+                name,
+            ],
+        ) => match st.cupels.get(&((*ns).into(), (*name).into())) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "cupel not found"),
+        },
+        (
+            "PATCH",
+            [
+                "apis",
+                "cupeler.org",
+                "v1alpha1",
+                "namespaces",
+                ns,
+                "cupels",
+                name,
+            ],
+        ) => {
+            let patch: Value = serde_json::from_slice(body).expect("patch json");
+            let key = ((*ns).into(), (*name).into());
+            let Some(cur) = st.cupels.get(&key).cloned() else {
+                return status_err(404, "NotFound", "cupel not found");
+            };
+            if let Some(exp_rv) = patch
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str)
+                && cur
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                    != Some(exp_rv)
+            {
+                return status_err(409, "Conflict", "cupel rv mismatch");
+            }
+            let next_rv = st.bump_rv();
+            let obj = st.cupels.get_mut(&key).expect("cupel");
+            if let Some(fins) = patch.pointer("/metadata/finalizers") {
+                if fins.is_null() {
+                    obj["metadata"]
+                        .as_object_mut()
+                        .expect("m")
+                        .remove("finalizers");
+                } else {
+                    obj["metadata"]["finalizers"] = fins.clone();
+                }
+            }
+            obj["metadata"]["resourceVersion"] = json!(next_rv);
+            (StatusCode::OK, obj.clone())
+        }
+        (
+            "PUT",
+            [
+                "apis",
+                "cupeler.org",
+                "v1alpha1",
+                "namespaces",
+                ns,
+                "cupels",
+                name,
+                "status",
+            ],
+        ) => {
+            let incoming: Value = serde_json::from_slice(body).expect("status replace");
+            let key = ((*ns).into(), (*name).into());
+            let Some(cur) = st.cupels.get(&key).cloned() else {
+                return status_err(404, "NotFound", "cupel not found");
+            };
+            if st.force_replace_conflict {
+                return status_err(409, "Conflict", "forced status conflict");
+            }
+            let exp_rv = incoming
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            let cur_rv = cur
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            if exp_rv.is_some() && exp_rv != cur_rv {
+                return status_err(409, "Conflict", "status rv mismatch");
+            }
+            let next_rv = st.bump_rv();
+            let obj = st.cupels.get_mut(&key).expect("cupel");
+            obj["status"] = incoming.get("status").cloned().unwrap_or(Value::Null);
+            obj["metadata"]["resourceVersion"] = json!(next_rv);
+            (StatusCode::OK, obj.clone())
+        }
+
+        // Deployments
+        ("GET", ["apis", "apps", "v1", "namespaces", ns, "deployments", name]) => {
+            match st.deployments.get(&((*ns).into(), (*name).into())) {
+                Some(v) => (StatusCode::OK, v.clone()),
+                None => status_err(404, "NotFound", "deployment not found"),
+            }
+        }
+        ("PUT", ["apis", "apps", "v1", "namespaces", ns, "deployments", name]) => {
+            let mut incoming: Value = serde_json::from_slice(body).expect("dep json");
+            let key = ((*ns).into(), (*name).into());
+            let Some(cur) = st.deployments.get(&key).cloned() else {
+                return status_err(404, "NotFound", "deployment not found");
+            };
+            if st.force_replace_conflict {
+                return status_err(409, "Conflict", "forced deploy conflict");
+            }
+            let exp_rv = incoming
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            let cur_rv = cur
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            if exp_rv.is_some() && exp_rv != cur_rv {
+                return status_err(409, "Conflict", "dep rv mismatch");
+            }
+            let next_rv = st.bump_rv();
+            let prev_gen = cur
+                .pointer("/metadata/generation")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            let spec_changed = incoming.get("spec") != cur.get("spec");
+            incoming["metadata"]["resourceVersion"] = json!(next_rv);
+            incoming["metadata"]["generation"] =
+                json!(if spec_changed { prev_gen + 1 } else { prev_gen });
+            st.deployments.insert(key, incoming.clone());
+            (StatusCode::OK, incoming)
+        }
+
+        // ReplicaSets & Pods
+        ("GET", ["apis", "apps", "v1", "namespaces", ns, "replicasets"]) => {
+            let items: Vec<Value> = st
+                .replicasets
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "apps/v1", "kind": "ReplicaSetList", "items": items}),
+            )
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "pods"]) => {
+            let items: Vec<Value> = st
+                .pods
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "PodList", "items": items}),
+            )
+        }
+        ("POST", ["api", "v1", "namespaces", ns, "pods"]) => {
+            let mut v: Value = serde_json::from_slice(body).expect("pod json");
+            let name = v["metadata"]["name"].as_str().expect("name").to_string();
+            if v.pointer("/metadata/uid").is_none() {
+                v["metadata"]["uid"] = json!(format!("pod-uid-{}", st.next_pod_uid));
+                st.next_pod_uid += 1;
+            }
+            if v.get("status").is_none() {
+                v["status"] = json!({"phase": "Pending"});
+            }
+            st.pods.insert(((*ns).into(), name), v.clone());
+            (StatusCode::CREATED, v)
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "pods", name]) => {
+            match st.pods.get(&((*ns).into(), (*name).into())) {
+                Some(v) => (StatusCode::OK, v.clone()),
+                None => status_err(404, "NotFound", "pod not found"),
+            }
+        }
+
+        // Namespaces
+        ("GET", ["api", "v1", "namespaces"]) => {
+            let label_sel = query_param(query, "labelSelector");
+            let filter_managed = label_sel.as_deref().is_some_and(|s| {
+                s == "cupeler.org/managed-by=cupeler" || s == "cupeler.org%2Fmanaged-by%3Dcupeler"
+            });
+            let items: Vec<Value> = st
+                .namespaces
+                .values()
+                .filter(|v| {
+                    if !filter_managed {
+                        return true;
+                    }
+                    v.pointer("/metadata/labels/cupeler.org~1managed-by")
+                        .and_then(Value::as_str)
+                        == Some("cupeler")
+                })
+                .cloned()
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "NamespaceList", "items": items}),
+            )
+        }
+        ("POST", ["api", "v1", "namespaces"]) => {
+            let v: Value = serde_json::from_slice(body).expect("ns json");
+            let name = v["metadata"]["name"].as_str().expect("name").to_string();
+            st.namespaces.insert(name, v.clone());
+            (StatusCode::CREATED, v)
+        }
+        ("GET", ["api", "v1", "namespaces", name]) => match st.namespaces.get(*name) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "ns not found"),
+        },
+        ("PATCH", ["api", "v1", "namespaces", name]) => {
+            let patch: Value = serde_json::from_slice(body).expect("patch");
+            let Some(ns) = st.namespaces.get_mut(*name) else {
+                return status_err(404, "NotFound", "ns not found");
+            };
+            merge_annotations(ns, &patch);
+            (StatusCode::OK, ns.clone())
+        }
+        ("DELETE", ["api", "v1", "namespaces", name]) => {
+            if st.namespaces.remove(*name).is_some() {
+                st.network_policies.retain(|(ns, _), _| ns != *name);
+                st.services.retain(|(ns, _), _| ns != *name);
+                st.secrets.retain(|(ns, _), _| ns != *name);
+                st.pods.retain(|(ns, _), _| ns != *name);
+                (
+                    StatusCode::OK,
+                    json!({"kind": "Status", "status": "Success"}),
+                )
+            } else {
+                status_err(404, "NotFound", "ns not found")
+            }
+        }
+
+        // Sandbox infrastructure (NetworkPolicies, Secrets)
+        (
+            "POST",
+            [
+                "apis",
+                "networking.k8s.io",
+                "v1",
+                "namespaces",
+                ns,
+                "networkpolicies",
+            ],
+        ) => {
+            let v: Value = serde_json::from_slice(body).expect("np");
+            let name = v["metadata"]["name"].as_str().expect("name").to_string();
+            st.network_policies.insert(((*ns).into(), name), v.clone());
+            (StatusCode::CREATED, v)
+        }
+        ("POST", ["api", "v1", "namespaces", ns, "secrets"]) => {
+            let v: Value = serde_json::from_slice(body).expect("sec");
+            let name = v["metadata"]["name"].as_str().expect("name").to_string();
+            st.secrets.insert(((*ns).into(), name), v.clone());
+            (StatusCode::CREATED, v)
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "secrets", name]) => {
+            match st.secrets.get(&((*ns).into(), (*name).into())) {
+                Some(v) => (StatusCode::OK, v.clone()),
+                None => status_err(404, "NotFound", "secret not found"),
+            }
+        }
+
+        // RBAC
+        (
+            "GET",
+            [
+                "apis",
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterrolebindings",
+            ],
+        ) => {
+            let items: Vec<Value> = st.cluster_role_bindings.values().cloned().collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBindingList", "items": items}),
+            )
+        }
+        (
+            "GET",
+            [
+                "apis",
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterroles",
+                name,
+            ],
+        ) => match st.cluster_roles.get(*name) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "clusterrole not found"),
+        },
+        ("GET", ["apis", "rbac.authorization.k8s.io", "v1", "rolebindings"]) => {
+            let items: Vec<Value> = st.role_bindings.values().cloned().collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": items}),
+            )
+        }
+        (
+            "GET",
+            [
+                "apis",
+                "rbac.authorization.k8s.io",
+                "v1",
+                "namespaces",
+                ns,
+                "roles",
+                name,
+            ],
+        ) => match st.roles.get(&((*ns).into(), (*name).into())) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "role not found"),
+        },
+
+        // CRDs
+        (
+            "GET",
+            [
+                "apis",
+                "apiextensions.k8s.io",
+                "v1",
+                "customresourcedefinitions",
+                name,
+            ],
+        ) => match st.crds.get(*name) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "crd not found"),
+        },
+
+        // Services
+        ("POST", ["api", "v1", "namespaces", ns, "services"]) => {
+            let mut v: Value = serde_json::from_slice(body).expect("svc");
+            let name = v["metadata"]["name"].as_str().expect("name").to_string();
+            v["spec"]["clusterIP"] = json!("10.96.42.17");
+            st.services.insert(((*ns).into(), name), v.clone());
+            (StatusCode::CREATED, v)
+        }
+        ("GET", ["api", "v1", "services"]) => {
+            let items: Vec<Value> = st.services.values().cloned().collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "ServiceList", "items": items}),
+            )
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "services"]) => {
+            let items: Vec<Value> = st
+                .services
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "ServiceList", "items": items}),
+            )
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "services", name]) => {
+            match st.services.get(&((*ns).into(), (*name).into())) {
+                Some(v) => (StatusCode::OK, v.clone()),
+                None => status_err(404, "NotFound", "svc not found"),
+            }
+        }
+        ("DELETE", ["api", "v1", "namespaces", ns, "services", name]) => {
+            let rv = st.bump_rv();
+            handle_delete_with_preconditions(&mut st.services, ns, name, body, rv)
+        }
+
+        // ConfigMaps
+        ("GET", ["api", "v1", "configmaps"]) => {
+            let items: Vec<Value> = st.configmaps.values().cloned().collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "ConfigMapList", "items": items}),
+            )
+        }
+        ("GET", ["api", "v1", "namespaces", ns, "configmaps"]) => {
+            let items: Vec<Value> = st
+                .configmaps
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "v1", "kind": "ConfigMapList", "items": items}),
+            )
+        }
+
+        // Leases
+        (
+            "GET",
+            [
+                "apis",
+                "coordination.k8s.io",
+                "v1",
+                "namespaces",
+                ns,
+                "leases",
+            ],
+        ) => {
+            let items: Vec<Value> = st
+                .leases
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            (
+                StatusCode::OK,
+                json!({"apiVersion": "coordination.k8s.io/v1", "kind": "LeaseList", "items": items}),
+            )
+        }
+
+        // Widgets (custom resource)
+        ("GET", ["apis", "example.org", "v1", "widgets"]) => {
+            let items: Vec<Value> = st.widgets.values().cloned().collect();
+            route_list_paginated(
+                items,
+                "WidgetList",
+                "example.org/v1",
+                query,
+                st.paginate_widgets,
+            )
+        }
+        ("GET", ["apis", "example.org", "v1", "namespaces", ns, "widgets"]) => {
+            let items: Vec<Value> = st
+                .widgets
+                .iter()
+                .filter(|((n, _), _)| n == *ns)
+                .map(|(_, v)| v.clone())
+                .collect();
+            route_list_paginated(
+                items,
+                "WidgetList",
+                "example.org/v1",
+                query,
+                st.paginate_widgets,
+            )
+        }
+        (
+            "GET",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+            ],
+        ) => match st.widgets.get(&((*ns).into(), (*name).into())) {
+            Some(v) => (StatusCode::OK, v.clone()),
+            None => status_err(404, "NotFound", "widget not found"),
+        },
+        (
+            "PUT",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+                "status",
+            ],
+        ) => {
+            if st.widget_status_subresource_404 {
+                return status_err(404, "NotFound", "status subresource absent");
+            }
+            let incoming: Value = serde_json::from_slice(body).expect("widget status");
+            let key = ((*ns).into(), (*name).into());
+            let Some(cur) = st.widgets.get(&key).cloned() else {
+                return status_err(404, "NotFound", "widget not found");
+            };
+            let next_rv = st.bump_rv();
+            let obj = st.widgets.get_mut(&key).expect("widget");
+            if cur.get("status").is_some() || incoming.get("status").is_some() {
+                match incoming.get("status") {
+                    Some(s) => obj["status"] = s.clone(),
+                    None => {
+                        obj.as_object_mut().expect("obj").remove("status");
+                    }
+                }
+            }
+            obj["metadata"]["resourceVersion"] = json!(next_rv);
+            (StatusCode::OK, obj.clone())
+        }
+        (
+            "PUT",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+            ],
+        ) => {
+            let mut incoming: Value = serde_json::from_slice(body).expect("widget put");
+            let key = ((*ns).into(), (*name).into());
+            if !st.widgets.contains_key(&key) {
+                return status_err(404, "NotFound", "widget not found");
+            }
+            let next_rv = st.bump_rv();
+            incoming["metadata"]["resourceVersion"] = json!(next_rv);
+            st.widgets.insert(key, incoming.clone());
+            (StatusCode::OK, incoming)
+        }
+        (
+            "DELETE",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+            ],
+        ) => {
+            let rv = st.bump_rv();
+            handle_delete_with_preconditions(&mut st.widgets, ns, name, body, rv)
+        }
+
+        _ => status_err(404, "NotFound", &format!("unmocked route {method} {path}")),
+    }
+}
+
+fn target_ref() -> TargetRef {
+    TargetRef {
+        api_version: "apps/v1".into(),
+        kind: "Deployment".into(),
+        name: "demo-op".into(),
+        namespace: None,
+    }
+}
+
+fn seed_demo_deployment(st: &mut MockClusterState) {
+    st.namespaces.insert(
+        "apps".into(),
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "apps", "uid": "ns-apps", "resourceVersion": "1"}}),
+    );
+    st.deployments.insert(
+        ("apps".into(), "demo-op".into()),
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "demo-op",
+                "namespace": "apps",
+                "uid": "uid-dep-1",
+                "generation": 2,
+                "resourceVersion": "10"
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": {"matchLabels": {"app": "demo-op"}},
+                "template": {
+                    "metadata": {
+                        "labels": {"app": "demo-op"},
+                        "annotations": {"kubectl.kubernetes.io/default-container": "manager"}
+                    },
+                    "spec": {
+                        "serviceAccountName": "demo-sa",
+                        "containers": [
+                            {"name": "sidecar", "image": "sidecar:v1"},
+                            {"name": "manager", "image": "ghcr.io/example/demo-op:v1", "args": ["--leader-elect=true"]}
+                        ]
+                    }
+                }
+            },
+            "status": {
+                "observedGeneration": 2,
+                "replicas": 2,
+                "updatedReplicas": 2,
+                "availableReplicas": 2
+            }
+        }),
+    );
+}
+
+fn seed_demo_rbac(st: &mut MockClusterState) {
+    st.cluster_roles.insert(
+        "demo-cr".into(),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "demo-cr"},
+            "rules": [
+                {"apiGroups": ["example.org"], "resources": ["widgets"], "verbs": ["get", "list", "watch"]},
+                {"apiGroups": ["example.org"], "resources": ["widgets/status"], "verbs": ["get", "update", "patch"]},
+                {"apiGroups": [""], "resources": ["services"], "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}
+            ]
+        }),
+    );
+    st.cluster_role_bindings.insert(
+        "demo-crb".into(),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "demo-crb"},
+            "subjects": [{"kind": "ServiceAccount", "name": "demo-sa", "namespace": "apps"}],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "demo-cr"}
+        }),
+    );
+    // Dangling ClusterRoleBinding referencing missing Role should be skipped cleanly.
+    st.cluster_role_bindings.insert(
+        "dangling-crb".into(),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "dangling-crb"},
+            "subjects": [{"kind": "Group", "name": "system:serviceaccounts:apps"}],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "missing-cr"}
+        }),
+    );
+    // Cross-namespace RoleBinding via system:authenticated Group subject.
+    st.roles.insert(
+        ("other".into(), "cm-reader".into()),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "cm-reader", "namespace": "other"},
+            "rules": [
+                {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "watch"]},
+                {"apiGroups": [], "resources": ["ignored"], "verbs": ["get"]}
+            ]
+        }),
+    );
+    st.role_bindings.insert(
+        ("other".into(), "cm-rb".into()),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": "cm-rb", "namespace": "other"},
+            "subjects": [{"kind": "Group", "name": "system:authenticated"}],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "cm-reader"}
+        }),
+    );
+    st.crds.insert(
+        "widgets.example.org".into(),
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "widgets.example.org"},
+            "spec": {
+                "group": "example.org",
+                "names": {"kind": "Widget", "plural": "widgets", "singular": "widget"},
+                "scope": "Namespaced",
+                "versions": [{"name": "v1", "served": true, "storage": true}]
+            }
+        }),
+    );
+}
+
+#[test]
+fn map_kube_error_classifies_http_codes() {
+    let mk = |code: u16| {
+        kube::Error::Api(Box::new(kube::core::Status {
+            metadata: Default::default(),
+            status: Some(kube::core::response::StatusSummary::Failure),
+            message: "msg".into(),
+            reason: "Reason".into(),
+            code,
+            details: None,
+        }))
+    };
+    assert!(matches!(map_kube_error(mk(404)), PortError::NotFound(_)));
+    assert!(matches!(map_kube_error(mk(409)), PortError::Conflict(_)));
+    assert!(matches!(map_kube_error(mk(412)), PortError::Conflict(_)));
+    assert!(matches!(map_kube_error(mk(401)), PortError::Forbidden(_)));
+    assert!(matches!(map_kube_error(mk(403)), PortError::Forbidden(_)));
+    assert!(matches!(map_kube_error(mk(400)), PortError::Invalid(_)));
+    assert!(matches!(map_kube_error(mk(422)), PortError::Invalid(_)));
+    assert!(matches!(map_kube_error(mk(500)), PortError::Transport(_)));
+}
+
+#[test]
+fn cupel_crud_and_status_replace_enforce_cas_and_clear_none_fields() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let spec: CupelSpec = serde_json::from_value(json!({
+        "targetRef": target_ref()
+    }))
+    .expect("spec");
+    let mut cupel = Cupel::new("demo", spec);
+    cupel.metadata = ObjectMeta {
+        name: Some("demo".into()),
+        namespace: Some("apps".into()),
+        uid: Some("c-uid-1".into()),
+        resource_version: Some("1".into()),
+        generation: Some(1),
+        ..Default::default()
+    };
+    cupel.status = Some(CupelStatus {
+        phase: CupelPhase::RunningShadow,
+        observed_generation: Some(1),
+        ..Default::default()
+    });
+    state.lock().expect("lock").cupels.insert(
+        ("apps".into(), "demo".into()),
+        serde_json::to_value(&cupel).expect("json"),
+    );
+
+    let mut port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    assert!(port.get_cupel("apps", "missing").expect("get").is_none());
+    let loaded = port.get_cupel("apps", "demo").expect("get").expect("some");
+    assert_eq!(loaded.metadata.resource_version.as_deref(), Some("1"));
+
+    // Finalizer patch succeeds, stale RV returns Conflict, empty vec clears finalizers.
+    let with_fin = port
+        .patch_cupel_finalizers("apps", "demo", Some("1"), vec![FINALIZER_NAME.into()])
+        .expect("add fin");
+    assert_eq!(
+        with_fin.metadata.finalizers.as_deref(),
+        Some(&[FINALIZER_NAME.to_string()][..])
+    );
+    assert!(matches!(
+        port.patch_cupel_finalizers("apps", "demo", Some("1"), vec![]),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(matches!(
+        port.patch_cupel_finalizers("apps", "demo", Some(""), vec![]),
+        Err(PortError::Conflict(_))
+    ));
+    let cleared = port
+        .patch_cupel_finalizers(
+            "apps",
+            "demo",
+            with_fin.metadata.resource_version.as_deref(),
+            vec![],
+        )
+        .expect("clear fin");
+    assert!(cleared.metadata.finalizers.is_none());
+
+    // update_cupel_status skips no-op writes, rejects stale RV, and clears Option::None fields via replace_status.
+    let cur_rv = cleared.metadata.resource_version.clone();
+    let reqs_before = state.lock().expect("lock").requests.len();
+    let _ = port
+        .update_cupel_status(
+            "apps",
+            "demo",
+            cur_rv.as_deref(),
+            cupel.status.clone().unwrap(),
+        )
+        .expect("noop");
+    assert_eq!(
+        state.lock().expect("lock").requests.len(),
+        reqs_before + 1,
+        "identical status should short-circuit after GET"
+    );
+    assert!(matches!(
+        port.update_cupel_status("apps", "demo", Some("999"), CupelStatus::default()),
+        Err(PortError::Conflict(_))
+    ));
+    let updated = port
+        .update_cupel_status(
+            "apps",
+            "demo",
+            cur_rv.as_deref(),
+            CupelStatus {
+                phase: CupelPhase::Converged,
+                observed_generation: None,
+                ..Default::default()
+            },
+        )
+        .expect("replace status");
+    assert_eq!(
+        updated.status.as_ref().expect("st").observed_generation,
+        None
+    );
+    assert_eq!(
+        updated.status.as_ref().expect("st").phase,
+        CupelPhase::Converged
+    );
+}
+
+#[test]
+fn discovery_crds_snapshot_and_observation_frames_work_end_to_end() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        seed_demo_rbac(&mut st);
+        // Add wildcard rule to verify 503 aggregated APIService is skipped cleanly.
+        st.cluster_roles.get_mut("demo-cr").expect("cr")["rules"]
+            .as_array_mut()
+            .expect("rules")
+            .push(json!({"apiGroups": ["*"], "resources": ["metrics"], "verbs": ["list"]}));
+        st.namespaces.insert(
+            "other".into(),
+            json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other", "uid": "ns-other", "resourceVersion": "1"}}),
+        );
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {
+                    "name": "w1",
+                    "namespace": "apps",
+                    "uid": "w1-uid",
+                    "generation": 1,
+                    "resourceVersion": "10",
+                    "managedFields": [
+                        {"manager": "old-mgr", "time": "2026-12-19T00:00:00Z", "fieldsV1": {"f:spec": {}}},
+                        {"manager": "sec-mgr", "time": "2026-12-19T01:00:00Z", "fieldsV1": {"f:status": {}}},
+                        {"manager": "new-mgr", "time": "2026-12-19T01:00:00.5Z", "fieldsV1": {"f:status": {}}}
+                    ]
+                }
+            }),
+        );
+        // Omit apiVersion/kind on w2 to match real kube-apiserver List items.
+        st.widgets.insert(
+            ("apps".into(), "w2".into()),
+            json!({
+                "metadata": {"name": "w2", "namespace": "apps", "uid": "w2-uid", "generation": 1, "resourceVersion": "11"}
+            }),
+        );
+        st.configmaps.insert(
+            ("other".into(), "cm1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "cm1", "namespace": "other", "uid": "cm1-uid", "resourceVersion": "5"}
+            }),
+        );
+        st.leases.insert(
+            ("apps".into(), "demo-op-lease".into()),
+            json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": "demo-op-lease", "namespace": "apps", "uid": "lease-1"}
+            }),
+        );
+        st.paginate_widgets = true;
+    }
+
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_frames: 4,
+        },
+        clock,
+    );
+
+    let info = port.inspect_target("apps", &target_ref()).expect("inspect");
+    assert_eq!(info.service_account, "demo-sa");
+    assert_eq!(info.container_name, "manager");
+    assert_eq!(info.image, "ghcr.io/example/demo-op:v1");
+    assert_eq!(
+        info.served_versions
+            .get(&("example.org".into(), "widgets".into()))
+            .map(String::as_str),
+        Some("v1")
+    );
+    assert_eq!(
+        info.served_versions
+            .get(&("example.org".into(), "tcproutes".into()))
+            .map(String::as_str),
+        Some("v1alpha2")
+    );
+    assert!(
+        !info
+            .non_listable_resources
+            .contains(&("example.org".into(), "widgets".into())),
+        "preferred version widgets verbs should win over secondary v1alpha2"
+    );
+    assert!(
+        info.non_listable_resources
+            .contains(&(String::new(), "bindings".into()))
+    );
+
+    // CRD fetching skips built-ins and missing optional CRDs, fetches custom CRD.
+    let crd_gvrs = BTreeSet::from([
+        GvrSelector::core("v1", "services"),
+        GvrSelector::new("example.org", "v1", "widgets"),
+        GvrSelector::new("optional.org", "v1", "absent"),
+    ]);
+    let crds = port.crd_manifests_for_gvrs(&crd_gvrs).expect("crds");
+    assert_eq!(crds.len(), 1);
+    assert_eq!(
+        crds[0].pointer("/metadata/name").and_then(Value::as_str),
+        Some("widgets.example.org")
+    );
+
+    let widget_gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(widget_gvr.clone());
+    fp.input_scopes
+        .insert(widget_gvr.clone(), ResourceScope::Cluster);
+    fp.input_gvrs.insert(cm_gvr.clone());
+    fp.input_scopes
+        .insert(cm_gvr, ResourceScope::from_namespace(Some("other")));
+
+    // Namespaced ResourceScope on a cluster-scoped resource (v1/namespaces) must not issue a LIST.
+    let mut ns_fp = fp.clone();
+    let ns_gvr = GvrSelector::core("v1", "namespaces");
+    ns_fp.input_gvrs.insert(ns_gvr.clone());
+    ns_fp
+        .input_scopes
+        .insert(ns_gvr, ResourceScope::from_namespace(Some("apps")));
+
+    // Snapshot follows pagination, backfills missing apiVersion/kind, includes target-ns Lease, and fetches real Namespaces.
+    let reqs_before_snap = state.lock().expect("lock").requests.len();
+    let snap = port.snapshot_cluster(&ns_fp, "apps").expect("snapshot");
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_snap..]
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/api/v1/namespaces" && r.query.is_none()),
+        "cluster-scoped namespaces with namespaced ResourceScope must not issue unfiltered cluster-wide LIST"
+    );
+    assert!(
+        snap.objects
+            .contains_key(&ObjectKey::namespaced(widget_gvr.clone(), "apps", "w1"))
+    );
+    let w2_key = ObjectKey::namespaced(widget_gvr, "apps", "w2");
+    let w2 = snap.objects.get(&w2_key).expect("w2");
+    assert_eq!(
+        w2.raw.get("apiVersion").and_then(Value::as_str),
+        Some("example.org/v1")
+    );
+    assert_eq!(w2.raw.get("kind").and_then(Value::as_str), Some("Widget"));
+    assert!(snap.objects.contains_key(&ObjectKey::namespaced(
+        GvrSelector::core("v1", "configmaps"),
+        "other",
+        "cm1"
+    )));
+    assert!(snap.objects.contains_key(&ObjectKey::namespaced(
+        GvrSelector::new("coordination.k8s.io", "v1", "leases"),
+        "apps",
+        "demo-op-lease"
+    )));
+    assert!(snap.objects.contains_key(&ObjectKey::cluster(
+        GvrSelector::core("v1", "namespaces"),
+        "apps"
+    )));
+    assert!(snap.objects.contains_key(&ObjectKey::cluster(
+        GvrSelector::core("v1", "namespaces"),
+        "other"
+    )));
+
+    // Observation frames record latest-by-time manager, collapse identical middle frames, and respect since_ts.
+    let f1 = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect("f1");
+    assert_eq!(f1.len(), 1);
+    assert_eq!(
+        f1[0].versions[&ObjectKey::namespaced(
+            GvrSelector::new("example.org", "v1", "widgets"),
+            "apps",
+            "w1"
+        )]
+            .last_manager
+            .as_deref(),
+        Some("new-mgr")
+    );
+    now.store(1_010, Ordering::SeqCst);
+    let _ = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect("f2");
+    now.store(1_040, Ordering::SeqCst);
+    let f3 = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect("f3");
+    assert_eq!(f3.len(), 2, "identical middle frame should collapse");
+    assert_eq!(f3[0].timestamp_secs, 1_000);
+    assert_eq!(f3[1].timestamp_secs, 1_040);
+
+    // since_ts boundary prevents collapsing across remediation timestamp.
+    let f4 = port
+        .observation_frames("apps", &target_ref(), &fp, Some(1_030))
+        .expect("f4");
+    assert_eq!(f4.len(), 2);
+    assert_eq!(f4[0].timestamp_secs, 1_040);
+    assert_eq!(f4[1].timestamp_secs, 1_040);
+}
+
+#[test]
+fn workload_status_drain_counting_and_control_mutations_match_contract() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        st.replicasets.insert(
+            ("apps".into(), "demo-op-rs1".into()),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "demo-op-rs1",
+                    "namespace": "apps",
+                    "uid": "rs-uid-1",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "demo-op", "uid": "uid-dep-1"}]
+                }
+            }),
+        );
+        // Active Pod counted, dead Failed Pod ignored.
+        st.pods.insert(
+            ("apps".into(), "demo-op-p1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "demo-op-p1",
+                    "namespace": "apps",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "demo-op-rs1", "uid": "rs-uid-1"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
+        st.pods.insert(
+            ("apps".into(), "demo-op-evicted".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "demo-op-evicted",
+                    "namespace": "apps",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "demo-op-rs1", "uid": "rs-uid-1"}]
+                },
+                "status": {"phase": "Failed"}
+            }),
+        );
+    }
+
+    let mut port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    let st0 = port
+        .target_workload_status("apps", &target_ref())
+        .expect("status");
+    assert_eq!(st0.live_owned_pods, Some(1));
+    let rev0 = TargetExpectedRevision::from_status(&st0);
+
+    // Wrong UID/generation rejected.
+    assert!(matches!(
+        port.apply_target_fence(
+            "apps",
+            &target_ref(),
+            &TargetExpectedRevision::new("wrong", 2),
+            DEFAULT_PAUSE_ANNOTATION,
+            Some("apps/a"),
+            None,
+        ),
+        Err(PortError::Conflict(_))
+    ));
+
+    // Fence saves pre-fence replicas, scales to 0, rejects sibling circuit breaker, marks scrub done, unfences & restarts.
+    port.apply_target_fence(
+        "apps",
+        &target_ref(),
+        &rev0,
+        DEFAULT_PAUSE_ANNOTATION,
+        Some("apps/a"),
+        Some(r#"{"actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1000}"#),
+    )
+    .expect("fence");
+    let st_fenced = port
+        .target_workload_status("apps", &target_ref())
+        .expect("st");
+    assert_eq!(st_fenced.spec_replicas, 0);
+    assert_eq!(
+        st_fenced
+            .annotations
+            .get(PRE_FENCE_REPLICAS_ANNOTATION)
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        st_fenced
+            .annotations
+            .get(FENCED_BY_ANNOTATION)
+            .map(String::as_str),
+        Some("apps/a")
+    );
+    let rev_fenced = TargetExpectedRevision::from_status(&st_fenced);
+    assert!(matches!(
+        port.circuit_break_target(
+            "apps",
+            &target_ref(),
+            &rev_fenced,
+            DEFAULT_PAUSE_ANNOTATION,
+            "apps/b",
+            1,
+            true,
+        ),
+        Err(PortError::Conflict(_))
+    ));
+
+    // Mismatched owner mark_scrub_completed is a no-op; matching owner marks true.
+    port.mark_target_scrub_completed("apps", &target_ref(), Some("apps/other"))
+        .expect("noop mark");
+    port.mark_target_scrub_completed("apps", &target_ref(), Some("apps/a"))
+        .expect("mark");
+    let plan_raw = state.lock().expect("lock").deployments[&("apps".into(), "demo-op".into())]["metadata"]["annotations"][FENCE_PLAN_ANNOTATION]
+        .as_str()
+        .expect("plan")
+        .to_string();
+    assert!(plan_raw.contains("\"scrubCompleted\":true"));
+
+    // Second mark_target_scrub_completed call is a no-op without issuing PUT.
+    let reqs_before_mark = state.lock().expect("lock").requests.len();
+    port.mark_target_scrub_completed("apps", &target_ref(), Some("apps/a"))
+        .expect("idempotent mark");
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_mark..]
+            .iter()
+            .any(|r| r.method == "PUT"),
+        "already-completed fence plan should not trigger a redundant PUT"
+    );
+
+    port.unfence_and_restart_target(
+        "apps",
+        &target_ref(),
+        DEFAULT_PAUSE_ANNOTATION,
+        Some("apps/a"),
+        "tok-unfence",
+    )
+    .expect("unfence");
+    let st_unfence = port
+        .target_workload_status("apps", &target_ref())
+        .expect("st");
+    assert_eq!(st_unfence.spec_replicas, 2);
+    assert_eq!(
+        st_unfence.restarted_generation.as_deref(),
+        Some("tok-unfence")
+    );
+    assert!(!st_unfence.annotations.contains_key(FENCED_BY_ANNOTATION));
+
+    // Bounce pods updates restarted-generation annotation.
+    let rev_u = TargetExpectedRevision::from_status(&st_unfence);
+    port.bounce_target_pods("apps", &target_ref(), &rev_u, "tok-bounce")
+        .expect("bounce");
+    assert_eq!(
+        port.target_workload_status("apps", &target_ref())
+            .expect("st")
+            .restarted_generation
+            .as_deref(),
+        Some("tok-bounce")
+    );
+
+    // Pause-only circuit break (allow_scale_zero: false), unowned latch preservation, and clear.
+    let rev_b = TargetExpectedRevision::from_status(
+        &port
+            .target_workload_status("apps", &target_ref())
+            .expect("st"),
+    );
+    port.circuit_break_target(
+        "apps",
+        &target_ref(),
+        &rev_b,
+        DEFAULT_PAUSE_ANNOTATION,
+        "apps/b",
+        3,
+        false,
+    )
+    .expect("pause cb");
+    let st_cb = port
+        .target_workload_status("apps", &target_ref())
+        .expect("st");
+    assert_eq!(st_cb.spec_replicas, 2);
+    assert_eq!(
+        st_cb
+            .annotations
+            .get(CIRCUIT_BROKEN_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        st_cb
+            .annotations
+            .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+            .map(String::as_str),
+        Some("apps/b")
+    );
+    // bounce_target_pods must reject while the pause-only circuit breaker is active (even with unchanged generation).
+    let rev_cb = TargetExpectedRevision::from_status(&st_cb);
+    assert!(matches!(
+        port.bounce_target_pods("apps", &target_ref(), &rev_cb, "tok-blocked"),
+        Err(PortError::Conflict(_))
+    ));
+    // Mismatched owner clear is a no-op.
+    port.clear_circuit_breaker(
+        "apps",
+        &target_ref(),
+        DEFAULT_PAUSE_ANNOTATION,
+        "apps/other",
+        "tok-noop",
+    )
+    .expect("noop clear");
+    assert!(
+        port.target_workload_status("apps", &target_ref())
+            .expect("st")
+            .annotations
+            .contains_key(CIRCUIT_BROKEN_ANNOTATION)
+    );
+    port.clear_circuit_breaker(
+        "apps",
+        &target_ref(),
+        DEFAULT_PAUSE_ANNOTATION,
+        "apps/b",
+        "tok-clear",
+    )
+    .expect("clear cb");
+    let st_cleared = port
+        .target_workload_status("apps", &target_ref())
+        .expect("st");
+    assert!(
+        !st_cleared
+            .annotations
+            .contains_key(CIRCUIT_BROKEN_ANNOTATION)
+    );
+    assert_eq!(
+        st_cleared.restarted_generation.as_deref(),
+        Some("tok-clear")
+    );
+
+    // 409 conflict on replace surfaces as PortError::Conflict.
+    state.lock().expect("lock").force_replace_conflict = true;
+    let rev_c = TargetExpectedRevision::from_status(&st_cleared);
+    assert!(matches!(
+        port.bounce_target_pods("apps", &target_ref(), &rev_c, "tok-conflict"),
+        Err(PortError::Conflict(_))
+    ));
+}
+
+#[test]
+fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallbacks() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        st.services.insert(
+            ("apps".into(), "fin-svc".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "fin-svc",
+                    "namespace": "apps",
+                    "uid": "svc-uid-1",
+                    "resourceVersion": "10",
+                    "finalizers": ["service.kubernetes.io/load-balancer-cleanup"]
+                }
+            }),
+        );
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "20"},
+                "status": {"phase": "Ready"}
+            }),
+        );
+    }
+
+    let mut port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    // 1. Finalizing delete stamps deletionTimestamp + bumps RV; retry with original RV succeeds idempotently.
+    let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "fin-svc");
+    let svc_pre = ObjectPreconditions {
+        uid: Some("svc-uid-1".into()),
+        resource_version: Some("10".into()),
+    };
+    port.delete_object("apps", &target_ref(), &svc_key, &svc_pre)
+        .expect("first delete");
+    port.delete_object("apps", &target_ref(), &svc_key, &svc_pre)
+        .expect("idempotent finalizing retry");
+
+    // Follow-up GET 500 after DELETE 412 must surface as Transport (not Conflict).
+    state.lock().expect("lock").injected_errors.insert(
+        (
+            "GET".into(),
+            "/api/v1/namespaces/apps/services/fin-svc".into(),
+        ),
+        status_err(500, "InternalError", "transient read failure"),
+    );
+    assert!(matches!(
+        port.delete_object("apps", &target_ref(), &svc_key, &svc_pre),
+        Err(PortError::Transport(_))
+    ));
+    state.lock().expect("lock").injected_errors.clear();
+
+    // Verify exact impersonation headers were attached to DELETE and follow-up GET.
+    {
+        let st = state.lock().expect("lock");
+        let del_req = st
+            .requests
+            .iter()
+            .find(|r| r.method == "DELETE" && r.path == "/api/v1/namespaces/apps/services/fin-svc")
+            .expect("delete req");
+        assert_eq!(
+            del_req.impersonate_user.as_deref(),
+            Some("system:serviceaccount:apps:demo-sa")
+        );
+        assert_eq!(
+            del_req.impersonate_groups,
+            vec![
+                "system:serviceaccounts",
+                "system:serviceaccounts:apps",
+                "system:authenticated"
+            ]
+        );
+    }
+
+    // 2. strip_object_status: 403 on /status MUST return Forbidden without falling back to main PUT.
+    let w_key = ObjectKey::namespaced(
+        GvrSelector::new("example.org", "v1", "widgets"),
+        "apps",
+        "w1",
+    );
+    let rule = StatusStripRule::whole_status(GvrSelector::new("example.org", "v1", "widgets"));
+    let w_pre = ObjectPreconditions {
+        uid: Some("w1-uid".into()),
+        resource_version: Some("20".into()),
+    };
+    state.lock().expect("lock").injected_errors.insert(
+        (
+            "PUT".into(),
+            "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+        ),
+        status_err(403, "Forbidden", "no status write"),
+    );
+    assert!(matches!(
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &w_key,
+            std::slice::from_ref(&rule),
+            &w_pre
+        ),
+        Err(PortError::Forbidden(_))
+    ));
+    assert!(
+        !state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.method == "PUT"
+                && r.path == "/apis/example.org/v1/namespaces/apps/widgets/w1"),
+        "403 on /status must never fall back to main resource PUT"
+    );
+
+    // 3. /status 404 falls back cleanly to main-resource PUT and strips status.
+    {
+        let mut st = state.lock().expect("lock");
+        st.injected_errors.clear();
+        st.widget_status_subresource_404 = true;
+    }
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &w_key,
+        std::slice::from_ref(&rule),
+        &w_pre,
+    )
+    .expect("fallback main PUT");
+    assert!(
+        state.lock().expect("lock").widgets[&("apps".into(), "w1".into())]
+            .get("status")
+            .is_none()
+    );
+
+    // 4. UID mismatch returns Conflict; no-op strip returns Ok without issuing PUT.
+    let reqs_before = state.lock().expect("lock").requests.len();
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &w_key,
+        std::slice::from_ref(&rule),
+        &ObjectPreconditions {
+            uid: Some("w1-uid".into()),
+            resource_version: None,
+        },
+    )
+    .expect("noop strip");
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before..]
+            .iter()
+            .any(|r| r.method == "PUT")
+    );
+    assert!(matches!(
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &w_key,
+            &[rule],
+            &ObjectPreconditions {
+                uid: Some("wrong-uid".into()),
+                resource_version: None,
+            },
+        ),
+        Err(PortError::Conflict(_))
+    ));
+}
+
+#[test]
+fn run_sync_bridges_multithread_separate_current_thread_and_guards_same_runtime() {
+    let rt_mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt_mt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt_mt.handle()),
+        rt_mt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    rt_mt.block_on(async {
+        assert!(port.get_cupel("apps", "none").expect("mt").is_none());
+    });
+    let rt_ct = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_ct");
+    rt_ct.block_on(async {
+        assert!(port.get_cupel("apps", "none").expect("ct").is_none());
+    });
+
+    let same_port = KubeClusterPort::new(
+        make_client(state, rt_ct.handle()),
+        rt_ct.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt_ct.block_on(async {
+            let _ = same_port.get_cupel("apps", "none");
+        });
+    }));
+    assert!(panic_res.is_err());
+}
+
+#[test]
+fn end_to_end_reconcile_cupel_with_live_kube_port_and_live_sandbox_backend() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let host_state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = host_state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        seed_demo_rbac(&mut st);
+        // Drop wildcard rule so discovery reports clean RBAC.
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "generation": 1, "resourceVersion": "5"},
+                "spec": {"size": 1}
+            }),
+        );
+        st.services.insert(
+            ("apps".into(), "web".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps",
+                    "uid": "svc-web-uid",
+                    "generation": 1,
+                    "resourceVersion": "7",
+                    "ownerReferences": [{
+                        "apiVersion": "example.org/v1",
+                        "kind": "Widget",
+                        "name": "w1",
+                        "uid": "w1-uid",
+                        "controller": true
+                    }],
+                    "managedFields": [{"manager": "demo-op", "fieldsV1": {"f:spec": {}}}]
+                },
+                "spec": {"ports": [{"port": 80}]},
+                "status": {"loadBalancer": {"ingress": [{"ip": "203.0.113.9"}]}}
+            }),
+        );
+        let spec: CupelSpec = serde_json::from_value(json!({
+            "targetRef": target_ref(),
+            "mode": AssayMode::Audit,
+            "prodQuietPeriodSeconds": 15,
+            "oracleQuietPeriodSeconds": 15,
+            "maxSettleTimeoutSeconds": 180,
+            "discovery": {
+                "fieldManagers": ["demo-op"]
+            },
+            "replayExternalStatus": {
+                "enabled": true,
+                "rules": [{
+                    "gvr": {"group": "", "version": "v1", "resource": "services"},
+                    "statusPaths": [["loadBalancer"]]
+                }]
+            }
+        }))
+        .expect("spec");
+        let mut cupel = Cupel::new("demo", spec);
+        cupel.metadata = ObjectMeta {
+            name: Some("demo".into()),
+            namespace: Some("apps".into()),
+            uid: Some("cupel-uid-1".into()),
+            generation: Some(1),
+            resource_version: Some("1".into()),
+            ..Default::default()
+        };
+        st.cupels.insert(
+            ("apps".into(), "demo".into()),
+            serde_json::to_value(&cupel).expect("json"),
+        );
+    }
+
+    let scratch_patches = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let scratch_factory: ScratchClientFactory = {
+        let scratch_patches = Arc::clone(&scratch_patches);
+        Arc::new(move |_ns, _cfg| {
+            let scratch_patches = Arc::clone(&scratch_patches);
+            let svc = service_fn(move |req: Request<Body>| {
+                let scratch_patches = Arc::clone(&scratch_patches);
+                async move {
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_string();
+                    let body = req.into_body().collect().await.expect("collect").to_bytes();
+                    if path == "/readyz" {
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from(Bytes::from_static(b"ok")))
+                                .expect("ok"),
+                        );
+                    }
+                    if method == "PATCH" && path.ends_with("/status") {
+                        let patch: Value = serde_json::from_slice(&body).expect("patch");
+                        scratch_patches.lock().expect("lock").push((path, patch));
+                        return Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({}),
+                        ));
+                    }
+                    if method == "GET" && path == "/apis/example.org/v1/widgets" {
+                        return Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({
+                                "apiVersion": "example.org/v1",
+                                "kind": "WidgetList",
+                                "items": [{
+                                    "apiVersion": "example.org/v1",
+                                    "kind": "Widget",
+                                    "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "generation": 1, "resourceVersion": "5"},
+                                    "spec": {"size": 1}
+                                }]
+                            }),
+                        ));
+                    }
+                    if method == "GET" && path == "/api/v1/services" {
+                        let has_replay = !scratch_patches.lock().expect("lock").is_empty();
+                        let mut item = json!({
+                            "apiVersion": "v1",
+                            "kind": "Service",
+                            "metadata": {
+                                "name": "web",
+                                "namespace": "apps",
+                                "uid": "svc-shadow-uid",
+                                "generation": 1,
+                                "resourceVersion": if has_replay { "8" } else { "7" },
+                                "ownerReferences": [{
+                                    "apiVersion": "example.org/v1",
+                                    "kind": "Widget",
+                                    "name": "w1",
+                                    "uid": "w1-uid",
+                                    "controller": true
+                                }],
+                                "managedFields": [{"manager": "demo-op", "fieldsV1": {"f:spec": {}}}]
+                            },
+                            "spec": {"ports": [{"port": 80}]}
+                        });
+                        if has_replay {
+                            item["status"] =
+                                json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.9"}]}});
+                        }
+                        return Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &json!({"apiVersion": "v1", "kind": "ServiceList", "items": [item]}),
+                        ));
+                    }
+                    Ok::<_, std::convert::Infallible>(json_response(
+                        StatusCode::OK,
+                        &json!({"apiVersion": "v1", "kind": "List", "items": []}),
+                    ))
+                }
+            });
+            Ok(kube::Client::new(svc, "default"))
+        })
+    };
+
+    let mut cluster = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&host_state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+        Arc::clone(&clock),
+    );
+    let mut sandboxes = KubeSandboxBackend::with_hooks(
+        make_client(Arc::clone(&host_state), rt.handle()),
+        rt.handle().clone(),
+        KubeSandboxConfig {
+            controller_namespace: "cupeler-system".into(),
+            egress_canary: None,
+        },
+        scratch_factory,
+        Arc::clone(&clock),
+    );
+
+    // 1. Add finalizer.
+    assert_eq!(
+        reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r1"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    // 2. First prod quiescence frame.
+    assert!(matches!(
+        reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r2"),
+        ReconcileOutcome::RequeueAfterSecs(_)
+    ));
+    // 3. After prodQuietPeriodSeconds (15s), provisions live sandbox with cloned Deployment + CRD.
+    now.store(1_020, Ordering::SeqCst);
+    assert!(matches!(
+        reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r3"),
+        ReconcileOutcome::RequeueAfterSecs(_)
+    ));
+    let sandbox_ns = cluster
+        .get_cupel("apps", "demo")
+        .expect("get")
+        .expect("cupel")
+        .status
+        .expect("st")
+        .active_assay
+        .expect("active assay")
+        .sandbox_namespace;
+    {
+        let mut st = host_state.lock().expect("lock");
+        assert!(
+            st.secrets
+                .contains_key(&(sandbox_ns.clone(), "cupeler-kine-seed-0000".into()))
+        );
+        st.pods
+            .get_mut(&(sandbox_ns.clone(), SCRATCH_APISERVER_POD_NAME.into()))
+            .expect("api")["status"] = json!({
+            "phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+    }
+    // 4. Spawn shadow Pod, verify CRD fetch and cloned Pod spec, mark started, replay Service.status, settle shadow.
+    let _ = reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r4 spawn");
+    {
+        let mut st = host_state.lock().expect("lock");
+        assert!(
+            st.requests.iter().any(|r| {
+                r.method == "GET"
+                    && r.path
+                        == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.org"
+            }),
+            "provision_sandbox should fetch CRD manifests for custom GVRs"
+        );
+        let shadow_pod = st
+            .pods
+            .get_mut(&(sandbox_ns.clone(), "shadow-demo-op".into()))
+            .expect("shadow");
+        let container = shadow_pod["spec"]["containers"]
+            .as_array()
+            .expect("containers")
+            .iter()
+            .find(|c| c["name"].as_str() == Some("manager"))
+            .expect("manager container");
+        assert_eq!(
+            container["image"].as_str(),
+            Some("ghcr.io/example/demo-op:v1")
+        );
+        let args = container
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            !args.iter().any(|arg| arg == "--leader-elect=true"),
+            "shadow Pod should strip --leader-elect=true, got args={args:?}"
+        );
+        shadow_pod["status"] = json!({
+            "phase": "Running",
+            "containerStatuses": [{"name": "manager", "started": true, "containerID": "cid-1", "restartCount": 0, "state": {"running": {}}}]
+        });
+    }
+    now.store(1_025, Ordering::SeqCst);
+    let _ = reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r5 replay");
+    assert_eq!(scratch_patches.lock().expect("lock").len(), 1);
+    now.store(1_030, Ordering::SeqCst);
+    let _ = reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r6 baseline");
+    now.store(1_050, Ordering::SeqCst);
+    let _ = reconcile_cupel("apps", "demo", &mut cluster, &mut sandboxes).expect("r7 converge");
+
+    let final_cupel = cluster
+        .get_cupel("apps", "demo")
+        .expect("get")
+        .expect("cupel");
+    assert_eq!(
+        final_cupel.status.as_ref().expect("st").phase,
+        CupelPhase::Converged
+    );
+    assert!(
+        !host_state
+            .lock()
+            .expect("lock")
+            .namespaces
+            .contains_key(&sandbox_ns)
+    );
+}
+
+#[test]
+fn sandbox_namespace_filter_excludes_managed_and_preserves_user_namespaces() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.namespaces.insert(
+            "apps".into(),
+            json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "apps", "uid": "ns-apps"}}),
+        );
+        // Terminating cupeler-managed sandbox namespace MUST still be excluded.
+        st.namespaces.insert(
+            "cupeler-assay-term".into(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": "cupeler-assay-term",
+                    "uid": "ns-term",
+                    "deletionTimestamp": "2026-12-19T12:00:00Z",
+                    "labels": {
+                        "cupeler.org/managed-by": "cupeler",
+                        "cupeler.org/assay-id": "term"
+                    }
+                }
+            }),
+        );
+        st.services.insert(
+            ("cupeler-assay-term".into(), "scratch-apiserver".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "scratch-apiserver", "namespace": "cupeler-assay-term", "uid": "svc-sb", "resourceVersion": "1"}
+            }),
+        );
+        // Unrelated user namespace sharing the prefix WITHOUT cupeler labels MUST be kept.
+        st.namespaces.insert(
+            "cupeler-assay-user".into(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": "cupeler-assay-user", "uid": "ns-user"}
+            }),
+        );
+        st.services.insert(
+            ("cupeler-assay-user".into(), "app".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "app", "namespace": "cupeler-assay-user", "uid": "svc-user", "resourceVersion": "2"}
+            }),
+        );
+        st.services.insert(
+            ("apps".into(), "live".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "live", "namespace": "apps", "uid": "svc-live", "resourceVersion": "3"}
+            }),
+        );
+    }
+
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    let svc_gvr = GvrSelector::core("v1", "services");
+    let ns_gvr = GvrSelector::core("v1", "namespaces");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(svc_gvr.clone());
+    fp.input_scopes
+        .insert(svc_gvr.clone(), ResourceScope::Cluster);
+    fp.input_gvrs.insert(ns_gvr.clone());
+    fp.input_scopes
+        .insert(ns_gvr.clone(), ResourceScope::Cluster);
+
+    let sb_ns_key = ObjectKey::cluster(ns_gvr.clone(), "cupeler-assay-term");
+    let user_ns_key = ObjectKey::cluster(ns_gvr, "cupeler-assay-user");
+    let sb_svc_key =
+        ObjectKey::namespaced(svc_gvr.clone(), "cupeler-assay-term", "scratch-apiserver");
+    let user_svc_key = ObjectKey::namespaced(svc_gvr.clone(), "cupeler-assay-user", "app");
+    let live_svc_key = ObjectKey::namespaced(svc_gvr, "apps", "live");
+
+    let snap = port.snapshot_cluster(&fp, "apps").expect("snapshot");
+    assert!(!snap.objects.contains_key(&sb_ns_key));
+    assert!(!snap.objects.contains_key(&sb_svc_key));
+    assert!(snap.objects.contains_key(&user_ns_key));
+    assert!(snap.objects.contains_key(&user_svc_key));
+    assert!(snap.objects.contains_key(&live_svc_key));
+
+    let frames = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect("frames");
+    assert_eq!(frames.len(), 1);
+    assert!(!frames[0].versions.contains_key(&sb_ns_key));
+    assert!(!frames[0].versions.contains_key(&sb_svc_key));
+    assert!(frames[0].versions.contains_key(&user_ns_key));
+    assert!(frames[0].versions.contains_key(&user_svc_key));
+    assert!(frames[0].versions.contains_key(&live_svc_key));
+}
