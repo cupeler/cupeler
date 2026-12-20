@@ -69,6 +69,7 @@ struct MockClusterState {
     requests: Vec<RecordedRequest>,
     next_pod_uid: u64,
     paginate_widgets: bool,
+    fail_widget_list_page_2: bool,
     force_replace_conflict: bool,
 }
 
@@ -155,6 +156,7 @@ impl MockClusterState {
             requests: Vec::new(),
             next_pod_uid: 1,
             paginate_widgets: false,
+            fail_widget_list_page_2: false,
             force_replace_conflict: false,
         }
     }
@@ -289,6 +291,7 @@ fn route_list_paginated(
     api_version: &str,
     query: Option<&str>,
     paginate: bool,
+    fail_page_2: bool,
 ) -> JsonResult {
     if paginate && items.len() > 1 {
         let cont = query_param(query, "continue");
@@ -302,6 +305,9 @@ fn route_list_paginated(
                     "items": [items[0].clone()]
                 }),
             );
+        }
+        if fail_page_2 {
+            return status_err(404, "NotFound", "continue token expired");
         }
         return (
             StatusCode::OK,
@@ -855,6 +861,7 @@ fn route_cluster(
                 "example.org/v1",
                 query,
                 st.paginate_widgets,
+                st.fail_widget_list_page_2,
             )
         }
         ("GET", ["apis", "example.org", "v1", "namespaces", ns, "widgets"]) => {
@@ -870,6 +877,7 @@ fn route_cluster(
                 "example.org/v1",
                 query,
                 st.paginate_widgets,
+                st.fail_widget_list_page_2,
             )
         }
         (
@@ -1380,6 +1388,7 @@ fn discovery_crds_snapshot_and_observation_frames_work_end_to_end() {
         rt.handle().clone(),
         KubeClusterPortConfig {
             max_observation_frames: 4,
+            ..Default::default()
         },
         clock,
     );
@@ -1472,9 +1481,14 @@ fn discovery_crds_snapshot_and_observation_frames_work_end_to_end() {
     {
         let st = state.lock().expect("lock");
         assert!(
-            !st.requests[reqs_before_snap..]
-                .iter()
-                .any(|r| r.method == "GET" && r.path == "/api/v1/namespaces" && r.query.is_none()),
+            !st.requests[reqs_before_snap..].iter().any(|r| {
+                r.method == "GET"
+                    && r.path == "/api/v1/namespaces"
+                    && !r
+                        .query
+                        .as_deref()
+                        .is_some_and(|q| q.contains("labelSelector="))
+            }),
             "cluster-scoped namespaces with namespaced ResourceScope must not issue unfiltered cluster-wide LIST"
         );
         assert!(
@@ -1680,22 +1694,28 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
     );
     {
         let st = state.lock().expect("lock");
-        for path in [
-            "/apis/apps/v1/namespaces/apps/replicasets",
-            "/api/v1/namespaces/apps/pods",
-        ] {
-            assert!(
-                st.requests.iter().any(|r| {
-                    r.method == "GET"
-                        && r.path == path
-                        && r.query.as_deref().is_some_and(|q| {
-                            q.contains("labelSelector=app%3Ddemo-op")
-                                || q.contains("labelSelector=app=demo-op")
-                        })
-                }),
-                "expected labelSelector query on {path}"
-            );
-        }
+        assert!(
+            st.requests.iter().any(|r| {
+                r.method == "GET"
+                    && r.path == "/apis/apps/v1/namespaces/apps/replicasets"
+                    && !r
+                        .query
+                        .as_deref()
+                        .is_some_and(|q| q.contains("labelSelector="))
+            }),
+            "expected unfiltered ReplicaSet LIST on /apis/apps/v1/namespaces/apps/replicasets"
+        );
+        assert!(
+            st.requests.iter().any(|r| {
+                r.method == "GET"
+                    && r.path == "/api/v1/namespaces/apps/pods"
+                    && r.query.as_deref().is_some_and(|q| {
+                        q.contains("labelSelector=app%3Ddemo-op")
+                            || q.contains("labelSelector=app=demo-op")
+                    })
+            }),
+            "expected labelSelector query on /api/v1/namespaces/apps/pods"
+        );
     }
     let rev0 = TargetExpectedRevision::from_status(&st0);
 
@@ -1719,13 +1739,14 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
         &rev0,
         DEFAULT_PAUSE_ANNOTATION,
         Some("apps/a"),
-        Some(r#"{"actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1000}"#),
+        Some(r#"{"actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1000,"targetUid":"uid-dep-1","targetGeneration":3}"#),
     )
     .expect("fence");
     let st_fenced = port
         .target_workload_status("apps", &target_ref())
         .expect("st");
     assert_eq!(st_fenced.spec_replicas, 0);
+    assert_eq!(st_fenced.generation, 3);
     assert_eq!(
         st_fenced
             .annotations
@@ -1741,6 +1762,23 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
         Some("apps/a")
     );
     let rev_fenced = TargetExpectedRevision::from_status(&st_fenced);
+    // Re-applying fence when already at 0 replicas must omit spec.replicas so generation does not bump.
+    port.apply_target_fence(
+        "apps",
+        &target_ref(),
+        &rev_fenced,
+        DEFAULT_PAUSE_ANNOTATION,
+        Some("apps/a"),
+        Some(r#"{"actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1000,"targetUid":"uid-dep-1","targetGeneration":3}"#),
+    )
+    .expect("idempotent re-fence at zero replicas");
+    let st_refenced = port
+        .target_workload_status("apps", &target_ref())
+        .expect("st");
+    assert_eq!(
+        st_refenced.generation, 3,
+        "fencing an already-zero-replica Deployment must not bump metadata.generation"
+    );
     assert!(matches!(
         port.circuit_break_target(
             "apps",
@@ -1924,7 +1962,7 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         dep["spec"]["replicas"] = json!(0);
         dep["metadata"]["annotations"] = json!({
             FENCED_BY_ANNOTATION: "apps/demo",
-            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false}"#,
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false,"targetUid":"uid-dep-1","targetGeneration":2}"#,
         });
         st.services.insert(
             ("apps".into(), "fin-svc".into()),
@@ -2183,26 +2221,254 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         "403 on /status PUT+PATCH must never fall back to main resource PUT/PATCH"
     );
 
-    // 3. /status 404 falls back cleanly to main-resource PUT and strips status.
+    // 2c. Statusful CRD: PUT /status 403 + PATCH /status 404 returns NotFound when the object still exists,
+    // and Ok(()) only when the unimpersonated follow-up GET confirms the object is gone.
     {
         let mut st = state.lock().expect("lock");
         st.injected_errors.clear();
+        st.injected_errors.insert(
+            (
+                "PUT".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+            ),
+            status_err(403, "Forbidden", "update denied; patch only"),
+        );
         st.widget_status_subresource_404 = true;
     }
-    port.strip_object_status(
-        "apps",
-        &target_ref(),
-        &guard,
-        &w_key,
-        std::slice::from_ref(&rule),
-        &w_pre,
-    )
-    .expect("fallback main PUT");
+    assert!(matches!(
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &w_pre,
+        ),
+        Err(PortError::NotFound(_))
+    ));
+    // 2c-ii. Simulate object vanishing between initial GET and PATCH-after-403 and verify Ok(())
+    // only when the unimpersonated follow-up GET confirms the object is absent.
+    {
+        let vanish_state = Arc::new(Mutex::new(MockClusterState::new()));
+        {
+            let mut st = vanish_state.lock().expect("lock");
+            seed_demo_deployment(&mut st);
+            let dep = st
+                .deployments
+                .get_mut(&("apps".into(), "demo-op".into()))
+                .expect("dep");
+            dep["spec"]["replicas"] = json!(0);
+            dep["metadata"]["annotations"] = json!({
+                FENCED_BY_ANNOTATION: "apps/demo",
+                FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+            });
+            st.widgets.insert(
+                ("apps".into(), "w-gone".into()),
+                json!({
+                    "apiVersion": "example.org/v1",
+                    "kind": "Widget",
+                    "metadata": {"name": "w-gone", "namespace": "apps", "uid": "w-gone-uid", "resourceVersion": "30"},
+                    "status": {"phase": "Ready"}
+                }),
+            );
+            st.injected_errors.insert(
+                (
+                    "PUT".into(),
+                    "/apis/example.org/v1/namespaces/apps/widgets/w-gone/status".into(),
+                ),
+                status_err(403, "Forbidden", "update denied; patch only"),
+            );
+        }
+        let get_calls = Arc::new(AtomicU64::new(0));
+        let vanish_svc = {
+            let st_arc = Arc::clone(&vanish_state);
+            let get_calls = Arc::clone(&get_calls);
+            service_fn(move |req: Request<Body>| {
+                let st_arc = Arc::clone(&st_arc);
+                let get_calls = Arc::clone(&get_calls);
+                async move {
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().map(str::to_string);
+                    let body_bytes = req.into_body().collect().await.expect("collect").to_bytes();
+                    let mut st = st_arc.lock().expect("lock");
+                    if method == "PATCH"
+                        && path == "/apis/example.org/v1/namespaces/apps/widgets/w-gone/status"
+                    {
+                        st.widgets.remove(&("apps".into(), "w-gone".into()));
+                        let (code, body) = status_err(404, "NotFound", "vanished before patch");
+                        return Ok::<_, std::convert::Infallible>(json_response(code, &body));
+                    }
+                    if method == "GET"
+                        && path == "/apis/example.org/v1/namespaces/apps/widgets/w-gone"
+                    {
+                        get_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let Some(err) = st.injected_errors.get(&(method.clone(), path.clone())) {
+                        let (code, body) = err.clone();
+                        return Ok::<_, std::convert::Infallible>(json_response(code, &body));
+                    }
+                    let (code, val) =
+                        route_cluster(&mut st, &method, &path, query.as_deref(), &body_bytes);
+                    Ok::<_, std::convert::Infallible>(json_response(code, &val))
+                }
+            })
+        };
+        let vanish_client = {
+            let _guard = rt.handle().enter();
+            kube::Client::new(vanish_svc, "apps")
+        };
+        let mut vanish_port = KubeClusterPort::new(
+            vanish_client,
+            rt.handle().clone(),
+            KubeClusterPortConfig::default(),
+        );
+        let gone_key = ObjectKey::namespaced(
+            GvrSelector::new("example.org", "v1", "widgets"),
+            "apps",
+            "w-gone",
+        );
+        vanish_port
+            .strip_object_status(
+                "apps",
+                &target_ref(),
+                &guard,
+                &gone_key,
+                std::slice::from_ref(&rule),
+                &ObjectPreconditions {
+                    uid: Some("w-gone-uid".into()),
+                    resource_version: Some("30".into()),
+                },
+            )
+            .expect("PUT 403 + PATCH 404 with deleted object succeeds");
+        assert_eq!(
+            get_calls.load(Ordering::SeqCst),
+            2,
+            "expected initial impersonated GET plus unimpersonated 404 verification GET"
+        );
+    }
+
+    // 3. Statusless CRD (no `widgets/status` in discovery): strip_object_status targets the main
+    // resource directly (even when `/widgets/w1/status` returns 403) for both PUT and PUT 403 -> PATCH.
+    {
+        let mut st = state.lock().expect("lock");
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "20"},
+                "status": {"phase": "Ready"}
+            }),
+        );
+        st.group_resources.insert(
+            "/apis/example.org/v1".into(),
+            (
+                StatusCode::OK,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "example.org/v1",
+                    "resources": [
+                        {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}
+                    ]
+                }),
+            ),
+        );
+        st.widget_status_subresource_404 = false;
+        st.injected_errors.clear();
+        st.injected_errors.insert(
+            (
+                "PUT".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+            ),
+            status_err(403, "Forbidden", "must never touch /status"),
+        );
+        st.injected_errors.insert(
+            (
+                "PATCH".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+            ),
+            status_err(403, "Forbidden", "must never touch /status"),
+        );
+    }
+    let mut statusless_port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let reqs_before_put = state.lock().expect("lock").requests.len();
+    statusless_port
+        .strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &w_pre,
+        )
+        .expect("statusless main PUT");
     assert!(
         state.lock().expect("lock").widgets[&("apps".into(), "w1".into())]
             .get("status")
             .is_none()
     );
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_put..]
+            .iter()
+            .any(|r| r.path.ends_with("/widgets/w1/status")),
+        "statusless CRD must never call /widgets/w1/status"
+    );
+
+    // Also verify statusless CRD PUT 403 -> PATCH on the main resource.
+    {
+        let mut st = state.lock().expect("lock");
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "20"},
+                "status": {"phase": "Ready"}
+            }),
+        );
+        st.injected_errors.insert(
+            (
+                "PUT".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1".into(),
+            ),
+            status_err(403, "Forbidden", "update denied; patch only"),
+        );
+    }
+    let reqs_before_patch = state.lock().expect("lock").requests.len();
+    statusless_port
+        .strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &w_pre,
+        )
+        .expect("statusless main PUT 403 -> PATCH");
+    assert!(
+        state.lock().expect("lock").widgets[&("apps".into(), "w1".into())]
+            .get("status")
+            .is_none()
+    );
+    assert!(
+        state.lock().expect("lock").requests[reqs_before_patch..]
+            .iter()
+            .any(|r| r.method == "PATCH"
+                && r.path == "/apis/example.org/v1/namespaces/apps/widgets/w1")
+    );
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_patch..]
+            .iter()
+            .any(|r| r.path.ends_with("/widgets/w1/status")),
+        "statusless CRD PATCH retry must never call /widgets/w1/status"
+    );
+    state.lock().expect("lock").injected_errors.clear();
 
     // 4. UID mismatch returns Conflict; no-op strip returns Ok without issuing PUT/PATCH.
     let reqs_before = state.lock().expect("lock").requests.len();
@@ -2770,6 +3036,21 @@ fn count_live_owned_pods_handles_match_expressions_and_standalone_foreign_rs() {
                 "metadata": {"name": "standalone-rs", "namespace": "apps", "uid": "rs-standalone"}
             }),
         );
+        // Foreign Argo-Rollouts-style ReplicaSet omitting `app: demo-op` MUST still be discovered
+        // via unfiltered ReplicaSet LIST so its Pod with matching labels is excluded.
+        st.replicasets.insert(
+            ("apps".into(), "rollouts-rs".into()),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "rollouts-rs",
+                    "namespace": "apps",
+                    "uid": "rs-rollouts",
+                    "labels": {"rollouts-pod-template-hash": "abc"}
+                }
+            }),
+        );
         // Matching GC'd-RS Pod -> MUST be counted.
         st.pods.insert(
             ("apps".into(), "p-match".into()),
@@ -2796,6 +3077,21 @@ fn count_live_owned_pods_handles_match_expressions_and_standalone_foreign_rs() {
                     "namespace": "apps",
                     "labels": {"app": "demo-op", "tier": "ctrl", "env": "prod", "track": "stable"},
                     "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "standalone-rs", "uid": "rs-standalone"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
+        // Pod owned by Argo-Rollouts-style foreign ReplicaSet -> MUST be ignored even with matching labels.
+        st.pods.insert(
+            ("apps".into(), "p-rollouts".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "p-rollouts",
+                    "namespace": "apps",
+                    "labels": {"app": "demo-op", "tier": "ctrl", "env": "prod", "track": "stable"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rollouts-rs", "uid": "rs-rollouts"}]
                 },
                 "status": {"phase": "Running"}
             }),
@@ -2847,19 +3143,27 @@ fn count_live_owned_pods_handles_match_expressions_and_standalone_foreign_rs() {
     assert_eq!(st0.live_owned_pods, Some(1));
 
     let st = state.lock().expect("lock");
-    for path in [
-        "/apis/apps/v1/namespaces/apps/replicasets",
-        "/api/v1/namespaces/apps/pods",
-    ] {
-        let req = st
-            .requests
-            .iter()
-            .find(|r| r.method == "GET" && r.path == path)
-            .expect("list req");
-        let q = req.query.as_deref().expect("labelSelector query");
-        assert!(q.contains("labelSelector="), "expected labelSelector: {q}");
-        assert!(q.contains("tier") && q.contains("notin") && q.contains("deprecated"));
-    }
+    let rs_req = st
+        .requests
+        .iter()
+        .find(|r| r.method == "GET" && r.path == "/apis/apps/v1/namespaces/apps/replicasets")
+        .expect("rs list req");
+    assert!(
+        !rs_req
+            .query
+            .as_deref()
+            .is_some_and(|q| q.contains("labelSelector=")),
+        "ReplicaSet LIST must be unfiltered to capture foreign ReplicaSets: {:?}",
+        rs_req.query
+    );
+    let pod_req = st
+        .requests
+        .iter()
+        .find(|r| r.method == "GET" && r.path == "/api/v1/namespaces/apps/pods")
+        .expect("pod list req");
+    let q = pod_req.query.as_deref().expect("labelSelector query");
+    assert!(q.contains("labelSelector="), "expected labelSelector: {q}");
+    assert!(q.contains("tier") && q.contains("notin") && q.contains("deprecated"));
 }
 
 #[test]
@@ -2901,7 +3205,10 @@ fn observation_frames_isolate_interleaved_footprints_for_same_target() {
     let port = KubeClusterPort::with_clock(
         make_client(state, rt.handle()),
         rt.handle().clone(),
-        KubeClusterPortConfig::default(),
+        KubeClusterPortConfig {
+            max_observation_scopes: 4,
+            ..Default::default()
+        },
         clock,
     );
 
@@ -2910,7 +3217,7 @@ fn observation_frames_isolate_interleaved_footprints_for_same_target() {
     fp_cm.input_gvrs.insert(cm_gvr.clone());
     fp_cm
         .input_scopes
-        .insert(cm_gvr, ResourceScope::from_namespace(Some("apps")));
+        .insert(cm_gvr.clone(), ResourceScope::from_namespace(Some("apps")));
 
     let svc_gvr = GvrSelector::core("v1", "services");
     let mut fp_svc = DiscoveredFootprint::default();
@@ -2921,14 +3228,29 @@ fn observation_frames_isolate_interleaved_footprints_for_same_target() {
 
     let mut last_cm = Vec::new();
     let mut last_svc = Vec::new();
-    for t in [1_000, 1_015, 1_030, 1_060] {
-        now.store(t, Ordering::SeqCst);
+    // Interleave 20 distinct one-off scopes (2 per tick) while keeping fp_cm and fp_svc active.
+    for tick in 0..10u64 {
+        now.store(1_000 + tick * 5, Ordering::SeqCst);
         last_cm = port
             .observation_frames("apps", &target_ref(), &fp_cm, None)
             .expect("cm frames");
         last_svc = port
             .observation_frames("apps", &target_ref(), &fp_svc, None)
             .expect("svc frames");
+        for offset in 0..2u64 {
+            let ns = format!("one-off-{}", tick * 2 + offset);
+            let mut fp_tmp = DiscoveredFootprint::default();
+            fp_tmp.input_gvrs.insert(cm_gvr.clone());
+            fp_tmp
+                .input_scopes
+                .insert(cm_gvr.clone(), ResourceScope::from_namespace(Some(&ns)));
+            port.observation_frames("apps", &target_ref(), &fp_tmp, None)
+                .expect("one-off frames");
+            assert!(
+                port.observation_history.lock().expect("lock").len() <= 4,
+                "LRU observation scope cache must stay bounded at max_observation_scopes=4"
+            );
+        }
     }
     let attr = QuiescenceAttribution::default();
     assert!(matches!(
@@ -2939,6 +3261,70 @@ fn observation_frames_isolate_interleaved_footprints_for_same_target() {
         evaluate_quiescence_with_attribution(&last_svc, 30, 3, &attr, None),
         QuiescenceVerdict::Quiescent { .. }
     ));
+}
+
+#[test]
+fn observation_frames_rejects_mid_scan_404_without_polluting_history() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.paginate_widgets = true;
+        st.fail_widget_list_page_2 = true;
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "1"}
+            }),
+        );
+        st.widgets.insert(
+            ("apps".into(), "w2".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w2", "namespace": "apps", "uid": "w2-uid", "resourceVersion": "2"}
+            }),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let widget_gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(widget_gvr.clone());
+    fp.input_scopes
+        .insert(widget_gvr, ResourceScope::from_namespace(Some("apps")));
+
+    let err = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect_err("mid-scan 404 must fail");
+    assert!(
+        matches!(err, PortError::Transport(_)),
+        "expected Transport error on mid-scan 404, got {err:?}"
+    );
+    assert_eq!(
+        port.observation_history.lock().expect("lock").len(),
+        0,
+        "partial paginated scan must not be committed to observation_history"
+    );
+    assert!(
+        state.lock().expect("lock").requests.iter().any(|r| {
+            r.method == "GET"
+                && r.path == "/apis/example.org/v1/namespaces/apps/widgets"
+                && r.query
+                    .as_deref()
+                    .is_some_and(|q| q.contains("continue=page-2"))
+        }),
+        "expected page-2 continue request"
+    );
 }
 
 #[test]
@@ -2975,7 +3361,7 @@ fn crd_webhook_conversion_normalizes_single_version_and_fails_closed_multi_versi
                         {"name": "v1beta1", "served": true, "storage": false}
                     ]
                 },
-                "status": {"storedVersions": ["v1"]}
+                "status": {"storedVersions": ["v1beta1", "v1"]}
             }),
         );
     }
@@ -2985,7 +3371,9 @@ fn crd_webhook_conversion_normalizes_single_version_and_fails_closed_multi_versi
         KubeClusterPortConfig::default(),
     );
 
-    // Single storage-matched version rewrites Webhook -> None and drops webhook config.
+    // Upgraded CRD with historical status.storedVersions ["v1beta1", "v1"] requested at storage
+    // version v1 succeeds, sets v1beta1.served = false, keeps v1.served = true, and resets
+    // status.storedVersions to ["v1"].
     let single = port
         .crd_manifests_for_gvrs(&BTreeSet::from([GvrSelector::new(
             "example.org",
@@ -2997,6 +3385,30 @@ fn crd_webhook_conversion_normalizes_single_version_and_fails_closed_multi_versi
     assert_eq!(
         single[0].pointer("/spec/conversion"),
         Some(&json!({"strategy": "None"}))
+    );
+    let versions = single[0]
+        .pointer("/spec/versions")
+        .and_then(Value::as_array)
+        .expect("versions");
+    assert_eq!(
+        versions
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some("v1"))
+            .and_then(|v| v.get("served"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        versions
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some("v1beta1"))
+            .and_then(|v| v.get("served"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        single[0].pointer("/status/storedVersions"),
+        Some(&json!(["v1"]))
     );
 
     // Multi-version or non-storage version request fails closed with InvalidManifest.
@@ -3042,6 +3454,7 @@ fn max_observation_frames_clamps_to_oscillation_detection_floor() {
         rt.handle().clone(),
         KubeClusterPortConfig {
             max_observation_frames: 2,
+            ..Default::default()
         },
         clock,
     );

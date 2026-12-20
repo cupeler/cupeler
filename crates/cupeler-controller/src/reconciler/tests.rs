@@ -10414,6 +10414,8 @@ fn scrub_abandoned_and_interrupted_abort_preserve_last_remediation_at_for_quiet_
         fenced_at_secs: Some(1_000),
         scrub_completed: false,
         actions: Vec::new(),
+        target_uid: Some("deploy-uid-1".into()),
+        target_generation: Some(2),
     })
     .expect("plan json");
     {
@@ -10599,6 +10601,8 @@ fn observed_field_managers_survive_fence_cancelled_and_circuit_breaker_rearm_but
         fenced_at_secs: Some(1_000),
         scrub_completed: false,
         actions: Vec::new(),
+        target_uid: Some("deploy-uid-1".into()),
+        target_generation: Some(2),
     })
     .expect("plan");
     {
@@ -12147,4 +12151,96 @@ fn reconcile_cupel_maps_crd_invalid_manifest_to_sandbox_failed() {
             .as_deref()
             .is_some_and(|m| m.contains("Webhook conversion"))
     );
+}
+
+#[test]
+fn target_mutated_during_drain_wait_aborts_without_child_mutations() {
+    let orphan_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "leak");
+    let mut c = setup_cluster(AssayMode::Remediate);
+    c.now_secs = 1_000;
+    c.workloads
+        .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+        .expect("w")
+        .replicas = 3;
+    c.objects.insert(StoredObject::new(
+        orphan_key.clone(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "leak",
+                "namespace": "infra",
+                "uid": "svc-drain-mutate",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "TCPRoute",
+                    "name": "gone",
+                    "uid": "gone-uid",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP"}
+        }),
+    ));
+    let mut sb = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(ClusterSnapshot::default())),
+        ..Default::default()
+    };
+
+    reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("fin");
+    // Reconcile 1: fences target (gen 1 -> 2, replicas 3 -> 0) and parks in drain wait.
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("fence"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    {
+        let w = c
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        assert_eq!(w.replicas, 0);
+        assert_eq!(w.generation, 2);
+        w.terminating_replicas = Some(1);
+    }
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("drain wait"),
+        ReconcileOutcome::RequeueAfterSecs(2)
+    );
+    let st_waiting = c
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_waiting.conditions[0].reason, "WaitingTargetFenceDrain");
+
+    // Mutate target Pod template while still fenced at replicas=0 (gen 2 -> 3),
+    // keeping fence annotations intact and reporting pods drained.
+    {
+        let w = c
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.generation = 3;
+        w.terminating_replicas = Some(0);
+    }
+
+    // Reconcile 2: must detect generation drift from PersistedFencePlan, abort
+    // via ScrubAbandoned, restore replicas, and perform ZERO child deletes/strips.
+    reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("abort on target mutation");
+    let w = &c.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+    assert_eq!(w.replicas, 3, "pre-fence replicas must be restored");
+    assert!(!w.annotations.contains_key(FENCED_BY_ANNOTATION));
+    assert!(
+        c.objects.get(&orphan_key).is_some(),
+        "orphan child object must not be deleted after target mutation during drain wait"
+    );
+    let st_aborted = c
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_aborted.phase, CupelPhase::Diverged);
+    assert_eq!(st_aborted.conditions[0].reason, "ScrubAbandoned");
 }

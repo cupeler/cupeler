@@ -45,12 +45,16 @@ pub struct KubeClusterPortConfig {
     /// Maximum number of retained [`ObservationFrame`]s per `(target, footprint)`
     /// (clamped to at least [`MIN_OBSERVATION_FRAMES`]).
     pub max_observation_frames: usize,
+    /// Maximum number of retained `(target, footprint)` observation scopes
+    /// (clamped to at least `1`).
+    pub max_observation_scopes: usize,
 }
 
 impl Default for KubeClusterPortConfig {
     fn default() -> Self {
         Self {
             max_observation_frames: 64,
+            max_observation_scopes: 256,
         }
     }
 }
@@ -59,6 +63,58 @@ impl Default for KubeClusterPortConfig {
 pub(super) struct CachedResourceMeta {
     pub(super) namespaced: bool,
     pub(super) kind: String,
+    pub(super) has_status_subresource: bool,
+}
+
+#[derive(Debug)]
+struct ObservationHistoryEntry {
+    last_access: u64,
+    frames: VecDeque<ObservationFrame>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct ObservationHistoryCache {
+    next_seq: u64,
+    entries: BTreeMap<(String, String, String), ObservationHistoryEntry>,
+}
+
+impl ObservationHistoryCache {
+    pub(super) fn get_or_insert_lru(
+        &mut self,
+        key: (String, String, String),
+        max_scopes: usize,
+    ) -> &mut VecDeque<ObservationFrame> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let limit = max_scopes.max(1);
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= limit {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let entry = self
+            .entries
+            .entry(key)
+            .or_insert_with(|| ObservationHistoryEntry {
+                last_access: seq,
+                frames: VecDeque::new(),
+            });
+        entry.last_access = seq;
+        &mut entry.frames
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Live Kubernetes implementation of [`ClusterPort`].
@@ -77,7 +133,7 @@ pub struct KubeClusterPort {
     handle: Handle,
     config: KubeClusterPortConfig,
     clock: ClockFn,
-    observation_history: Mutex<BTreeMap<(String, String, String), VecDeque<ObservationFrame>>>,
+    observation_history: Mutex<ObservationHistoryCache>,
     resource_meta: Mutex<BTreeMap<(String, String, String), CachedResourceMeta>>,
 }
 
@@ -86,6 +142,7 @@ impl KubeClusterPort {
     #[must_use]
     pub fn new(client: kube::Client, handle: Handle, mut config: KubeClusterPortConfig) -> Self {
         config.max_observation_frames = config.max_observation_frames.max(MIN_OBSERVATION_FRAMES);
+        config.max_observation_scopes = config.max_observation_scopes.max(1);
         let clock: ClockFn = Arc::new(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -96,7 +153,7 @@ impl KubeClusterPort {
             handle,
             config,
             clock,
-            observation_history: Mutex::new(BTreeMap::new()),
+            observation_history: Mutex::new(ObservationHistoryCache::default()),
             resource_meta: Mutex::new(BTreeMap::new()),
         }
     }
@@ -110,12 +167,13 @@ impl KubeClusterPort {
         clock: ClockFn,
     ) -> Self {
         config.max_observation_frames = config.max_observation_frames.max(MIN_OBSERVATION_FRAMES);
+        config.max_observation_scopes = config.max_observation_scopes.max(1);
         Self {
             client,
             handle,
             config,
             clock,
-            observation_history: Mutex::new(BTreeMap::new()),
+            observation_history: Mutex::new(ObservationHistoryCache::default()),
             resource_meta: Mutex::new(BTreeMap::new()),
         }
     }

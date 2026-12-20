@@ -900,7 +900,14 @@ pub(super) fn drive_active_fence(
         .map(Some);
     }
 
-    let Some(plan) = parsed_plan.filter(PersistedFencePlan::is_complete_for_resume) else {
+    let Some((plan, expected_target_uid, expected_target_gen)) = parsed_plan.and_then(|p| {
+        if !p.is_complete_for_resume() {
+            return None;
+        }
+        let uid = p.target_uid.clone()?;
+        let generation = p.target_generation?;
+        Some((p, uid, generation))
+    }) else {
         return abort_fence_scrub(
             ctx,
             target_st,
@@ -908,13 +915,33 @@ pub(super) fn drive_active_fence(
             &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
             "aborted scrub plan because cupeler.org/fence-plan annotation was missing, malformed, or incomplete"
                 .into(),
-            "fence-plan annotation missing, malformed, or missing required fields (assayId/generation/fencedAtSecs); unfenced target without scrubbing and scheduled fresh assessment".into(),
+            "fence-plan annotation missing, malformed, or missing required fields (assayId/generation/fencedAtSecs/targetUid/targetGeneration); unfenced target without scrubbing and scheduled fresh assessment".into(),
             next_attempts,
             cluster,
             sandboxes,
         )
         .map(Some);
     };
+
+    if !plan.scrub_completed
+        && (target_st.uid != expected_target_uid || target_st.generation != expected_target_gen)
+    {
+        return abort_fence_scrub(
+            ctx,
+            target_st,
+            &receipt_assay_id,
+            &format!("target-mutated-g{}-r{}", ctx.generation, ctx.prev_counter),
+            format!(
+                "aborted scrub plan because target workload identity or generation changed during fence (expected uid={expected_target_uid} gen={expected_target_gen}, actual uid={} gen={})",
+                target_st.uid, target_st.generation
+            ),
+            "target workload mutated or replaced while fenced before scrub completed; unfenced target without scrubbing and scheduled fresh assessment".into(),
+            next_attempts,
+            cluster,
+            sandboxes,
+        )
+        .map(Some);
+    }
 
     if !target_st.are_pods_terminated() {
         let drain_timed_out = plan
@@ -950,7 +977,7 @@ pub(super) fn drive_active_fence(
 
     if !plan.scrub_completed {
         let scrub_guard = crate::port::ScrubTargetGuard {
-            expected: TargetExpectedRevision::from_status(target_st),
+            expected: TargetExpectedRevision::new(expected_target_uid, expected_target_gen),
             fenced_by: ctx.owner_tag.clone(),
             assay_id: Some(receipt_assay_id.clone()),
         };

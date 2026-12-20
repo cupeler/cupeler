@@ -13,7 +13,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use serde_json::{Map, Value, json};
 
-use super::{KubeClusterPort, list_all_typed_with_params, map_kube_error};
+use super::{KubeClusterPort, list_all_typed, list_all_typed_with_params, map_kube_error};
 use crate::port::{
     CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION,
     FENCE_PLAN_ANNOTATION, FENCED_BY_ANNOTATION, PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan,
@@ -222,10 +222,7 @@ impl KubeClusterPort {
         let rs_api: Api<ReplicaSet> = Api::namespaced(self.client.clone(), target_ns);
         let mut owned_rs_uids = BTreeSet::new();
         let mut foreign_rs_uids = BTreeSet::new();
-        for rs in list_all_typed_with_params(&rs_api, &lp)
-            .await
-            .map_err(map_kube_error)?
-        {
+        for rs in list_all_typed(&rs_api).await.map_err(map_kube_error)? {
             let Some(rs_uid) = rs.metadata.uid else {
                 continue;
             };
@@ -366,7 +363,8 @@ impl KubeClusterPort {
         if let Some(plan) = fence_plan_json {
             anns.insert(FENCE_PLAN_ANNOTATION.into(), Value::String(plan.into()));
         }
-        let patch = build_deployment_merge_patch(rv, anns, Some(0), None);
+        let replicas_patch = (effective_spec_replicas(&dep) != 0).then_some(0);
+        let patch = build_deployment_merge_patch(rv, anns, replicas_patch, None);
         api.patch(
             &target_ref.name,
             &PatchParams::default(),
@@ -414,6 +412,8 @@ impl KubeClusterPort {
             scrub_completed: true,
             generation: None,
             fenced_at_secs: None,
+            target_uid: None,
+            target_generation: None,
         });
         plan.scrub_completed = true;
         let encoded =

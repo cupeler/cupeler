@@ -181,7 +181,7 @@ impl KubeClusterPort {
         patch_val: &Value,
         impersonate_ns: &str,
         sa_name: &str,
-    ) -> Result<bool, PortError> {
+    ) -> Result<(), PortError> {
         let mut put_req = match subresource {
             Some(sub) => {
                 kube_req.replace_subresource(sub, name, &PostParams::default(), put_body.to_vec())
@@ -191,8 +191,13 @@ impl KubeClusterPort {
         .map_err(|err| PortError::Invalid(err.to_string()))?;
         attach_sa_impersonation(&mut put_req, impersonate_ns, sa_name)?;
         match self.client.request::<DynamicObject>(put_req).await {
-            Ok(_) => Ok(true),
-            Err(ref err) if is_status_code(err, 404) => Ok(false),
+            Ok(_) => Ok(()),
+            Err(err) if is_status_code(&err, 404) => {
+                match self.get_opt_unimpersonated(kube_req, name).await? {
+                    None => Ok(()),
+                    Some(_) => Err(map_kube_error(err)),
+                }
+            }
             // On 403 (e.g. patch-only RBAC grant), retry with conditional RFC 7396
             // merge PATCH on the *same* endpoint. Never cross from `/status` 403
             // to the main resource.
@@ -207,9 +212,13 @@ impl KubeClusterPort {
                 .map_err(|err| PortError::Invalid(err.to_string()))?;
                 attach_sa_impersonation(&mut patch_req, impersonate_ns, sa_name)?;
                 match self.client.request::<DynamicObject>(patch_req).await {
-                    Ok(_) => Ok(true),
-                    // Object vanished between PUT 403 and PATCH retry; `/status` existed.
-                    Err(ref inner) if is_status_code(inner, 404) => Ok(true),
+                    Ok(_) => Ok(()),
+                    Err(inner) if is_status_code(&inner, 404) => {
+                        match self.get_opt_unimpersonated(kube_req, name).await? {
+                            None => Ok(()),
+                            Some(_) => Err(map_kube_error(inner)),
+                        }
+                    }
                     Err(inner) => Err(map_kube_error(inner)),
                 }
             }
@@ -325,27 +334,17 @@ impl KubeClusterPort {
             obj.metadata.resource_version.as_deref(),
         );
 
-        let applied = self
-            .try_put_then_patch_endpoint(
-                &kube_req,
-                &key.name,
-                Some("status"),
-                &put_body,
-                &patch_val,
-                &eff_ns,
-                &sa,
-            )
-            .await?;
-        if applied {
-            return Ok(());
-        }
-        // Fall back to the main resource only when the `/status` subresource
-        // itself is absent (404), never on Forbidden (403) or Conflict (409).
-        let _ = self
-            .try_put_then_patch_endpoint(
-                &kube_req, &key.name, None, &put_body, &patch_val, &eff_ns, &sa,
-            )
-            .await?;
-        Ok(())
+        let has_status_sub = self.gvr_has_status_subresource(&key.gvr).await?;
+        let subresource = has_status_sub.then_some("status");
+        self.try_put_then_patch_endpoint(
+            &kube_req,
+            &key.name,
+            subresource,
+            &put_body,
+            &patch_val,
+            &eff_ns,
+            &sa,
+        )
+        .await
     }
 }

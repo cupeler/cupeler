@@ -324,6 +324,15 @@ impl KubeClusterPort {
         served_versions: &mut BTreeMap<(String, String), String>,
         non_listable_resources: &mut BTreeSet<(String, String)>,
     ) {
+        let status_subresources: BTreeSet<&str> = list
+            .resources
+            .iter()
+            .filter_map(|res| {
+                res.name
+                    .strip_suffix("/status")
+                    .filter(|plural| !plural.contains('/'))
+            })
+            .collect();
         let mut cache = self.resource_meta.lock().ok();
         for res in &list.resources {
             if res.name.contains('/') {
@@ -343,10 +352,51 @@ impl KubeClusterPort {
                     CachedResourceMeta {
                         namespaced: res.namespaced,
                         kind: res.kind.clone(),
+                        has_status_subresource: status_subresources.contains(res.name.as_str()),
                     },
                 );
             }
         }
+    }
+
+    pub(super) async fn gvr_has_status_subresource(
+        &self,
+        gvr: &GvrSelector,
+    ) -> Result<bool, PortError> {
+        let ver = if gvr.version.is_empty() {
+            builtin_group_default_version(&gvr.group).unwrap_or("v1")
+        } else {
+            gvr.version.as_str()
+        };
+        let cache_key = (gvr.group.clone(), ver.to_string(), gvr.resource.clone());
+        if let Ok(guard) = self.resource_meta.lock()
+            && let Some(meta) = guard.get(&cache_key)
+        {
+            return Ok(meta.has_status_subresource);
+        }
+        let uri = if gvr.group.is_empty() {
+            format!("/api/{ver}")
+        } else {
+            format!("/apis/{}/{ver}", gvr.group)
+        };
+        let list: APIResourceList = match self.fetch_api_json(&uri).await {
+            Ok(list) => list,
+            Err(ref err) if is_status_code(err, 404) => return Ok(false),
+            Err(err) => return Err(map_kube_error(err)),
+        };
+        self.record_api_resource_list(
+            &gvr.group,
+            ver,
+            &list,
+            &mut BTreeMap::new(),
+            &mut BTreeSet::new(),
+        );
+        Ok(self
+            .resource_meta
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&cache_key).map(|m| m.has_status_subresource))
+            .unwrap_or(false))
     }
 
     async fn collect_rbac_rules(
@@ -696,7 +746,12 @@ impl KubeClusterPort {
                 }
                 let page = match api.list(&lp).await.map_err(map_kube_error) {
                     Ok(page) => page,
-                    Err(PortError::NotFound(_)) => break,
+                    Err(PortError::NotFound(_)) if continue_token.is_none() => break,
+                    Err(PortError::NotFound(msg)) => {
+                        return Err(PortError::Transport(format!(
+                            "paginated LIST for {gvr} returned NotFound mid-scan: {msg}"
+                        )));
+                    }
                     Err(err) => return Err(err),
                 };
                 if list_kind.is_none() && !page.types.kind.is_empty() {
@@ -866,9 +921,10 @@ impl KubeClusterPort {
             .observation_history
             .lock()
             .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
-        let history = guard
-            .entry((target_ns.to_string(), target_ref.name.clone(), scope_key))
-            .or_default();
+        let history = guard.get_or_insert_lru(
+            (target_ns.to_string(), target_ref.name.clone(), scope_key),
+            self.config.max_observation_scopes,
+        );
 
         let (timestamp_secs, changed) = match history.back() {
             None => (scan_finished_at.max(scan_started_at), true),
@@ -934,17 +990,6 @@ fn normalize_crd_conversion(
             storage_versions.insert(ver.to_string());
         }
     }
-    for ver in val
-        .pointer("/status/storedVersions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if !ver.is_empty() {
-            storage_versions.insert(ver.to_string());
-        }
-    }
     let single_version_safe = requested_versions.len() <= 1
         && (storage_versions.is_empty()
             || (storage_versions.len() == 1
@@ -952,8 +997,32 @@ fn normalize_crd_conversion(
                     .iter()
                     .all(|v| storage_versions.contains(*v))));
     if single_version_safe {
+        let storage_ver = storage_versions.iter().next().cloned();
         if let Some(spec) = val.get_mut("spec").and_then(Value::as_object_mut) {
             spec.insert("conversion".into(), json!({ "strategy": "None" }));
+            if let Some(ref keep_ver) = storage_ver
+                && let Some(versions) = spec.get_mut("versions").and_then(Value::as_array_mut)
+            {
+                for v in versions.iter_mut() {
+                    if let Some(obj) = v.as_object_mut()
+                        && obj.get("name").and_then(Value::as_str) != Some(keep_ver.as_str())
+                    {
+                        obj.insert("served".into(), Value::Bool(false));
+                    }
+                }
+            }
+        }
+        if let Some(keep_ver) = storage_ver
+            && let Some(root) = val.as_object_mut()
+        {
+            match root.get_mut("status").and_then(Value::as_object_mut) {
+                Some(status) => {
+                    status.insert("storedVersions".into(), json!([keep_ver]));
+                }
+                None => {
+                    root.insert("status".into(), json!({ "storedVersions": [keep_ver] }));
+                }
+            }
         }
         return Ok(());
     }

@@ -76,11 +76,18 @@ pub struct PersistedFencePlan {
     /// Cluster timestamp (epoch seconds) when this fence was placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fenced_at_secs: Option<u64>,
+    /// Expected target `Deployment.metadata.uid` recorded when the fence plan was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_uid: Option<String>,
+    /// Expected post-fence target `Deployment.metadata.generation` recorded when the fence plan was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<i64>,
 }
 
 impl PersistedFencePlan {
     /// Returns `true` when all fields required to safely enforce drain timeout,
-    /// generation matching, and durable attempt accounting are present.
+    /// generation matching, target identity verification, and durable attempt
+    /// accounting are present.
     #[must_use]
     pub fn is_complete_for_resume(&self) -> bool {
         self.generation.is_some()
@@ -89,6 +96,11 @@ impl PersistedFencePlan {
                 .assay_id
                 .as_deref()
                 .is_some_and(|id| !id.trim().is_empty())
+            && self
+                .target_uid
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            && self.target_generation.is_some_and(|g| g >= 1)
     }
 }
 
@@ -1158,6 +1170,8 @@ impl ClusterPort for InMemoryCluster {
                 scrub_completed: true,
                 generation: None,
                 fenced_at_secs: None,
+                target_uid: None,
+                target_generation: None,
             });
         plan.scrub_completed = true;
         if let Ok(encoded) = serde_json::to_string(&plan) {

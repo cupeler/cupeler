@@ -408,12 +408,19 @@ fn finish_quiescent_assay(
                     _ => None,
                 })
                 .collect();
+            let post_fence_target_generation = if data.target_st.spec_replicas == 0 {
+                data.target_st.generation.max(1)
+            } else {
+                data.target_st.generation.max(1).saturating_add(1)
+            };
             serde_json::to_string(&PersistedFencePlan {
                 assay_id: Some(data.assay_id.clone()),
                 scrub_completed: scrub_actions.is_empty(),
                 actions: scrub_actions,
                 generation: Some(ctx.generation),
                 fenced_at_secs: Some(ctx.now),
+                target_uid: Some(data.target_st.uid.clone()),
+                target_generation: Some(post_fence_target_generation),
             })
             .ok()
         } else {
