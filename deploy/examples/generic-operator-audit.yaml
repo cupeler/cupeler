@@ -1,0 +1,34 @@
+apiVersion: cupeler.org/v1alpha1
+kind: Cupel
+metadata:
+  name: widget-operator
+  namespace: widget-system
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: widget-operator
+  mode: Audit
+  scheduleIntervalSeconds: 600
+  prodQuietPeriodSeconds: 30
+  oracleQuietPeriodSeconds: 15
+  maxSettleTimeoutSeconds: 180
+  discovery:
+    autoRbac: true
+  statusStrip:
+    - kind: WholeStatus
+      gvr:
+        group: widgets.example.io
+        version: v1
+        resource: widgets
+  replayExternalStatus:
+    enabled: true
+  podOverrides:
+    stripLeaderElectFlags: true
+  diff:
+    ignorePaths:
+      - gvr:
+          group: ""
+          version: v1
+          resource: services
+        path: ["metadata", "annotations", "service.beta.kubernetes.io/aws-load-balancer-internal"]

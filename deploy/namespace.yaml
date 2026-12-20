@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cupeler-system
+  labels:
+    app.kubernetes.io/name: cupeler
+    # Enforce Pod Security Admission restricted profile for the controller pod.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    # IMPORTANT: Do NOT add `cupeler.org/managed-by: cupeler` here. That label
+    # identifies ephemeral `cupeler-assay-*` sandbox namespaces for cleanup.

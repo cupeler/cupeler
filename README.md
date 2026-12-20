@@ -28,7 +28,66 @@ and self-verification details.
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
 | `cupeler-sandbox` | Direct `k3s-io/kine` SQLite pre-seeder preserving parent `uid` and `generation`, pure-Rust ephemeral ECDSA P-256 PKI, default-deny `NetworkPolicy` and Service/Secret manifests, shadow `Pod` builder with `--leader-elect` overrides, external `.status` replay stub, and `SandboxBackend` + live `KubeSandboxBackend`. |
 | `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`), Tarjan-SCC ESR transition-graph checker, and bounded MIP-0003 model verifier with mutation checks. |
-| `cupeler` | CLI and controller binary (`cupeler crd`, `cupeler validate`, `cupeler version`). |
+| `cupeler` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`). |
+
+## Deployment Quickstart
+
+Install the CRD, namespace, least-privilege RBAC, and hardened controller
+`Deployment` from [`deploy/`](https://github.com/cupeler/cupeler/tree/main/deploy):
+
+```bash
+kubectl apply -f deploy/crd.yaml
+kubectl apply -f deploy/namespace.yaml
+kubectl apply -f deploy/rbac.yaml
+kubectl apply -f deploy/deployment.yaml
+```
+
+Then apply a `Cupel` resource from [`deploy/examples/`](https://github.com/cupeler/cupeler/tree/main/deploy/examples):
+
+```bash
+cupeler validate deploy/examples/minkgw-audit.yaml
+kubectl apply -f deploy/examples/minkgw-audit.yaml
+```
+
+### Runtime, Leader Election & Endpoints
+
+`cupeler run` runs the `kube::runtime::Controller` loop with
+`coordination.k8s.io/v1` `Lease` leader election (enabled by default, lease
+`cupeler-controller-leader` in `POD_NAMESPACE` / `cupeler-system`), structured
+JSON/text logging (`--log-format`, `--log-level` / `RUST_LOG`), and an HTTP/1.1
+server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
+
+- `/healthz` — liveness probe (`200 ok` while alive, `503` during shutdown)
+- `/readyz` — readiness probe (`200 ready` only while leader-elected and serving)
+- `/metrics` — Prometheus exposition format counters and gauges
+
+### Least-Privilege RBAC & Pod Security
+
+- `deploy/namespace.yaml` enforces Pod Security Admission `restricted` and
+  deliberately omits `cupeler.org/managed-by: cupeler` (reserved for ephemeral
+  `cupeler-assay-*` sandbox namespaces).
+- `deploy/rbac.yaml` grants read-only `*/*` (`get`, `list`) for discovery and
+  snapshotting, `cupels/status` `update` for status replacement, `impersonate`
+  on `serviceaccounts` and `groups` (never `users`) so target mutations execute
+  strictly under the target operator's RBAC, and a namespaced `Role` for
+  leader-election `Lease` management. No `pods/exec`, `pods/log`,
+  `pods/portforward`, or `services/proxy` permissions are requested.
+- `deploy/deployment.yaml` runs as non-root `65532:65532` with
+  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+  `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`, pod
+  label `app.kubernetes.io/name: cupeler` (required by the
+  `scratch-apiserver-lockdown` `NetworkPolicy`), and a bounded `256Mi`
+  `emptyDir` mounted at `/tmp` for `kine` SQLite seeding.
+
+### Container Image
+
+Build a multi-arch (`linux/amd64`, `linux/arm64`) distroless image using the
+root [`Dockerfile`](https://github.com/cupeler/cupeler/blob/main/Dockerfile):
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/cupeler/cupeler:v0.1.0 --push .
+```
 
 ## Example `Cupel` Resource
 

@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cupeler-controller
+  namespace: cupeler-system
+  labels:
+    app.kubernetes.io/name: cupeler
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cupeler
+  template:
+    metadata:
+      labels:
+        # REQUIRED: `scratch-apiserver-lockdown` NetworkPolicy matches this pod label
+        # alongside `kubernetes.io/metadata.name: cupeler-system` to permit TCP 6443.
+        app.kubernetes.io/name: cupeler
+    spec:
+      serviceAccountName: cupeler-controller
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cupeler
+          image: ghcr.io/cupeler/cupeler:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - --leader-elect=true
+            - --metrics-bind-addr=0.0.0.0:8080
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # REQUIRED: `KubeSandboxBackend` uses `tempfile::tempdir()` to seed `kine` SQLite state.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cupeler-metrics
+  namespace: cupeler-system
+  labels:
+    app.kubernetes.io/name: cupeler
+spec:
+  selector:
+    app.kubernetes.io/name: cupeler
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: http

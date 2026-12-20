@@ -1,0 +1,901 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: cupels.cupeler.org
+spec:
+  group: cupeler.org
+  names:
+    kind: Cupel
+    plural: cupels
+    shortNames:
+    - cpl
+    singular: cupel
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.lastAssay.verdict
+      name: Verdict
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for CupelSpec via `CustomResource`
+        properties:
+          spec:
+            description: Desired specification of a [`Cupel`] clean-start assay.
+            properties:
+              diff:
+                default: {}
+                description: Observable diff customization rules (ignore paths & extra volatile status keys).
+                properties:
+                  extraVolatileStatusKeys:
+                    description: Additional volatile condition timestamp keys ignored under `.status`.
+                    items:
+                      type: string
+                    type: array
+                  ignorePaths:
+                    description: Additional object field paths ignored when comparing child observables.
+                    items:
+                      description: JSON path ignored during canonical observable comparisons (e.g. webhook-injected fields).
+                      properties:
+                        gvr:
+                          description: Optional resource filter (`None` applies to all resources).
+                          nullable: true
+                          properties:
+                            group:
+                              default: ''
+                              description: API group (empty string `""` for the core `v1` group).
+                              type: string
+                            resource:
+                              description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                              type: string
+                            version:
+                              description: API version (for example `"v1"` or `"v1alpha1"`).
+                              type: string
+                          required:
+                          - resource
+                          - version
+                          type: object
+                        path:
+                          description: Path segments from the object root (e.g. `["metadata", "annotations", "sidecar.istio.io/status"]`).
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - path
+                      type: object
+                    type: array
+                type: object
+              discovery:
+                default:
+                  autoRbac: true
+                  controllerNames: []
+                  extraChildSelectors: []
+                  extraInputGvrs: []
+                  extraOutputGvrs: []
+                  fieldManagers: []
+                  recoveryEvidence: []
+                description: Auto-discovery and child/evidence selection policy.
+                properties:
+                  autoRbac:
+                    default: true
+                    description: Derive candidate inputs and outputs from the target `ServiceAccount` RBAC.
+                    type: boolean
+                  controllerNames:
+                    default: []
+                    description: Controller names (e.g. GatewayClass `controllerName`) owned by this target.
+                    items:
+                      type: string
+                    type: array
+                  extraChildSelectors:
+                    default: []
+                    description: Selectors for unowned child objects (e.g. cross-namespace Secrets/PVCs).
+                    items:
+                      description: Selector for unowned children or durable recovery-evidence objects.
+                      properties:
+                        gvr:
+                          description: Resource type to match.
+                          properties:
+                            group:
+                              default: ''
+                              description: API group (empty string `""` for the core `v1` group).
+                              type: string
+                            resource:
+                              description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                              type: string
+                            version:
+                              description: API version (for example `"v1"` or `"v1alpha1"`).
+                              type: string
+                          required:
+                          - resource
+                          - version
+                          type: object
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          default: {}
+                          description: Optional label equality filters; empty matches all objects of `gvr`.
+                          type: object
+                        namespace:
+                          description: Optional namespace filter (`None` matches any namespace).
+                          nullable: true
+                          type: string
+                      required:
+                      - gvr
+                      type: object
+                    type: array
+                  extraInputGvrs:
+                    default: []
+                    description: Extra watched input GVRs to snapshot and seed.
+                    items:
+                      description: Identifies a Kubernetes Group-Version-Resource tuple.
+                      properties:
+                        group:
+                          default: ''
+                          description: API group (empty string `""` for the core `v1` group).
+                          type: string
+                        resource:
+                          description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                          type: string
+                        version:
+                          description: API version (for example `"v1"` or `"v1alpha1"`).
+                          type: string
+                      required:
+                      - resource
+                      - version
+                      type: object
+                    type: array
+                  extraOutputGvrs:
+                    default: []
+                    description: Extra output GVRs managed by the target controller.
+                    items:
+                      description: Identifies a Kubernetes Group-Version-Resource tuple.
+                      properties:
+                        group:
+                          default: ''
+                          description: API group (empty string `""` for the core `v1` group).
+                          type: string
+                        resource:
+                          description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                          type: string
+                        version:
+                          description: API version (for example `"v1"` or `"v1alpha1"`).
+                          type: string
+                      required:
+                      - resource
+                      - version
+                      type: object
+                    type: array
+                  fieldManagers:
+                    default: []
+                    description: Additional `metadata.managedFields[].manager` names owned by this target.
+                    items:
+                      type: string
+                    type: array
+                  recoveryEvidence:
+                    default: []
+                    description: |-
+                      Provisioned objects kept as existence/ownership shells (`uid` +
+                      `ownerReferences`) with `.spec`/`.status` stripped (MIP-0003 §2.3).
+                    items:
+                      description: Selector for unowned children or durable recovery-evidence objects.
+                      properties:
+                        gvr:
+                          description: Resource type to match.
+                          properties:
+                            group:
+                              default: ''
+                              description: API group (empty string `""` for the core `v1` group).
+                              type: string
+                            resource:
+                              description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                              type: string
+                            version:
+                              description: API version (for example `"v1"` or `"v1alpha1"`).
+                              type: string
+                          required:
+                          - resource
+                          - version
+                          type: object
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          default: {}
+                          description: Optional label equality filters; empty matches all objects of `gvr`.
+                          type: object
+                        namespace:
+                          description: Optional namespace filter (`None` matches any namespace).
+                          nullable: true
+                          type: string
+                      required:
+                      - gvr
+                      type: object
+                    type: array
+                type: object
+              maxSettleTimeoutSeconds:
+                default: 180
+                description: |-
+                  Upper bound for shadow convergence before flagging a liveness bug, and
+                  for target `Deployment` rollout waits before transitioning to
+                  `Inconclusive` (`TargetUnavailable`).
+                format: uint64
+                minimum: 1.0
+                type: integer
+              mode:
+                default: Audit
+                description: Audit-only or guarded auto-remediation mode.
+                enum:
+                - Audit
+                - Remediate
+                type: string
+              oracleQuietPeriodSeconds:
+                default: 15
+                description: Required quiet window in the scratch apiserver before diffing.
+                format: uint64
+                minimum: 1.0
+                type: integer
+              podOverrides:
+                default:
+                  env: {}
+                  extraArgs: []
+                  removeArgsPrefixes: []
+                  stripLeaderElectFlags: true
+                description: Overrides applied when running the cloned shadow operator Pod.
+                properties:
+                  allowedEnvNames:
+                    description: |-
+                      Allowlisted environment variable names (plain values only) copied from
+                      the production container; all other env vars are stripped by default.
+                    items:
+                      type: string
+                    type: array
+                  allowedVolumeNames:
+                    description: |-
+                      Allowlisted volume names copied from the production Pod template; all
+                      other volumes and mounts are stripped by default.
+                    items:
+                      type: string
+                    type: array
+                  containerName:
+                    description: Explicit container name to clone from `spec.template.spec.containers`.
+                    nullable: true
+                    type: string
+                  env:
+                    additionalProperties:
+                      type: string
+                    default: {}
+                    description: Extra or overridden environment variables for the shadow pod.
+                    type: object
+                  extraArgs:
+                    default: []
+                    description: Additional container arguments appended to the shadow operator container.
+                    items:
+                      type: string
+                    type: array
+                  imagePullSecrets:
+                    description: |-
+                      Explicit `imagePullSecrets` names copied onto the shadow Pod; none are
+                      inherited from the production Deployment by default.
+                    items:
+                      type: string
+                    type: array
+                  removeArgsPrefixes:
+                    default: []
+                    description: Argument prefixes removed before appending `extra_args`.
+                    items:
+                      type: string
+                    type: array
+                  stripLeaderElectFlags:
+                    default: true
+                    description: |-
+                      Strip `--leader-elect` / `--enable-leader-election` flags so the
+                      shadow pod reconciles immediately without waiting on Lease TTLs.
+                    type: boolean
+                type: object
+              prodQuietPeriodSeconds:
+                default: 30
+                description: Required quiet window in prod before snapshotting inputs.
+                format: uint64
+                minimum: 1.0
+                type: integer
+              remediation:
+                default:
+                  allowScaleToZeroCircuitBreak: true
+                  maxRemediationAttempts: 1
+                  maxScrubOps: 10
+                  pauseAnnotation: cupeler.org/paused
+                description: Guarded remediation parameters when `mode == Remediate`.
+                properties:
+                  allowScaleToZeroCircuitBreak:
+                    default: true
+                    description: Allow scaling target replicas to `0` on multi-controller SSA write wars.
+                    type: boolean
+                  maxRemediationAttempts:
+                    default: 1
+                    description: |-
+                      Maximum consecutive divergence remediation attempts for a single spec
+                      generation before backing off in `Diverged`.
+                    format: uint32
+                    minimum: 1.0
+                    type: integer
+                  maxScrubOps:
+                    default: 10
+                    description: Blast-radius cap on the maximum number of scrub operations per assay.
+                    format: uint
+                    minimum: 1.0
+                    type: integer
+                  pauseAnnotation:
+                    default: cupeler.org/paused
+                    description: Annotation placed on the target workload while fencing or circuit-breaking.
+                    type: string
+                type: object
+              replayExternalStatus:
+                default:
+                  enabled: true
+                  rules: []
+                description: Policy for replaying environment-owned `.status` inside the sandbox.
+                properties:
+                  enabled:
+                    default: true
+                    description: Enable external `.status` replay from prod snapshots into the sandbox.
+                    type: boolean
+                  rules:
+                    default: []
+                    description: Explicit rules mapping resource GVRs to environment-owned `.status` subtrees.
+                    items:
+                      description: Describes an environment-owned `.status` subtree to replay onto scratch objects.
+                      properties:
+                        gvr:
+                          description: Target child/input resource (e.g. core `v1/services`).
+                          properties:
+                            group:
+                              default: ''
+                              description: API group (empty string `""` for the core `v1` group).
+                              type: string
+                            resource:
+                              description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                              type: string
+                            version:
+                              description: API version (for example `"v1"` or `"v1alpha1"`).
+                              type: string
+                          required:
+                          - resource
+                          - version
+                          type: object
+                        statusPaths:
+                          default: []
+                          description: Paths under `.status` to copy from the prod snapshot (e.g. `[["loadBalancer"]]`).
+                          items:
+                            items:
+                              type: string
+                            type: array
+                          type: array
+                      required:
+                      - gvr
+                      type: object
+                    type: array
+                type: object
+              sandbox:
+                default:
+                  apiserverImage: registry.k8s.io/kube-apiserver:v1.33.0
+                  kineImage: rancher/kine:v0.13.6
+                description: Container images used for the disposable scratch control plane.
+                properties:
+                  apiserverImage:
+                    default: registry.k8s.io/kube-apiserver:v1.33.0
+                    description: Disposable `kube-apiserver` image.
+                    type: string
+                  kineImage:
+                    default: rancher/kine:v0.13.6
+                    description: Lightweight `kine` SQLite-backed etcd shim image.
+                    type: string
+                type: object
+              scheduleIntervalSeconds:
+                default: 300
+                description: Interval between periodic assays once converged.
+                format: uint64
+                minimum: 0.0
+                type: integer
+              statusStrip:
+                default: []
+                description: Rules for stripping controller-owned `.status` from oracle seeds.
+                items:
+                  description: Rule defining how controller-owned `.status` is stripped from oracle seeds.
+                  properties:
+                    field:
+                      description: Field name inside each array element (e.g. `"controllerName"`).
+                      nullable: true
+                      type: string
+                    gvr:
+                      description: Target Group-Version-Resource whose `.status` is stripped.
+                      properties:
+                        group:
+                          default: ''
+                          description: API group (empty string `""` for the core `v1` group).
+                          type: string
+                        resource:
+                          description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                          type: string
+                        version:
+                          description: API version (for example `"v1"` or `"v1alpha1"`).
+                          type: string
+                      required:
+                      - resource
+                      - version
+                      type: object
+                    kind:
+                      default: WholeStatus
+                      description: Strip strategy (`WholeStatus` or `SharedSliceByField`).
+                      enum:
+                      - WholeStatus
+                      - SharedSliceByField
+                      type: string
+                    slicePath:
+                      description: Path segments from object root to the slice (e.g. `["status", "parents"]`).
+                      items:
+                        type: string
+                      type: array
+                    value:
+                      description: Expected field string value owned by the target controller.
+                      nullable: true
+                      type: string
+                  required:
+                  - gvr
+                  type: object
+                type: array
+              targetRef:
+                description: Controller workload to assay.
+                properties:
+                  apiVersion:
+                    default: apps/v1
+                    description: Target `apiVersion` (defaults to `"apps/v1"`).
+                    type: string
+                  kind:
+                    default: Deployment
+                    description: Target `kind` (defaults to `"Deployment"`).
+                    type: string
+                  name:
+                    description: Target workload `metadata.name`.
+                    type: string
+                  namespace:
+                    description: Target workload namespace; defaults to the `Cupel` object's namespace.
+                    nullable: true
+                    type: string
+                required:
+                - name
+                type: object
+            required:
+            - targetRef
+            type: object
+          status:
+            description: Observed status of a [`Cupel`].
+            nullable: true
+            properties:
+              activeAssay:
+                description: Durable state for an active scratch sandbox assay.
+                nullable: true
+                properties:
+                  assayId:
+                    description: Deterministic identifier for the running assay.
+                    type: string
+                  confirmedFieldManagers:
+                    description: Confirmed field manager names active when computing `snapshot_digest`.
+                    items:
+                      type: string
+                    type: array
+                  runSeq:
+                    default: 0
+                    description: Monotonic `assayRunCounter` value allocated when starting this assay.
+                    format: uint64
+                    minimum: 0.0
+                    type: integer
+                  sandboxNamespace:
+                    description: Isolated namespace hosting the scratch `kube-apiserver` and shadow Pod.
+                    type: string
+                  snapshotDigest:
+                    default: ''
+                    description: Deterministic digest of the sanitized oracle seed used to start this assay.
+                    type: string
+                  startedGeneration:
+                    description: '`Cupel.metadata.generation` when this assay started.'
+                    format: int64
+                    type: integer
+                  targetGeneration:
+                    default: 0
+                    description: Target controller Deployment `metadata.generation` when this assay started.
+                    format: int64
+                    type: integer
+                  targetUid:
+                    description: Target controller Deployment UID captured when this assay started.
+                    type: string
+                required:
+                - assayId
+                - sandboxNamespace
+                - startedGeneration
+                type: object
+              activeTargetLock:
+                description: Durable reference to the workload holding an active fence or circuit-breaker latch.
+                nullable: true
+                properties:
+                  pauseAnnotation:
+                    description: Pause annotation key applied to the locked workload.
+                    type: string
+                  targetNamespace:
+                    description: Namespace of the fenced or circuit-broken target workload.
+                    type: string
+                  targetRef:
+                    description: Workload reference recorded when acquiring the lock.
+                    properties:
+                      apiVersion:
+                        default: apps/v1
+                        description: Target `apiVersion` (defaults to `"apps/v1"`).
+                        type: string
+                      kind:
+                        default: Deployment
+                        description: Target `kind` (defaults to `"Deployment"`).
+                        type: string
+                      name:
+                        description: Target workload `metadata.name`.
+                        type: string
+                      namespace:
+                        description: Target workload namespace; defaults to the `Cupel` object's namespace.
+                        nullable: true
+                        type: string
+                    required:
+                    - name
+                    type: object
+                required:
+                - pauseAnnotation
+                - targetNamespace
+                - targetRef
+                type: object
+              assayRunCounter:
+                default: 0
+                description: |-
+                  Monotonically incremented run counter ensuring unique scratch sandbox
+                  namespaces across periodic re-assays.
+                format: uint64
+                minimum: 0.0
+                type: integer
+              conditions:
+                description: Standard condition entries.
+                items:
+                  description: Condition contains details for one aspect of the current state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: lastTransitionTime is the last time the condition transitioned from one status to another. This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human readable message indicating details about the transition. This may be an empty string.
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration represents the .metadata.generation that the condition was set based upon. For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: reason contains a programmatic identifier indicating the reason for the condition's last transition. Producers of specific condition types may define expected values and meanings for this field, and whether the values are considered a guaranteed API. The value should be a CamelCase string. This field may not be empty.
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              discoveryHasUnversionedCrd:
+                description: |-
+                  True when the latest discovery pass encountered custom resource RBAC rules
+                  without `served_versions` or explicit GVR versions.
+                type: boolean
+              discoveryHasWildcardRbac:
+                description: True when the latest discovery pass skipped wildcard (`*`) RBAC rules.
+                type: boolean
+              lastAssay:
+                description: Result of the most recently finished assay.
+                nullable: true
+                properties:
+                  assayId:
+                    description: Identifier of the completed assay.
+                    type: string
+                  divergenceCountsByKind:
+                    additionalProperties:
+                      format: uint
+                      minimum: 0.0
+                      type: integer
+                    description: Breakdown of detected divergences grouped by [`DivergenceKind`].
+                    type: object
+                  divergences:
+                    description: Sample of per-resource mismatches discovered during diffing (capped at [`MAX_REPORTED_DIVERGENCES`]).
+                    items:
+                      description: Concrete divergence entry reported in [`AssaySummary`].
+                      properties:
+                        detail:
+                          description: Human-readable diagnostic summary.
+                          type: string
+                        key:
+                          description: Divergent object key.
+                          properties:
+                            gvr:
+                              description: Group-Version-Resource of the object.
+                              properties:
+                                group:
+                                  default: ''
+                                  description: API group (empty string `""` for the core `v1` group).
+                                  type: string
+                                resource:
+                                  description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                                  type: string
+                                version:
+                                  description: API version (for example `"v1"` or `"v1alpha1"`).
+                                  type: string
+                              required:
+                              - resource
+                              - version
+                              type: object
+                            name:
+                              description: Object `metadata.name`.
+                              type: string
+                            namespace:
+                              description: Object namespace, or `None` for cluster-scoped objects.
+                              nullable: true
+                              type: string
+                          required:
+                          - gvr
+                          - name
+                          type: object
+                        kind:
+                          description: Classification of the mismatch.
+                          enum:
+                          - MissingInShadow
+                          - UnexpectedInShadow
+                          - SpecMismatch
+                          - StatusMismatch
+                          type: string
+                        mismatchedStatusRules:
+                          description: Specific [`StatusStripRule`]s whose slices diverged (for `StatusMismatch`).
+                          items:
+                            description: Rule defining how controller-owned `.status` is stripped from oracle seeds.
+                            properties:
+                              field:
+                                description: Field name inside each array element (e.g. `"controllerName"`).
+                                nullable: true
+                                type: string
+                              gvr:
+                                description: Target Group-Version-Resource whose `.status` is stripped.
+                                properties:
+                                  group:
+                                    default: ''
+                                    description: API group (empty string `""` for the core `v1` group).
+                                    type: string
+                                  resource:
+                                    description: Plural resource name (for example `"services"` or `"tcproutes"`).
+                                    type: string
+                                  version:
+                                    description: API version (for example `"v1"` or `"v1alpha1"`).
+                                    type: string
+                                required:
+                                - resource
+                                - version
+                                type: object
+                              kind:
+                                default: WholeStatus
+                                description: Strip strategy (`WholeStatus` or `SharedSliceByField`).
+                                enum:
+                                - WholeStatus
+                                - SharedSliceByField
+                                type: string
+                              slicePath:
+                                description: Path segments from object root to the slice (e.g. `["status", "parents"]`).
+                                items:
+                                  type: string
+                                type: array
+                              value:
+                                description: Expected field string value owned by the target controller.
+                                nullable: true
+                                type: string
+                            required:
+                            - gvr
+                            type: object
+                          type: array
+                      required:
+                      - detail
+                      - key
+                      - kind
+                      type: object
+                    type: array
+                  driftClass:
+                    description: Classification of detected reconciliation drift.
+                    enum:
+                    - InMemoryOrMissedEventDrift
+                    - StaleStateOrOrphanedChildren
+                    - WriteWarOrHotLoop
+                    nullable: true
+                    type: string
+                  generation:
+                    description: '`Cupel.metadata.generation` evaluated.'
+                    format: int64
+                    type: integer
+                  message:
+                    description: Optional human-readable summary.
+                    nullable: true
+                    type: string
+                  recommendedAction:
+                    description: Remediation strategy recommended or executed for a [`Cupel`].
+                    enum:
+                    - None
+                    - BounceController
+                    - FenceScrubRestart
+                    - CircuitBreak
+                    nullable: true
+                    type: string
+                  totalDivergences:
+                    default: 0
+                    description: Total count of detected divergences before status truncation.
+                    format: uint
+                    minimum: 0.0
+                    type: integer
+                  truncatedDivergences:
+                    default: 0
+                    description: Number of divergences omitted from `divergences` due to status size capping.
+                    format: uint
+                    minimum: 0.0
+                    type: integer
+                  verdict:
+                    description: Overall assay verdict.
+                    enum:
+                    - Pass
+                    - Diverged
+                    - Oscillating
+                    - ShadowTimedOut
+                    - SandboxFailed
+                    - Inconclusive
+                    type: string
+                required:
+                - assayId
+                - generation
+                - verdict
+                type: object
+              lastRemediationAssayId:
+                description: |-
+                  Durable receipt identifying the remediation assay ID whose attempt count
+                  and quiet-window start were checkpointed prior to unfencing.
+                nullable: true
+                type: string
+              lastRemediationAtSecs:
+                description: |-
+                  Epoch timestamp (seconds) when the most recent bounce/unfence landed
+                  (refreshed on first observed complete rollout before starting quiet wait).
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              lastRemediationOutcome:
+                description: |-
+                  Durable outcome recorded alongside [`CupelStatus::last_remediation_assay_id`]
+                  before releasing a target fence so interrupted aborts never resume abandoned
+                  scrub actions on retry.
+                enum:
+                - Completed
+                - Aborted
+                nullable: true
+                type: string
+              nextAssayAtSecs:
+                description: Epoch timestamp (seconds) when the next periodic re-assay is due.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              observedFieldManagers:
+                description: |-
+                  Confirmed `metadata.managedFields[].manager` names observed from the
+                  shadow operator inside the scratch sandbox for the current assay state.
+                items:
+                  type: string
+                type: array
+              observedGeneration:
+                description: Most recent `metadata.generation` processed by `cupeler`.
+                format: int64
+                nullable: true
+                type: integer
+              observedManagersTargetGeneration:
+                description: Target workload `metadata.generation` associated with `observed_field_managers`.
+                format: int64
+                nullable: true
+                type: integer
+              observedManagersTargetUid:
+                description: Target workload `metadata.uid` associated with `observed_field_managers`.
+                nullable: true
+                type: string
+              pendingBounce:
+                description: Durable write-ahead intent for an in-flight `BounceTargetPods` remediation.
+                nullable: true
+                properties:
+                  assayId:
+                    description: Assay identifier stamped onto `cupeler.org/restarted-generation`.
+                    type: string
+                  attemptNumber:
+                    description: Attempt count to record once the bounce token is applied (`attempts_for_gen + 1`).
+                    format: uint32
+                    minimum: 0.0
+                    type: integer
+                  generation:
+                    description: '`Cupel` `metadata.generation` that authorized this bounce.'
+                    format: int64
+                    type: integer
+                  targetGeneration:
+                    description: Expected target `Deployment` `metadata.generation` prior to the bounce write.
+                    format: int64
+                    type: integer
+                  targetUid:
+                    description: Expected target `Deployment` `metadata.uid` prior to the bounce write.
+                    type: string
+                required:
+                - assayId
+                - attemptNumber
+                - generation
+                - targetGeneration
+                - targetUid
+                type: object
+              phase:
+                default: Pending
+                description: Current controller lifecycle phase.
+                enum:
+                - Pending
+                - WaitingProdQuiescent
+                - RunningShadow
+                - Converged
+                - Diverged
+                - Oscillating
+                - Remediating
+                - CircuitBroken
+                - Inconclusive
+                type: string
+              remediationAttempts:
+                default: 0
+                description: Consecutive divergence remediation attempts for `remediation_generation`.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              remediationGeneration:
+                description: '`metadata.generation` associated with `remediation_attempts`.'
+                format: int64
+                nullable: true
+                type: integer
+              rolloutWaitStartedAtSecs:
+                description: |-
+                  Epoch timestamp (seconds) when the current `WaitingTargetRollout` wait
+                  began, used to bound unavailable/stalled target rollouts by
+                  `spec.maxSettleTimeoutSeconds`.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              snapshotInvalidationCount:
+                default: 0
+                description: Consecutive times an active sandbox was invalidated due to seed input changes.
+                format: uint32
+                minimum: 0.0
+                type: integer
+            type: object
+        required:
+        - spec
+        title: Cupel
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
