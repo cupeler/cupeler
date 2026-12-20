@@ -4038,6 +4038,18 @@ fn first_fence_on_zero_replica_deployment_advances_generation_and_restores_zero(
             serde_json::from_str(plan_raw).expect("plan decode");
         assert_eq!(plan.target_generation, Some(2));
     }
+    // Seed a learned (non-explicit) field manager pinned to the post-fence generation
+    // so Pass 4/5 verify preservation across drain -> scrub -> mark_scrub_completed -> unfence.
+    {
+        let mut st = state.lock().expect("lock");
+        let cupel = st
+            .cupels
+            .get_mut(&("apps".into(), "demo".into()))
+            .expect("cupel");
+        cupel["status"]["observedFieldManagers"] = json!(["learned-op"]);
+        cupel["status"]["observedManagersTargetUid"] = json!("uid-dep-1");
+        cupel["status"]["observedManagersTargetGeneration"] = json!(2);
+    }
     // Pass 4: before Deployment controller observes gen=2, drive_active_fence waits for drain.
     assert_eq!(
         reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("wait drain"),
@@ -4067,6 +4079,28 @@ fn first_fence_on_zero_replica_deployment_advances_generation_and_restores_zero(
         dep.pointer("/metadata/annotations")
             .and_then(|a| a.get(FENCED_BY_ANNOTATION))
             .is_none()
+    );
+    let post_unfence_gen = dep
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+        .expect("post-unfence generation");
+    // gen 1 -> 2 (apply_target_fence) -> 3 (mark_target_scrub_completed) -> 4 (unfence_and_restart_target)
+    assert_eq!(post_unfence_gen, 4);
+    let cupel_status = &st.cupels[&("apps".into(), "demo".into())]["status"];
+    assert_eq!(
+        cupel_status
+            .get("observedFieldManagers")
+            .and_then(Value::as_array)
+            .map(|arr| { arr.iter().filter_map(Value::as_str).collect::<Vec<&str>>() }),
+        Some(vec!["learned-op"]),
+        "observedFieldManagers must survive fence -> scrub -> mark_scrub_completed -> unfence"
+    );
+    assert_eq!(
+        cupel_status
+            .get("observedManagersTargetGeneration")
+            .and_then(Value::as_i64),
+        Some(post_unfence_gen),
+        "observedManagersTargetGeneration must track post-unfence Deployment generation"
     );
 }
 
@@ -4374,4 +4408,307 @@ fn discovery_evicts_vanished_group_version_resource_meta() {
             .contains_key(&services_key),
         "404 from /api/v1 must evict cached core v1 entries"
     );
+}
+
+#[test]
+fn strip_object_status_whole_status_accepts_empty_and_defaulted_status_responses() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let response_overrides: Arc<Mutex<BTreeMap<String, Value>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["spec"]["replicas"] = json!(0);
+        dep["metadata"]["annotations"] = json!({
+            FENCED_BY_ANNOTATION: "apps/demo",
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+        });
+        // Register widgets WITH a /status subresource.
+        st.group_resources.insert(
+            "/apis/example.org/v1".into(),
+            (
+                StatusCode::OK,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "example.org/v1",
+                    "resources": [
+                        {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+                        {"name": "widgets/status", "namespaced": true, "kind": "Widget", "verbs": ["get", "update", "patch"]}
+                    ]
+                }),
+            ),
+        );
+        for (name, status_val) in [
+            ("w-empty-obj", json!({})),
+            ("w-null", Value::Null),
+            ("w-zero-nested", json!({"loadBalancer": {}})),
+            ("w-ret-lb", json!({"phase": "Ready"})),
+            ("w-ret-empty", json!({"phase": "Ready"})),
+            ("w-ret-null", json!({"phase": "Ready"})),
+            ("w-ret-default", json!({"phase": "Ready"})),
+            ("w-ret-same", json!({"phase": "Ready"})),
+        ] {
+            st.widgets.insert(
+                ("apps".into(), name.into()),
+                json!({
+                    "apiVersion": "example.org/v1",
+                    "kind": "Widget",
+                    "metadata": {"name": name, "namespace": "apps", "uid": format!("{name}-uid"), "resourceVersion": "5"},
+                    "spec": {"size": 1},
+                    "status": status_val
+                }),
+            );
+        }
+        let mut ov = response_overrides.lock().expect("lock");
+        ov.insert("w-ret-lb".into(), json!({"loadBalancer": {}}));
+        ov.insert("w-ret-empty".into(), json!({}));
+        ov.insert("w-ret-null".into(), Value::Null);
+        ov.insert("w-ret-default".into(), json!({"phase": "Default"}));
+        ov.insert("w-ret-same".into(), json!({"phase": "Ready"}));
+    }
+
+    let svc = {
+        let st_arc = Arc::clone(&state);
+        let ov_arc = Arc::clone(&response_overrides);
+        service_fn(move |req: Request<Body>| {
+            let st_arc = Arc::clone(&st_arc);
+            let ov_arc = Arc::clone(&ov_arc);
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().map(str::to_string);
+                let body_bytes = req.into_body().collect().await.expect("collect").to_bytes();
+                let mut st = st_arc.lock().expect("lock");
+                st.requests.push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query: query.clone(),
+                    impersonate_user: None,
+                    impersonate_groups: Vec::new(),
+                });
+                if method == "PUT"
+                    && let Some(rest) =
+                        path.strip_prefix("/apis/example.org/v1/namespaces/apps/widgets/")
+                    && let Some(name) = rest.strip_suffix("/status")
+                {
+                    let ov = ov_arc.lock().expect("lock");
+                    if let Some(returned_status) = ov.get(name) {
+                        let mut obj = st.widgets[&("apps".into(), name.into())].clone();
+                        obj["status"] = returned_status.clone();
+                        return Ok::<_, std::convert::Infallible>(json_response(
+                            StatusCode::OK,
+                            &obj,
+                        ));
+                    }
+                }
+                let (code, val) =
+                    route_cluster(&mut st, &method, &path, query.as_deref(), &body_bytes);
+                Ok::<_, std::convert::Infallible>(json_response(code, &val))
+            }
+        })
+    };
+    let client = {
+        let _guard = rt.handle().enter();
+        kube::Client::new(svc, "apps")
+    };
+    let mut port = KubeClusterPort::new(
+        client,
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let guard = ScrubTargetGuard {
+        expected: TargetExpectedRevision::new("uid-dep-1", 2),
+        fenced_by: "apps/demo".into(),
+        assay_id: Some("assay-1".into()),
+    };
+    let gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let rule = StatusStripRule::whole_status(gvr.clone());
+
+    // Pre-write recursively empty `.status` values return Ok(()) without any PUT/PATCH
+    // (even when preconditions.resource_version does not match!).
+    for name in ["w-empty-obj", "w-null", "w-zero-nested"] {
+        let key = ObjectKey::namespaced(gvr.clone(), "apps", name);
+        let stale_pre = ObjectPreconditions {
+            uid: Some(format!("{name}-uid")),
+            resource_version: Some("999".into()),
+        };
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &key,
+            std::slice::from_ref(&rule),
+            &stale_pre,
+        )
+        .expect("recursively empty status must be a no-op");
+    }
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .all(|r| r.method != "PUT" && r.method != "PATCH"),
+        "pre-write recursively empty status must not issue PUT or PATCH"
+    );
+
+    // Post-write `/status` returning Go zero-value sub-struct, empty object, null, or an
+    // OpenAPI default different from the original status must succeed.
+    for name in ["w-ret-lb", "w-ret-empty", "w-ret-null", "w-ret-default"] {
+        let key = ObjectKey::namespaced(gvr.clone(), "apps", name);
+        let pre = ObjectPreconditions {
+            uid: Some(format!("{name}-uid")),
+            resource_version: Some("5".into()),
+        };
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &key,
+            std::slice::from_ref(&rule),
+            &pre,
+        )
+        .unwrap_or_else(|err| panic!("{name} must succeed, got {err:?}"));
+    }
+
+    // Post-write `/status` echoing the identical non-empty status must still fail with
+    // Conflict and invalidate cached resource_meta.
+    let same_key = ObjectKey::namespaced(gvr, "apps", "w-ret-same");
+    let same_pre = ObjectPreconditions {
+        uid: Some("w-ret-same-uid".into()),
+        resource_version: Some("5".into()),
+    };
+    let err = port
+        .strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &same_key,
+            std::slice::from_ref(&rule),
+            &same_pre,
+        )
+        .expect_err("identical non-empty /status response must fail with Conflict");
+    assert!(matches!(err, PortError::Conflict(_)), "got {err:?}");
+    let meta_key = ("example.org".into(), "v1".into(), "widgets".into());
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&meta_key),
+        "resource_meta must be invalidated when /status echoes identical non-empty status"
+    );
+}
+
+#[test]
+fn drive_active_fence_resume_after_scrub_completed_preserves_managers_and_rejects_rollout() {
+    use cupeler_sandbox::backend::InMemorySandboxBackend;
+
+    for (target_gen, expected_managers, expected_target_gen) in [
+        // Crash after apply_target_fence (1 -> 2) AND mark_target_scrub_completed (2 -> 3)
+        // before Cupel status updated from pre-fence gen 1: preserved and bumped to post-unfence gen 4.
+        (3i64, Some(vec!["demo-op"]), Some(4i64)),
+        // Unrelated external rollout (gen 4 after scrub_completed) must drop observedFieldManagers.
+        (4i64, None, None),
+    ] {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let state = Arc::new(Mutex::new(MockClusterState::new()));
+        {
+            let mut st = state.lock().expect("lock");
+            seed_demo_deployment(&mut st);
+            seed_demo_rbac(&mut st);
+            let dep = st
+                .deployments
+                .get_mut(&("apps".into(), "demo-op".into()))
+                .expect("dep");
+            dep["metadata"]["uid"] = json!("uid-dep-1");
+            dep["metadata"]["generation"] = json!(target_gen);
+            dep["spec"]["replicas"] = json!(0);
+            dep["status"] = json!({
+                "observedGeneration": target_gen,
+                "replicas": 0,
+                "updatedReplicas": 0,
+                "availableReplicas": 0,
+                "terminatingReplicas": 0
+            });
+            dep["metadata"]["annotations"] = json!({
+                FENCED_BY_ANNOTATION: "apps/demo",
+                crate::port::PRE_FENCE_REPLICAS_ANNOTATION: "1",
+                "cupeler.org/paused": "true",
+                FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":true,"generation":1,"fencedAtSecs":1000,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+            });
+            let spec: CupelSpec = serde_json::from_value(json!({
+                "targetRef": target_ref(),
+                "mode": AssayMode::Remediate,
+                "prodQuietPeriodSeconds": 10,
+                "oracleQuietPeriodSeconds": 10,
+                "maxSettleTimeoutSeconds": 180,
+                "discovery": { "fieldManagers": ["demo-op"] }
+            }))
+            .expect("spec");
+            let mut cupel = Cupel::new("demo", spec);
+            cupel.metadata = ObjectMeta {
+                name: Some("demo".into()),
+                namespace: Some("apps".into()),
+                uid: Some("cupel-uid-1".into()),
+                generation: Some(1),
+                resource_version: Some("1".into()),
+                finalizers: Some(vec!["cupeler.org/finalizer".into()]),
+                ..Default::default()
+            };
+            cupel.status = Some(cupeler_types::CupelStatus {
+                phase: cupeler_types::CupelPhase::Remediating,
+                observed_field_managers: vec!["demo-op".into()],
+                observed_managers_target_uid: Some("uid-dep-1".into()),
+                observed_managers_target_generation: Some(1),
+                ..Default::default()
+            });
+            st.cupels.insert(
+                ("apps".into(), "demo".into()),
+                serde_json::to_value(&cupel).expect("cupel json"),
+            );
+        }
+        let now = Arc::new(AtomicU64::new(1_010));
+        let clock: ClockFn = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let mut port = KubeClusterPort::with_clock(
+            make_client(Arc::clone(&state), rt.handle()),
+            rt.handle().clone(),
+            KubeClusterPortConfig::default(),
+            clock,
+        );
+        let mut sandboxes = InMemorySandboxBackend::default();
+        reconcile_cupel("apps", "demo", &mut port, &mut sandboxes).expect("resume");
+        let st = state.lock().expect("lock");
+        let cupel_status = &st.cupels[&("apps".into(), "demo".into())]["status"];
+        let got_mgrs = cupel_status
+            .get("observedFieldManagers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<&str>>())
+            .filter(|v| !v.is_empty());
+        assert_eq!(got_mgrs, expected_managers, "target_gen={target_gen}");
+        assert_eq!(
+            cupel_status
+                .get("observedManagersTargetGeneration")
+                .and_then(Value::as_i64),
+            expected_target_gen,
+            "target_gen={target_gen}"
+        );
+    }
 }

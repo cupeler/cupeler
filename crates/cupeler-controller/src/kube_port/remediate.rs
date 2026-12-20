@@ -3,7 +3,7 @@
 //! and object UID/`resourceVersion` preconditions for [`KubeClusterPort`].
 
 use cupeler_core::sanitize::apply_status_strip_rule;
-use cupeler_types::{GvrSelector, ObjectKey, StatusStripRule, TargetRef};
+use cupeler_types::{GvrSelector, ObjectKey, StatusStripKind, StatusStripRule, TargetRef};
 use http::header::{HeaderName, HeaderValue};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::api::{Api, DeleteParams, GetParams, Patch, PatchParams, PostParams};
@@ -326,7 +326,10 @@ impl KubeClusterPort {
         let mut candidate = orig_val.clone();
         let mut changed = false;
         for rule in rules {
-            changed |= apply_status_strip_rule(&mut candidate, rule);
+            if rule_needs_strip(&orig_val, rule) {
+                changed = true;
+                apply_status_strip_rule(&mut candidate, rule);
+            }
         }
         if !changed {
             return Ok(());
@@ -361,11 +364,30 @@ impl KubeClusterPort {
             )
             .await?
         {
-            let mut returned_val: Value = serde_json::to_value(&updated)
+            let returned_val: Value = serde_json::to_value(&updated)
                 .map_err(|err| PortError::Invalid(err.to_string()))?;
             let mut still_dirty = false;
-            for rule in rules {
-                still_dirty |= apply_status_strip_rule(&mut returned_val, rule);
+            if subresource == Some("status") {
+                let mut check = returned_val.clone();
+                for rule in rules {
+                    match rule.kind {
+                        StatusStripKind::WholeStatus => {
+                            let returned_status = returned_val.get("status");
+                            let unchanged = returned_status == orig_val.get("status");
+                            if unchanged && !returned_status.is_none_or(is_recursively_empty_value)
+                            {
+                                still_dirty = true;
+                            }
+                        }
+                        StatusStripKind::SharedSliceByField => {
+                            still_dirty |= apply_status_strip_rule(&mut check, rule);
+                        }
+                    }
+                }
+            } else {
+                for rule in rules {
+                    still_dirty |= rule_needs_strip(&returned_val, rule);
+                }
             }
             if still_dirty {
                 self.invalidate_resource_meta(&key.gvr);
@@ -375,5 +397,23 @@ impl KubeClusterPort {
             }
         }
         Ok(())
+    }
+}
+
+fn is_recursively_empty_value(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::Object(m) => m.values().all(is_recursively_empty_value),
+        _ => false,
+    }
+}
+
+fn rule_needs_strip(obj: &Value, rule: &StatusStripRule) -> bool {
+    match rule.kind {
+        StatusStripKind::WholeStatus => !obj.get("status").is_none_or(is_recursively_empty_value),
+        StatusStripKind::SharedSliceByField => {
+            let mut cloned = obj.clone();
+            apply_status_strip_rule(&mut cloned, rule)
+        }
     }
 }

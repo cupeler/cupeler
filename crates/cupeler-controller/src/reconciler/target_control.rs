@@ -806,7 +806,36 @@ pub(super) fn drive_active_fence(
         .get(FENCE_PLAN_ANNOTATION)
         .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok());
 
-    let carried_fence_managers = carry_managers_before_mutation(ctx, target_st, true);
+    let mut carried_fence_managers =
+        carry_managers_before_mutation(ctx, target_st, true).or_else(|| {
+            // After mark_target_scrub_completed bumps metadata.generation from
+            // plan.target_generation to plan.target_generation + 1, a crash
+            // before persist_remediation_receipt can leave Cupel status pinned
+            // at the pre-fence generation (target_generation - 1).
+            let plan = parsed_plan.as_ref()?;
+            if !plan.scrub_completed || ctx.target_changed || ctx.prev_observed_managers.is_empty()
+            {
+                return None;
+            }
+            let expected_uid = plan.target_uid.as_deref()?;
+            let expected_gen = plan.target_generation?;
+            let prev_uid = ctx.prev_observed_managers_target_uid.as_deref()?;
+            let prev_gen = ctx.prev_observed_managers_target_gen?;
+            if target_st.uid == expected_uid
+                && target_st.generation == expected_gen.saturating_add(1)
+                && prev_uid == expected_uid
+                && prev_gen >= expected_gen.saturating_sub(1)
+                && prev_gen <= expected_gen
+            {
+                Some((
+                    ctx.prev_observed_managers.clone(),
+                    target_st.uid.clone(),
+                    target_st.generation,
+                ))
+            } else {
+                None
+            }
+        });
 
     let plan_obsolete = ctx.cupel.spec.mode != AssayMode::Remediate
         || parsed_plan
@@ -1031,6 +1060,8 @@ pub(super) fn drive_active_fence(
             &ctx.cupel.spec.target_ref,
             Some(&ctx.owner_tag),
         )?;
+        carried_fence_managers =
+            advance_managers_after_target_mutation(carried_fence_managers, ctx, cluster);
     }
 
     let (accounted_attempts, accounted_rem_at, next_rv) = persist_remediation_receipt(

@@ -10281,8 +10281,10 @@ fn sibling_breaker_and_fence_refund_provably_unapplied_pending_bounce_attempt() 
 
     // Subcase A: Cupel A pre-charged attempt 1 in `BouncingTarget` at (deploy-uid-1, gen 1)
     // and crashed before `bounce_target_pods` ran. Sibling B applied a pause-only circuit
-    // breaker (`allowScaleZero: false`, leaving `generation == 1`). Step 6 (`handle_circuit_breaker`)
-    // drops `pendingBounce` and MUST refund the provably unapplied attempt back to 0!
+    // breaker (`allowScaleZero: false`), which updates Deployment `metadata.annotations` and
+    // therefore increments `metadata.generation` to 2 (matching real kube-apiserver).
+    // Step 6 (`handle_circuit_breaker`) drops `pendingBounce` and conservatively keeps attempt 1
+    // reserved on the ambiguous same-UID generation advance.
     let mut cb_cluster = setup_cluster(AssayMode::Remediate);
     cb_cluster.now_secs = 1_000;
     reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("fin cb");
@@ -10323,8 +10325,8 @@ fn sibling_breaker_and_fence_refund_provably_unapplied_pending_bounce_attempt() 
         .expect("pause-only sibling breaker");
     assert_eq!(
         cb_cluster.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation,
-        1,
-        "pause-only breaker preserves Deployment generation"
+        2,
+        "pause-only breaker bumps Deployment generation via metadata.annotations mutation"
     );
     reconcile_cupel("minkgw-system", "cpl", &mut cb_cluster, &mut sb).expect("cb step 6");
     let st_cb = cb_cluster
@@ -10336,8 +10338,64 @@ fn sibling_breaker_and_fence_refund_provably_unapplied_pending_bounce_attempt() 
     assert_eq!(st_cb.phase, CupelPhase::CircuitBroken);
     assert!(st_cb.pending_bounce.is_none());
     assert_eq!(
-        st_cb.remediation_attempts, 0,
-        "pause-only sibling breaker at unchanged generation proves bounce never applied"
+        st_cb.remediation_attempts, 1,
+        "ambiguous same-UID generation advance conservatively keeps attempt reserved"
+    );
+
+    // Subcase A2: When the sibling breaker is already present at an unchanged generation
+    // matching `pendingBounce.targetGeneration`, Step 6 proves the bounce never applied
+    // and refunds the pre-charged attempt back to 0.
+    let mut cb_same_gen = setup_cluster(AssayMode::Remediate);
+    cb_same_gen.now_secs = 1_000;
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_same_gen, &mut sb).expect("fin cb2");
+    {
+        let w_st2 = cb_same_gen
+            .target_workload_status("minkgw-system", &target_ref)
+            .expect("w2");
+        cb_same_gen
+            .circuit_break_target(
+                "minkgw-system",
+                &target_ref,
+                &TargetExpectedRevision::from_status(&w_st2),
+                DEFAULT_PAUSE_ANNOTATION,
+                "minkgw-system/sibling",
+                1,
+                false,
+            )
+            .expect("sibling breaker");
+        let gen_after_cb =
+            cb_same_gen.workloads[&("minkgw-system".into(), "minkgw-controller".into())].generation;
+        let cpl = cb_same_gen
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            assay_run_counter: 1,
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            pending_bounce: Some(cupeler_types::PendingBounceStatus {
+                assay_id: "unapplied-r1-same-gen".into(),
+                generation: 1,
+                target_uid: "deploy-uid-1".into(),
+                target_generation: gen_after_cb,
+                attempt_number: 1,
+            }),
+            ..Default::default()
+        });
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut cb_same_gen, &mut sb).expect("cb2 step 6");
+    let st_cb2 = cb_same_gen
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_cb2.phase, CupelPhase::CircuitBroken);
+    assert!(st_cb2.pending_bounce.is_none());
+    assert_eq!(
+        st_cb2.remediation_attempts, 0,
+        "sibling breaker at unchanged generation proves bounce never applied"
     );
 
     // Subcase B: Cupel A pre-charged attempt 1 on `deploy-uid-1` (gen 1) and crashed before

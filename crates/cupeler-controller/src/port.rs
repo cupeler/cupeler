@@ -1189,8 +1189,16 @@ impl ClusterPort for InMemoryCluster {
                 target_generation: None,
             });
         plan.scrub_completed = true;
+        let mut changed = false;
         if let Ok(encoded) = serde_json::to_string(&plan) {
-            w.annotations.insert(FENCE_PLAN_ANNOTATION.into(), encoded);
+            changed |= w
+                .annotations
+                .insert(FENCE_PLAN_ANNOTATION.into(), encoded.clone())
+                .as_deref()
+                != Some(encoded.as_str());
+        }
+        if changed {
+            w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
     }
@@ -1204,14 +1212,16 @@ impl ClusterPort for InMemoryCluster {
         restart_token: &str,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
+        let mut anns_changed = false;
         if let Some(expected_owner) = fenced_by {
             if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(expected_owner) {
                 return Ok(());
             }
-            w.annotations.remove(FENCED_BY_ANNOTATION);
+            anns_changed |= w.annotations.remove(FENCED_BY_ANNOTATION).is_some();
         }
-        w.annotations.remove(pause_annotation);
-        w.annotations.remove(FENCE_PLAN_ANNOTATION);
+        anns_changed |= w.annotations.remove(pause_annotation).is_some();
+        anns_changed |= w.annotations.remove(FENCE_PLAN_ANNOTATION).is_some();
+        anns_changed |= w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION);
         let replicas_changed = restore_pre_fence_replicas(w);
         w.fence_drain_pending = false;
         w.terminating_replicas = None;
@@ -1222,7 +1232,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
             template_changed = prev.as_deref() != Some(restart_token);
         }
-        if replicas_changed || template_changed {
+        if replicas_changed || anns_changed || template_changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
@@ -1259,23 +1269,42 @@ impl ClusterPort for InMemoryCluster {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
         ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, Some(owner), true)?;
+        let mut changed = false;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+            changed = true;
         }
-        w.annotations
-            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into());
-        w.annotations
-            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into());
-        w.annotations
-            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), generation.to_string());
-        w.annotations.insert(pause_annotation.into(), "true".into());
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into())
+            .as_deref()
+            != Some("true");
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into())
+            .as_deref()
+            != Some(owner);
+        let gen_str = generation.to_string();
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), gen_str.clone())
+            .as_deref()
+            != Some(gen_str.as_str());
+        changed |= w
+            .annotations
+            .insert(pause_annotation.into(), "true".into())
+            .as_deref()
+            != Some("true");
         if allow_scale_zero {
             if w.replicas != 0 {
                 w.replicas = 0;
-                w.generation = w.generation.max(1).saturating_add(1);
+                changed = true;
             }
             w.surge_replicas = 0;
+        }
+        if changed {
+            w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
     }
@@ -1296,10 +1325,15 @@ impl ClusterPort for InMemoryCluster {
         {
             return Ok(());
         }
-        w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
-        w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
-        w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
-        w.annotations.remove(pause_annotation);
+        let mut anns_changed = false;
+        anns_changed |= w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION).is_some();
+        anns_changed |= w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION).is_some();
+        anns_changed |= w
+            .annotations
+            .remove(CIRCUIT_BROKEN_GEN_ANNOTATION)
+            .is_some();
+        anns_changed |= w.annotations.remove(pause_annotation).is_some();
+        anns_changed |= w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION);
         let replicas_changed = restore_pre_fence_replicas(w);
         let mut template_changed = false;
         if w.replicas > 0 {
@@ -1308,7 +1342,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
             template_changed = prev.as_deref() != Some(restart_token);
         }
-        if replicas_changed || template_changed {
+        if replicas_changed || anns_changed || template_changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
