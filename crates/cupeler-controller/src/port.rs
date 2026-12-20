@@ -731,6 +731,26 @@ fn restore_pre_fence_replicas(w: &mut TargetWorkloadState) -> bool {
     w.replicas != before
 }
 
+pub(crate) fn ensure_target_not_fenced_or_circuit_broken(
+    annotations: &BTreeMap<String, String>,
+    ns: &str,
+    target_name: &str,
+) -> Result<(), PortError> {
+    let has_fence = annotations.contains_key(FENCED_BY_ANNOTATION)
+        || annotations.contains_key(FENCE_PLAN_ANNOTATION);
+    let has_breaker = annotations
+        .get(CIRCUIT_BROKEN_ANNOTATION)
+        .map(String::as_str)
+        == Some("true")
+        || annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION);
+    if has_fence || has_breaker {
+        return Err(PortError::Conflict(format!(
+            "target {ns}/{target_name} is fenced or circuit-broken before bounce"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_target_control_ownership(
     annotations: &BTreeMap<String, String>,
     ns: &str,
@@ -1261,6 +1281,7 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
+        ensure_target_not_fenced_or_circuit_broken(&w.annotations, ns, &target_ref.name)?;
         let prev = w
             .template_annotations
             .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
@@ -1816,5 +1837,61 @@ mod tests {
             .snapshot_cluster(&fp, "minkgw-system")
             .expect("snapshot unseedable");
         assert!(!snap_unseedable.objects.contains_key(&target_ns_key));
+    }
+
+    #[test]
+    fn bounce_target_pods_rejects_fenced_and_circuit_broken_targets() {
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            namespace: Some("apps".into()),
+            name: "demo-op".into(),
+        };
+        let rev = TargetExpectedRevision::new("u1", 1);
+
+        for (label, ann_key, ann_val) in [
+            ("fenced-by", FENCED_BY_ANNOTATION, "apps/cupel-a"),
+            ("fence-plan", FENCE_PLAN_ANNOTATION, "{}"),
+            ("circuit-broken", CIRCUIT_BROKEN_ANNOTATION, "true"),
+            (
+                "circuit-broken-by",
+                CIRCUIT_BROKEN_BY_ANNOTATION,
+                "apps/cupel-a",
+            ),
+        ] {
+            let mut cluster = InMemoryCluster::default();
+            let mut annotations = BTreeMap::new();
+            annotations.insert(ann_key.into(), ann_val.into());
+            cluster.workloads.insert(
+                ("apps".into(), "demo-op".into()),
+                TargetWorkloadState {
+                    info: ControllerTargetInfo::default(),
+                    uid: "u1".into(),
+                    generation: 1,
+                    replicas: 1,
+                    fence_drain_pending: false,
+                    terminating_replicas: None,
+                    annotations,
+                    template_annotations: BTreeMap::new(),
+                    write_war_active: false,
+                    contested_key: None,
+                    rollout_pending: false,
+                    surge_replicas: 0,
+                    unavailable_replicas: 0,
+                },
+            );
+            let err = cluster
+                .bounce_target_pods("apps", &target_ref, &rev, "tok-blocked")
+                .expect_err(&format!("{label} target must reject bounce"));
+            assert!(
+                matches!(err, PortError::Conflict(_)),
+                "expected Conflict for {label}, got {err:?}"
+            );
+            assert_eq!(
+                cluster.workloads[&("apps".into(), "demo-op".into())].generation,
+                1,
+                "rejected bounce for {label} must not bump generation"
+            );
+        }
     }
 }

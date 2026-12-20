@@ -4694,6 +4694,7 @@ fn strip_object_status_whole_status_accepts_empty_and_defaulted_status_responses
                                 "properties": {
                                     "status": {
                                         "type": "object",
+                                        "default": {},
                                         "properties": {
                                             "phase": {"type": "string", "default": "Default"}
                                         }
@@ -5539,4 +5540,453 @@ fn reconcile_hot_loop_detected_at_actual_requeue_cadence_with_scan_latency() {
             json!("WaitingProdQuiescent")
         );
     }
+}
+
+#[test]
+fn crd_defaulting_matches_kubernetes_defaulting_semantics() {
+    // (a) status.properties.phase has default: "Default" WITHOUT default on status itself ->
+    // extract_crd_status_default must return None, and strip_object_status must still strip
+    // status: {"phase": "Default"} (not treat it as a clean server-defaulted status).
+    let crd_no_status_default = json!({
+        "spec": {
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "object",
+                                "properties": {
+                                    "phase": {"type": "string", "default": "Default"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    assert_eq!(
+        super::discovery::extract_crd_status_default(&crd_no_status_default, "v1"),
+        Some(("v1".into(), None))
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["metadata"]["uid"] = json!("uid-dep-1");
+        dep["metadata"]["generation"] = json!(2);
+        dep["spec"]["replicas"] = json!(0);
+        dep["status"] = json!({"observedGeneration": 2, "replicas": 0});
+        dep["metadata"]["annotations"] = json!({
+            FENCED_BY_ANNOTATION: "apps/demo",
+            crate::port::PRE_FENCE_REPLICAS_ANNOTATION: "1",
+            "cupeler.org/paused": "true",
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1000,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+        });
+        let mut crd_full = crd_no_status_default.clone();
+        crd_full["apiVersion"] = json!("apiextensions.k8s.io/v1");
+        crd_full["kind"] = json!("CustomResourceDefinition");
+        crd_full["metadata"] = json!({"name": "widgets.example.org"});
+        crd_full["spec"]["group"] = json!("example.org");
+        crd_full["spec"]["names"] =
+            json!({"kind": "Widget", "plural": "widgets", "singular": "widget"});
+        crd_full["spec"]["scope"] = json!("Namespaced");
+        st.crds.insert("widgets.example.org".into(), crd_full);
+        st.group_resources.insert(
+            "/apis/example.org/v1".into(),
+            (
+                StatusCode::OK,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "example.org/v1",
+                    "resources": [
+                        {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+                        {"name": "widgets/status", "namespaced": true, "kind": "Widget", "verbs": ["get", "update", "patch"]}
+                    ]
+                }),
+            ),
+        );
+        st.widgets.insert(
+            ("apps".into(), "w-strip".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-strip", "namespace": "apps", "uid": "w-strip-uid", "resourceVersion": "5"},
+                "spec": {"size": 1},
+                "status": {"phase": "Default"}
+            }),
+        );
+    }
+    let now = Arc::new(AtomicU64::new(1_010));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let mut port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+        clock,
+    );
+    let guard = ScrubTargetGuard {
+        expected: TargetExpectedRevision::new("uid-dep-1", 2),
+        fenced_by: "apps/demo".into(),
+        assay_id: Some("assay-1".into()),
+    };
+    let gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let rule = StatusStripRule::whole_status(gvr.clone());
+    let key = ObjectKey::namespaced(gvr.clone(), "apps", "w-strip");
+    let pre = ObjectPreconditions {
+        uid: Some("w-strip-uid".into()),
+        resource_version: Some("5".into()),
+    };
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &guard,
+        &key,
+        std::slice::from_ref(&rule),
+        &pre,
+    )
+    .expect("strip status must execute when status itself lacks default");
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.method == "PUT" && r.path.ends_with("/w-strip/status")),
+        "PUT /status must fire when enclosing status schema has no default"
+    );
+
+    // (b) status.default: {}, phase.default: "Pending", nested optional details (no details.default,
+    // details.properties.reason.default: "Init") -> materializes {"phase": "Pending"} WITHOUT
+    // synthesizing `details`, while also testing nullable/additionalProperties/array item defaults.
+    let crd_nested_optional = json!({
+        "spec": {
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "object",
+                                "default": {},
+                                "properties": {
+                                    "phase": {"type": "string", "default": "Pending"},
+                                    "details": {
+                                        "type": "object",
+                                        "properties": {
+                                            "reason": {"type": "string", "default": "Init"}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    assert_eq!(
+        super::discovery::extract_crd_status_default(&crd_nested_optional, "v1"),
+        Some(("v1".into(), Some(json!({"phase": "Pending"}))))
+    );
+
+    let crd_rich_defaults = json!({
+        "spec": {
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "object",
+                                "default": {
+                                    "note": null,
+                                    "optNote": null,
+                                    "items": [{}],
+                                    "extraMap": {"k": {}}
+                                },
+                                "properties": {
+                                    "note": {"type": "string", "default": "auto"},
+                                    "optNote": {"type": "string", "nullable": true, "default": "ignored"},
+                                    "items": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "kind": {"type": "string", "default": "leaf"}
+                                            }
+                                        }
+                                    },
+                                    "extraMap": {
+                                        "type": "object",
+                                        "additionalProperties": {
+                                            "type": "object",
+                                            "properties": {
+                                                "enabled": {"type": "boolean", "default": true}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    assert_eq!(
+        super::discovery::extract_crd_status_default(&crd_rich_defaults, "v1"),
+        Some((
+            "v1".into(),
+            Some(json!({
+                "note": "auto",
+                "optNote": null,
+                "items": [{"kind": "leaf"}],
+                "extraMap": {"k": {"enabled": true}}
+            }))
+        ))
+    );
+
+    // Confirm post-write/replay matches {"phase": "Pending"} cleanly without synthesizing `details`.
+    {
+        let mut st = state.lock().expect("lock");
+        let mut crd_full = crd_nested_optional.clone();
+        crd_full["apiVersion"] = json!("apiextensions.k8s.io/v1");
+        crd_full["kind"] = json!("CustomResourceDefinition");
+        crd_full["metadata"] = json!({"name": "widgets.example.org"});
+        crd_full["spec"]["group"] = json!("example.org");
+        crd_full["spec"]["names"] =
+            json!({"kind": "Widget", "plural": "widgets", "singular": "widget"});
+        crd_full["spec"]["scope"] = json!("Namespaced");
+        st.crds.insert("widgets.example.org".into(), crd_full);
+        st.widgets.insert(
+            ("apps".into(), "w-pending".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w-pending", "namespace": "apps", "uid": "w-pending-uid", "resourceVersion": "9"},
+                "spec": {"size": 1},
+                "status": {"phase": "Pending"}
+            }),
+        );
+        st.requests.clear();
+    }
+    port.invalidate_resource_meta(&gvr);
+    let pending_key = ObjectKey::namespaced(gvr, "apps", "w-pending");
+    let stale_pre = ObjectPreconditions {
+        uid: Some("w-pending-uid".into()),
+        resource_version: Some("1".into()),
+    };
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &guard,
+        &pending_key,
+        std::slice::from_ref(&rule),
+        &stale_pre,
+    )
+    .expect("replay against {\"phase\":\"Pending\"} default must no-op cleanly");
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .all(|r| r.method != "PUT" && r.method != "PATCH"),
+        "clean match against materialized default must skip PUT/PATCH"
+    );
+}
+
+#[test]
+fn observation_scope_protect_and_stale_windows_are_clamped() {
+    let huge_quiet = 10_000_000;
+    let protect = super::protect_secs_for_quiet_period(huge_quiet);
+    let stale = super::stale_secs_for_protect(protect);
+    assert_eq!(protect, 900);
+    assert_eq!(stale, 1_800);
+
+    let key = |s: &str| ("apps".into(), "op".into(), s.into());
+    let mut cache = super::ObservationHistoryCache::default();
+    let cap = 2;
+
+    // Admit a 1-sample resident and a waiting contender with huge protect_secs.
+    let e1 = cache
+        .get_or_admit_with_protect(key("slow-1"), 1_000, cap, huge_quiet)
+        .expect("slow-1 admitted");
+    e1.sample_count = 1;
+    let e2 = cache
+        .get_or_admit_with_protect(key("slow-2"), 1_000, cap, huge_quiet)
+        .expect("slow-2 admitted");
+    e2.sample_count = 1;
+    // Third scope enters waiting with huge_quiet (clamped to 900s).
+    assert!(
+        cache
+            .get_or_admit_with_protect(key("waiter"), 1_000, cap, huge_quiet)
+            .is_none()
+    );
+    assert_eq!(cache.waiting.len(), 1);
+
+    // At t = 1899 (899s elapsed), neither resident nor waiter has expired yet.
+    assert!(
+        cache
+            .get_or_admit_with_protect(key("probe-before"), 1_899, cap, 120)
+            .is_none()
+    );
+    assert!(cache.waiting.contains_key(&key("waiter")));
+
+    // At t = 1900 (900s elapsed), both the 1-sample resident and the waiter expire so
+    // a normal scope can claim the slot without being permanently pinned.
+    assert!(
+        cache
+            .get_or_admit_with_protect(key("normal"), 1_900, cap, 120)
+            .is_some(),
+        "1-sample resident must expire at clamped 900s bound"
+    );
+    assert!(
+        !cache.waiting.contains_key(&key("waiter")),
+        "waiting entry must expire at clamped 900s bound"
+    );
+}
+
+#[test]
+fn discovery_refreshes_crd_status_defaults_and_keys_unversioned_v1beta1_crd() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.crds.insert(
+            "gadgets.legacy.org".into(),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "gadgets.legacy.org"},
+                "spec": {
+                    "group": "legacy.org",
+                    "names": {"kind": "Gadget", "plural": "gadgets", "singular": "gadget"},
+                    "scope": "Namespaced",
+                    "versions": [{
+                        "name": "v1beta1",
+                        "served": true,
+                        "storage": true,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {
+                                    "status": {
+                                        "type": "object",
+                                        "default": {},
+                                        "properties": {
+                                            "phase": {"type": "string", "default": "OldDefault"}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let unversioned_gvr = GvrSelector::new("legacy.org", "", "gadgets");
+    let v1beta1_key = ("legacy.org".into(), "v1beta1".into(), "gadgets".into());
+    let wrong_v1_key = ("legacy.org".into(), "v1".into(), "gadgets".into());
+
+    // Initial lookup with empty version resolves from CRD spec.versions[*].name ("v1beta1").
+    let first = rt
+        .block_on(port.crd_whole_status_default(&unversioned_gvr))
+        .expect("fetch v1beta1 default");
+    assert_eq!(first, Some(json!({"phase": "OldDefault"})));
+    {
+        let guard = port.crd_status_defaults.lock().expect("lock");
+        assert!(
+            guard.contains_key(&v1beta1_key),
+            "unversioned v1beta1 CRD must cache under v1beta1"
+        );
+        assert!(
+            !guard.contains_key(&wrong_v1_key),
+            "unversioned v1beta1 CRD must not be mis-keyed under v1"
+        );
+    }
+
+    // Update CRD default in-place and invoke record_api_resource_list for legacy.org/v1beta1.
+    // record_api_resource_list must evict crd_status_defaults so the next lookup sees NewDefault.
+    {
+        let mut st = state.lock().expect("lock");
+        let crd = st.crds.get_mut("gadgets.legacy.org").expect("gadgets crd");
+        crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]
+            ["phase"]["default"] = json!("NewDefault");
+    }
+    let list: k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList =
+        serde_json::from_value(json!({
+            "kind": "APIResourceList",
+            "apiVersion": "v1",
+            "groupVersion": "legacy.org/v1beta1",
+            "resources": [
+                {"name": "gadgets", "namespaced": true, "kind": "Gadget", "verbs": ["get", "list"]}
+            ]
+        }))
+        .expect("api resource list");
+    port.record_api_resource_list(
+        "legacy.org",
+        "v1beta1",
+        &list,
+        &mut BTreeMap::new(),
+        &mut BTreeSet::new(),
+    );
+    assert!(
+        !port
+            .crd_status_defaults
+            .lock()
+            .expect("lock")
+            .contains_key(&v1beta1_key),
+        "record_api_resource_list must evict crd_status_defaults for (group, version)"
+    );
+    let refreshed = rt
+        .block_on(port.crd_whole_status_default(&unversioned_gvr))
+        .expect("refetch refreshed default");
+    assert_eq!(refreshed, Some(json!({"phase": "NewDefault"})));
+
+    // Empty-version invalidate_resource_meta must also evict the v1beta1 cache entry.
+    port.invalidate_resource_meta(&unversioned_gvr);
+    assert!(
+        !port
+            .crd_status_defaults
+            .lock()
+            .expect("lock")
+            .contains_key(&v1beta1_key),
+        "invalidate_resource_meta with empty version must evict v1beta1 cache entry"
+    );
 }

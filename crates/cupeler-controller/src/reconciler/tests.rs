@@ -1687,6 +1687,28 @@ fn persistent_spec_mismatch_bounds_retries_and_backs_off() {
     assert_eq!(crash_port.fence_count, 1);
     assert_eq!(crash_port.unfence_count, 1);
 
+    // First poll after recovery observes complete rollout for the first time ->
+    // starts full 30s post-rollout quiet window (WaitingPostRemediationQuiet).
+    crash_port.inner.now_secs += 30;
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut crash_port, &mut sb_crash)
+            .expect("post-rollout quiet"),
+        ReconcileOutcome::RequeueAfterSecs(30)
+    );
+    assert_eq!(crash_port.fence_count, 1);
+    assert_eq!(crash_port.unfence_count, 1);
+    assert_eq!(
+        crash_port
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cpl")
+            .status
+            .expect("st")
+            .conditions[0]
+            .reason,
+        "WaitingPostRemediationQuiet"
+    );
+
     // Once quiet window completes, verification assay still diverges -> backs off with ZERO 2nd fence.
     crash_port.inner.now_secs += 30;
     assert_eq!(
@@ -12301,4 +12323,159 @@ fn target_mutated_during_drain_wait_aborts_without_child_mutations() {
         .expect("st");
     assert_eq!(st_aborted.phase, CupelPhase::Diverged);
     assert_eq!(st_aborted.conditions[0].reason, "ScrubAbandoned");
+}
+
+#[test]
+fn finish_interrupted_completed_unfence_recovers_managers_and_enforces_rollout() {
+    let mut c = setup_cluster(AssayMode::Remediate);
+    c.now_secs = 2_010;
+    let mut sb = InMemorySandboxBackend::default();
+    reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("fin");
+
+    // Simulate crash right after unfence_and_restart_target bumped Deployment gen G=2 -> G+1=3
+    // while Cupel status remained stuck at RecordingRemediationAttempt (with targetLock set).
+    {
+        let w = c
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.generation = 3;
+        w.rollout_pending = false;
+        w.replicas = 1;
+        w.unavailable_replicas = 1;
+        w.annotations.clear();
+    }
+    {
+        let cpl = c
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            active_target_lock: Some(cupeler_types::ActiveTargetLock {
+                target_namespace: "minkgw-system".into(),
+                target_ref: cpl.spec.target_ref.clone(),
+                pause_annotation: "cupeler.org/paused".into(),
+            }),
+            observed_field_managers: vec!["manager".into()],
+            observed_managers_target_uid: Some("deploy-uid-1".into()),
+            observed_managers_target_generation: Some(2),
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            last_remediation_at_secs: Some(2_000),
+            last_remediation_assay_id: Some("comp-r1".into()),
+            last_remediation_outcome: Some(cupeler_types::RemediationReceiptOutcome::Completed),
+            conditions: vec![k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition {
+                type_: "Ready".into(),
+                status: "False".into(),
+                reason: "RecordingRemediationAttempt".into(),
+                message: "persisting remediation attempt receipt before unfencing target workload"
+                    .into(),
+                observed_generation: Some(1),
+                last_transition_time: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                ),
+            }],
+            ..Default::default()
+        });
+    }
+
+    // Reconcile 1: recovers observedFieldManagers across G=2 -> G+1=3, clears activeTargetLock,
+    // and transitions Ready.reason to WaitingPostRemediationSettle.
+    let out1 = reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("recover unfence");
+    assert_eq!(out1, ReconcileOutcome::RequeueAfterSecs(30));
+    let st1 = c
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st1");
+    assert_eq!(st1.phase, CupelPhase::Remediating);
+    assert_eq!(st1.active_target_lock, None);
+    assert_eq!(st1.observed_field_managers, vec!["manager".to_string()]);
+    assert_eq!(st1.observed_managers_target_generation, Some(3));
+    assert_eq!(st1.last_remediation_at_secs, Some(2_000));
+    assert_eq!(st1.remediation_attempts, 1);
+    assert_eq!(st1.last_remediation_assay_id.as_deref(), Some("comp-r1"));
+    assert_eq!(
+        st1.last_remediation_outcome,
+        Some(cupeler_types::RemediationReceiptOutcome::Completed)
+    );
+    assert_eq!(st1.conditions[0].reason, "WaitingPostRemediationSettle");
+
+    // Reconcile 2: enforces full availability (is_rollout_complete() == false ->
+    // WaitingPostRemediationRollout and refreshes last_remediation_at_secs).
+    c.now_secs = 2_050;
+    let out2 = reconcile_cupel("minkgw-system", "cpl", &mut c, &mut sb).expect("wait rollout");
+    assert_eq!(out2, ReconcileOutcome::RequeueAfterSecs(30));
+    let st2 = c
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st2");
+    assert_eq!(st2.conditions[0].reason, "WaitingPostRemediationRollout");
+    assert_eq!(st2.last_remediation_at_secs, Some(2_050));
+    assert_eq!(st2.observed_field_managers, vec!["manager".to_string()]);
+
+    // External rollout (G + 2 = 4) during interrupted completed unfence drops observedFieldManagers.
+    let mut ext_cluster = setup_cluster(AssayMode::Remediate);
+    ext_cluster.now_secs = 2_010;
+    reconcile_cupel("minkgw-system", "cpl", &mut ext_cluster, &mut sb).expect("fin ext");
+    {
+        let w = ext_cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.generation = 4;
+        w.rollout_pending = false;
+        w.annotations.clear();
+    }
+    {
+        let cpl = ext_cluster
+            .cupels
+            .get_mut(&("minkgw-system".into(), "cpl".into()))
+            .expect("cpl");
+        cpl.status = Some(CupelStatus {
+            phase: CupelPhase::Remediating,
+            active_target_lock: Some(cupeler_types::ActiveTargetLock {
+                target_namespace: "minkgw-system".into(),
+                target_ref: cpl.spec.target_ref.clone(),
+                pause_annotation: "cupeler.org/paused".into(),
+            }),
+            observed_field_managers: vec!["manager".into()],
+            observed_managers_target_uid: Some("deploy-uid-1".into()),
+            observed_managers_target_generation: Some(2),
+            remediation_generation: Some(1),
+            remediation_attempts: 1,
+            last_remediation_at_secs: Some(2_000),
+            last_remediation_assay_id: Some("comp-r1".into()),
+            last_remediation_outcome: Some(cupeler_types::RemediationReceiptOutcome::Completed),
+            conditions: vec![k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition {
+                type_: "Ready".into(),
+                status: "False".into(),
+                reason: "RecordingRemediationAttempt".into(),
+                message: "persisting remediation attempt receipt before unfencing target workload"
+                    .into(),
+                observed_generation: Some(1),
+                last_transition_time: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                ),
+            }],
+            ..Default::default()
+        });
+    }
+    reconcile_cupel("minkgw-system", "cpl", &mut ext_cluster, &mut sb)
+        .expect("recover unfence external rollout");
+    let st_ext = ext_cluster
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st_ext");
+    assert_eq!(st_ext.conditions[0].reason, "WaitingPostRemediationSettle");
+    assert!(
+        st_ext.observed_field_managers.is_empty(),
+        "external rollout (G+2) must drop observedFieldManagers"
+    );
 }

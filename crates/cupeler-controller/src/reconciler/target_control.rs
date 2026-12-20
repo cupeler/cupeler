@@ -539,6 +539,52 @@ pub(super) fn finish_interrupted_abort(
     .map(Some)
 }
 
+/// Finalizes a completed remediation scrub whose target unfence already landed
+/// before a status conflict or controller restart interrupted the terminal
+/// `WaitingPostRemediationSettle` write.
+pub(super) fn finish_interrupted_completed_unfence(
+    ctx: &ReconcileCtx<'_>,
+    target_st: &TargetWorkloadStatus,
+    cluster: &mut impl ClusterPort,
+    sandboxes: &mut impl SandboxBackend,
+) -> Result<Option<ReconcileOutcome>, PortError> {
+    if ctx.cupel.spec.mode != AssayMode::Remediate
+        || ctx.prev_status.map(|s| s.phase) != Some(CupelPhase::Remediating)
+        || ctx.prev_last_rem_outcome != Some(RemediationReceiptOutcome::Completed)
+        || ctx.prev_rem_gen != Some(ctx.generation)
+        || ctx.prev_pending_bounce.is_some()
+        || ctx.prev_ready_reason() != Some("RecordingRemediationAttempt")
+    {
+        return Ok(None);
+    }
+    let preserved_managers = carry_managers_before_mutation(ctx, target_st, true);
+    let next_status = ctx
+        .status(CupelPhase::Remediating)
+        .target_lock(None)
+        .snapshot_invalidations(0)
+        .observed_field_managers_preserved(preserved_managers)
+        .last_remediation_at(Some(ctx.prev_last_rem_at.unwrap_or(ctx.now)))
+        .remediation_generation(Some(ctx.generation))
+        .remediation_attempts(ctx.prev_rem_attempts)
+        .last_remediation_assay_id(ctx.prev_last_rem_assay_id.clone())
+        .last_remediation_outcome(Some(RemediationReceiptOutcome::Completed))
+        .ready(
+            "False",
+            "WaitingPostRemediationSettle",
+            "recovered post-unfence remediation completion; waiting for rollout and post-remediation quiet window",
+        )
+        .build();
+    commit_and_teardown(
+        ctx,
+        ctx.rv,
+        next_status,
+        ReconcileOutcome::RequeueAfterSecs(ctx.cupel.spec.prod_quiet_period_seconds.max(1)),
+        cluster,
+        sandboxes,
+    )
+    .map(Some)
+}
+
 pub(super) struct BounceCompletion<'a> {
     pub(super) run_seq: Option<u64>,
     pub(super) rv: Option<&'a str>,

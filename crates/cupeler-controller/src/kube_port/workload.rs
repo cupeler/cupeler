@@ -18,7 +18,8 @@ use crate::port::{
     CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION,
     FENCE_PLAN_ANNOTATION, FENCED_BY_ANNOTATION, PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan,
     PortError, RESTARTED_GEN_ANNOTATION, TargetExpectedRevision, TargetWorkloadStatus,
-    ensure_target_control_ownership, validate_target_ref,
+    ensure_target_control_ownership, ensure_target_not_fenced_or_circuit_broken,
+    validate_target_ref,
 };
 
 pub(super) fn effective_spec_replicas(dep: &Deployment) -> i32 {
@@ -496,17 +497,7 @@ impl KubeClusterPort {
         let dep = api.get(&target_ref.name).await.map_err(map_kube_error)?;
         verify_expected_deployment(&dep, target_ns, &target_ref.name, expected)?;
         if let Some(anns) = dep.metadata.annotations.as_ref() {
-            let has_fence =
-                anns.contains_key(FENCED_BY_ANNOTATION) || anns.contains_key(FENCE_PLAN_ANNOTATION);
-            let has_breaker = anns.get(CIRCUIT_BROKEN_ANNOTATION).map(String::as_str)
-                == Some("true")
-                || anns.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION);
-            if has_fence || has_breaker {
-                return Err(PortError::Conflict(format!(
-                    "target {target_ns}/{} is fenced or circuit-broken before bounce",
-                    target_ref.name
-                )));
-            }
+            ensure_target_not_fenced_or_circuit_broken(anns, target_ns, &target_ref.name)?;
         }
         let rv = require_resource_version(&dep, target_ns, &target_ref.name)?;
         let patch = build_deployment_merge_patch(rv, Map::new(), None, Some(restart_token));

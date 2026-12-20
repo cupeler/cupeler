@@ -76,6 +76,13 @@ const OBSERVATION_SCOPE_STALE_SECS: u64 = 600;
 /// bursts from resetting slow-polling scopes' baselines.
 const OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS: u64 = 120;
 
+/// Upper bound on single-sample / waiting observation scope wall-clock protection
+/// so extreme `prodQuietPeriodSeconds` values cannot pin cache slots across tenants.
+const MAX_OBSERVATION_SCOPE_PROTECT_SECS: u64 = 900;
+
+/// Upper bound on resident observation scope wall-clock staleness eviction.
+const MAX_OBSERVATION_SCOPE_STALE_SECS: u64 = 1_800;
+
 /// Minimum poll count a resident scope must observe before a recurring
 /// contender may rotate it out (`PROD_OSCILLATION_CHURN_THRESHOLD + 1` = 4
 /// samples, enough for both quiet-window settlement and 3-transition
@@ -84,12 +91,20 @@ const OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION: usize = PROD_OSCILLATION_CH
 
 /// Computes the wall-clock protection window for single-sample residents and
 /// deferred contenders so a scope polling at `quiet_period_secs` is never
-/// expired before its second poll arrives.
+/// expired before its second poll arrives, while bounding worst-case slot pinning.
 pub(super) fn protect_secs_for_quiet_period(quiet_period_secs: u64) -> u64 {
-    quiet_period_secs
-        .saturating_mul(2)
-        .saturating_add(60)
-        .max(OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS)
+    quiet_period_secs.saturating_add(60).clamp(
+        OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
+        MAX_OBSERVATION_SCOPE_PROTECT_SECS,
+    )
+}
+
+/// Computes the wall-clock staleness eviction window from a clamped `protect_secs`.
+pub(super) fn stale_secs_for_protect(protect_secs: u64) -> u64 {
+    protect_secs.saturating_mul(2).clamp(
+        OBSERVATION_SCOPE_STALE_SECS,
+        MAX_OBSERVATION_SCOPE_STALE_SECS,
+    )
 }
 
 #[derive(Debug)]
@@ -148,8 +163,11 @@ impl ObservationHistoryCache {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let limit = max_scopes.max(1);
-        let protect_secs = protect_secs.max(OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS);
-        let stale_secs = OBSERVATION_SCOPE_STALE_SECS.max(protect_secs.saturating_mul(2));
+        let protect_secs = protect_secs.clamp(
+            OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
+            MAX_OBSERVATION_SCOPE_PROTECT_SECS,
+        );
+        let stale_secs = stale_secs_for_protect(protect_secs);
 
         if !self.entries.contains_key(&key) && self.entries.len() >= limit {
             self.waiting

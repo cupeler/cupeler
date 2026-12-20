@@ -316,7 +316,7 @@ impl KubeClusterPort {
             })
     }
 
-    fn record_api_resource_list(
+    pub(super) fn record_api_resource_list(
         &self,
         group: &str,
         version: &str,
@@ -333,10 +333,8 @@ impl KubeClusterPort {
                     .filter(|plural| !plural.contains('/'))
             })
             .collect();
+        self.evict_group_version_meta(group, version);
         let mut cache = self.resource_meta.lock().ok();
-        if let Some(guard) = cache.as_deref_mut() {
-            guard.retain(|(g, v, _), _| !(g == group && v == version));
-        }
         for res in &list.resources {
             if res.name.contains('/') {
                 continue;
@@ -367,7 +365,7 @@ impl KubeClusterPort {
             guard.retain(|(g, v, _), _| !(g == group && v == version));
         }
         if let Ok(mut guard) = self.crd_status_defaults.lock() {
-            guard.retain(|(g, v, _), _| !(g == group && v == version));
+            guard.retain(|(g, v, _), _| !(g == group && (v == version || v.is_empty())));
         }
     }
 
@@ -381,6 +379,15 @@ impl KubeClusterPort {
     }
 
     pub(super) fn invalidate_resource_meta(&self, gvr: &GvrSelector) {
+        if gvr.version.is_empty() {
+            if let Ok(mut guard) = self.resource_meta.lock() {
+                guard.retain(|(g, _, r), _| !(g == &gvr.group && r == &gvr.resource));
+            }
+            if let Ok(mut guard) = self.crd_status_defaults.lock() {
+                guard.retain(|(g, _, r), _| !(g == &gvr.group && r == &gvr.resource));
+            }
+            return;
+        }
         let cache_key = self.cache_key_for_gvr(gvr);
         if let Ok(mut guard) = self.resource_meta.lock() {
             guard.remove(&cache_key);
@@ -397,11 +404,23 @@ impl KubeClusterPort {
         if builtin_group_default_version(&gvr.group).is_some() {
             return Ok(None);
         }
-        let cache_key = self.cache_key_for_gvr(gvr);
-        if let Ok(guard) = self.crd_status_defaults.lock()
-            && let Some(cached) = guard.get(&cache_key)
-        {
-            return Ok(cached.clone());
+        let resolved_cached_ver = if gvr.version.is_empty() {
+            self.resource_meta.lock().ok().and_then(|guard| {
+                guard
+                    .keys()
+                    .find(|(g, _, r)| g == &gvr.group && r == &gvr.resource)
+                    .map(|(_, v, _)| v.clone())
+            })
+        } else {
+            Some(gvr.version.clone())
+        };
+        if let Some(ref ver) = resolved_cached_ver {
+            let lookup_key = (gvr.group.clone(), ver.clone(), gvr.resource.clone());
+            if let Ok(guard) = self.crd_status_defaults.lock()
+                && let Some(cached) = guard.get(&lookup_key)
+            {
+                return Ok(cached.clone());
+            }
         }
         let crd_ar = ApiResource {
             group: "apiextensions.k8s.io".into(),
@@ -419,14 +438,29 @@ impl KubeClusterPort {
             }
             Err(err) => return Err(map_kube_error(err)),
         };
-        let computed = match fetched {
-            None => None,
+        let (store_ver, computed) = match fetched {
+            None => (
+                resolved_cached_ver.unwrap_or_else(|| gvr.version.clone()),
+                None,
+            ),
             Some(crd_obj) => {
                 let crd_json = serde_json::to_value(&crd_obj)
                     .map_err(|err| PortError::Invalid(err.to_string()))?;
-                extract_crd_status_default(&crd_json, &gvr.version)
+                let req_ver = if gvr.version.is_empty() {
+                    resolved_cached_ver.as_deref().unwrap_or("")
+                } else {
+                    gvr.version.as_str()
+                };
+                match extract_crd_status_default(&crd_json, req_ver) {
+                    Some((ver, default_opt)) => (ver, default_opt),
+                    None => (
+                        resolved_cached_ver.unwrap_or_else(|| gvr.version.clone()),
+                        None,
+                    ),
+                }
             }
         };
+        let cache_key = (gvr.group.clone(), store_ver, gvr.resource.clone());
         if let Ok(mut guard) = self.crd_status_defaults.lock() {
             guard.insert(cache_key, computed.clone());
         }
@@ -1067,7 +1101,10 @@ impl KubeClusterPort {
     }
 }
 
-fn extract_crd_status_default(crd_json: &Value, version: &str) -> Option<Value> {
+pub(super) fn extract_crd_status_default(
+    crd_json: &Value,
+    version: &str,
+) -> Option<(String, Option<Value>)> {
     let versions = crd_json.pointer("/spec/versions")?.as_array()?;
     let ver_entry = if version.is_empty() {
         versions
@@ -1079,36 +1116,70 @@ fn extract_crd_status_default(crd_json: &Value, version: &str) -> Option<Value> 
             .iter()
             .find(|v| v.get("name").and_then(Value::as_str) == Some(version))
     }?;
-    let status_schema = ver_entry.pointer("/schema/openAPIV3Schema/properties/status")?;
-    let val = materialize_schema_default(status_schema)?;
-    (!super::remediate::is_recursively_empty_value(&val)).then_some(val)
+    let resolved_ver = ver_entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(version)
+        .to_string();
+    let default_opt = ver_entry
+        .pointer("/schema/openAPIV3Schema/properties/status")
+        .and_then(materialize_schema_default)
+        .filter(|val| !super::remediate::is_recursively_empty_value(val));
+    Some((resolved_ver, default_opt))
 }
 
 fn materialize_schema_default(schema: &Value) -> Option<Value> {
-    if let Some(default_val) = schema.get("default") {
-        let mut val = default_val.clone();
-        if let (Some(obj), Some(props)) = (
-            val.as_object_mut(),
-            schema.get("properties").and_then(Value::as_object),
-        ) {
-            for (prop_name, prop_schema) in props {
-                if !obj.contains_key(prop_name)
-                    && let Some(prop_default) = materialize_schema_default(prop_schema)
-                {
-                    obj.insert(prop_name.clone(), prop_default);
+    let default_val = schema.get("default")?;
+    let mut val = default_val.clone();
+    apply_schema_defaults(&mut val, schema);
+    Some(val)
+}
+
+fn apply_schema_defaults(val: &mut Value, schema: &Value) {
+    if val.is_null() {
+        let nullable = schema
+            .get("nullable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !nullable
+            && let Some(def) = schema.get("default")
+            && !def.is_null()
+        {
+            *val = def.clone();
+        }
+    }
+    match val {
+        Value::Object(obj) => {
+            let props = schema.get("properties").and_then(Value::as_object);
+            if let Some(props) = props {
+                for (prop_name, prop_schema) in props {
+                    if let Some(existing) = obj.get_mut(prop_name) {
+                        apply_schema_defaults(existing, prop_schema);
+                    } else if let Some(prop_def) = prop_schema.get("default") {
+                        let mut child = prop_def.clone();
+                        apply_schema_defaults(&mut child, prop_schema);
+                        obj.insert(prop_name.clone(), child);
+                    }
+                }
+            }
+            if let Some(addl) = schema.get("additionalProperties").filter(|v| v.is_object()) {
+                for (k, v) in obj.iter_mut() {
+                    if props.is_none_or(|p| !p.contains_key(k)) {
+                        apply_schema_defaults(v, addl);
+                    }
                 }
             }
         }
-        return Some(val);
-    }
-    let props = schema.get("properties").and_then(Value::as_object)?;
-    let mut obj = serde_json::Map::new();
-    for (prop_name, prop_schema) in props {
-        if let Some(prop_default) = materialize_schema_default(prop_schema) {
-            obj.insert(prop_name.clone(), prop_default);
+        Value::Array(arr) => {
+            if let Some(items_schema) = schema.get("items").filter(|v| v.is_object()) {
+                for elem in arr.iter_mut() {
+                    apply_schema_defaults(elem, items_schema);
+                }
+            }
         }
+        _ => {}
     }
-    (!obj.is_empty()).then_some(Value::Object(obj))
 }
 
 fn normalize_crd_conversion(

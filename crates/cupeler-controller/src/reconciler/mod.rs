@@ -46,8 +46,9 @@ use status::{
 };
 use target_control::{
     confirm_applied_pending_bounce, drive_active_fence, finalize_cupel, finish_interrupted_abort,
-    handle_circuit_breaker, handle_oscillation, lock_matches_spec, reconcile_pending_bounce,
-    release_lock_and_spec_target, release_target_effects, resolve_unapplied_pending_bounce_budget,
+    finish_interrupted_completed_unfence, handle_circuit_breaker, handle_oscillation,
+    lock_matches_spec, reconcile_pending_bounce, release_lock_and_spec_target,
+    release_target_effects, resolve_unapplied_pending_bounce_budget,
 };
 
 /// Finalizer placed on every `Cupel` to guarantee sandbox and fence cleanup.
@@ -447,8 +448,13 @@ pub fn reconcile_cupel(
         return Ok(outcome);
     }
 
-    // 5b. Finalize an aborted scrub whose target unfence already landed before a restart/conflict.
+    // 5b. Finalize an aborted scrub or completed remediation whose target unfence already landed before a restart/conflict.
     if let Some(outcome) = finish_interrupted_abort(&ctx, &target_st, cluster, sandboxes)? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) =
+        finish_interrupted_completed_unfence(&ctx, &target_st, cluster, sandboxes)?
+    {
         return Ok(outcome);
     }
 
