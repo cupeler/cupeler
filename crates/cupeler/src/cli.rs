@@ -6,7 +6,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use cupeler_controller::leader::{LeaderConfig, default_lease_identity};
+use cupeler_controller::leader::{LeaderConfig, default_lease_identity_from_env};
 use cupeler_controller::logging::{LogFilter, LogFormat, LogLevel};
 use cupeler_controller::runtime::RuntimeConfig;
 use cupeler_sandbox::kube_backend::EgressCanaryConfig;
@@ -495,7 +495,7 @@ RUN OPTIONS:
     --no-leader-elect               Disable Lease leader election
     --lease-name <NAME>             Leader Lease name (default: cupeler-controller-leader)
     --lease-namespace <NS>          Leader Lease namespace (default: same as --controller-namespace)
-    --lease-identity <ID>           Leader holder identity (env: POD_NAME, HOSTNAME, OS hostname)
+    --lease-identity <ID>           Leader holder identity (env: POD_NAME, HOSTNAME, OS hostname; unique suffix added when unset)
     --lease-duration-seconds <N>    Lease duration in seconds (default: 15)
     --renew-deadline-seconds <N>    Renew deadline in seconds (default: 10)
     --retry-period-seconds <N>      Retry period in seconds (default: 2)
@@ -553,8 +553,7 @@ where
     };
     let mut lease_name: String = "cupeler-controller-leader".into();
     let mut lease_namespace: Option<String> = None;
-    let mut lease_identity: Option<String> =
-        non_empty_env("POD_NAME").or_else(|| non_empty_env("HOSTNAME"));
+    let mut lease_identity: Option<String> = None;
     let mut lease_duration_seconds: u64 = 15;
     let mut renew_deadline_seconds: u64 = 10;
     let mut retry_period_seconds: u64 = 2;
@@ -698,7 +697,7 @@ where
     };
 
     let resolved_lease_namespace = lease_namespace.unwrap_or_else(|| controller_namespace.clone());
-    let resolved_identity = lease_identity.unwrap_or_else(default_lease_identity);
+    let resolved_identity = lease_identity.unwrap_or_else(|| default_lease_identity_from_env(&env));
 
     let args = RunArgs {
         namespace,
@@ -1373,7 +1372,25 @@ status:
         assert_eq!(args.controller_namespace, "ops-system");
         assert_eq!(args.lease_namespace, "ops-system");
         assert!(!args.leader_elect);
-        assert_eq!(args.lease_identity, "cupeler-0");
+        assert!(
+            args.lease_identity.starts_with("cupeler-0-"),
+            "expected POD_NAME prefix with unique suffix, got {}",
+            args.lease_identity
+        );
+        let cmd2 = parse_args_with_env(["run"], |key| match key {
+            "POD_NAME" => Some("cupeler-0".into()),
+            "HOSTNAME" => Some("ignored-host".into()),
+            _ => None,
+        })
+        .expect("second env run");
+        let Command::Run(args2) = cmd2 else {
+            panic!("expected Command::Run");
+        };
+        assert!(args2.lease_identity.starts_with("cupeler-0-"));
+        assert_ne!(
+            args.lease_identity, args2.lease_identity,
+            "two invocations with same POD_NAME must get distinct lease identities"
+        );
         assert_eq!(args.log_level, LogLevel::Debug);
         assert_eq!(
             args.log_filter,
@@ -1404,7 +1421,21 @@ status:
         let Command::Run(args) = cmd else {
             panic!("expected Command::Run");
         };
-        assert_eq!(args.lease_identity, "node-pod-1");
+        assert!(
+            args.lease_identity.starts_with("node-pod-1-"),
+            "expected HOSTNAME prefix with unique suffix, got {}",
+            args.lease_identity
+        );
+        let cmd_b = parse_args_with_env(["run"], |key| match key {
+            "HOSTNAME" => Some("node-pod-1".into()),
+            _ => None,
+        })
+        .expect("second hostname run");
+        let Command::Run(args_b) = cmd_b else {
+            panic!("expected Command::Run");
+        };
+        assert!(args_b.lease_identity.starts_with("node-pod-1-"));
+        assert_ne!(args.lease_identity, args_b.lease_identity);
     }
 
     #[test]

@@ -653,6 +653,9 @@ pub(super) fn map_kube_error(err: kube::Error) -> PortError {
             _ => PortError::Transport(format!("{status}")),
         },
         kube::Error::BuildRequest(inner) => PortError::Invalid(inner.to_string()),
+        kube::Error::Service(inner) if inner.is::<crate::runtime::LeadershipLostError>() => {
+            PortError::Conflict("leadership lost".into())
+        }
         other => PortError::Transport(other.to_string()),
     }
 }

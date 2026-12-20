@@ -188,6 +188,73 @@ impl LeadershipEpoch {
     }
 }
 
+/// Error returned by the per-request HTTP dispatch guard when leadership has
+/// been revoked before a mutating Kubernetes request leaves the process.
+#[derive(Debug, Error)]
+#[error("leadership lost")]
+pub struct LeadershipLostError;
+
+/// Shared slot holding the currently active [`LeadershipEpoch`], cleared
+/// synchronously as soon as the leader elector loses or releases leadership.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct ActiveEpochSlot {
+    current: Arc<std::sync::Mutex<Option<LeadershipEpoch>>>,
+}
+
+impl ActiveEpochSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn set(&self, epoch: LeadershipEpoch) {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(epoch);
+    }
+
+    pub(crate) fn revoke_and_clear(&self) {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(epoch) = guard.take() {
+            epoch.revoke();
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(LeadershipEpoch::is_active)
+    }
+}
+
+/// Wraps a `kube::Client` so every non-read HTTP request checks `epoch_slot`
+/// immediately before leaving the process. On inactive epoch, returns
+/// `kube::Error::Service(Box<LeadershipLostError>)` without touching the
+/// underlying transport.
+pub(crate) fn epoch_guarded_kube_client(
+    client: kube::Client,
+    epoch_slot: ActiveEpochSlot,
+) -> kube::Client {
+    let default_ns = client.default_namespace().to_string();
+    let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+        let client = client.clone();
+        let epoch_slot = epoch_slot.clone();
+        async move {
+            if !matches!(
+                *req.method(),
+                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+            ) && !epoch_slot.is_active()
+            {
+                return Err(
+                    Box::new(LeadershipLostError) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            client
+                .send(req)
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
+        }
+    });
+    kube::Client::new(svc, default_ns)
+}
+
 /// Wrapper around [`ClusterPort`] that fails closed with
 /// `PortError::Conflict("leadership lost")` once `epoch` is revoked.
 struct EpochGuardedClusterPort<'a, C> {
@@ -267,6 +334,24 @@ impl<C: ClusterPort> ClusterPort for EpochGuardedClusterPort<'_, C> {
         self.check()?;
         self.inner
             .observation_frames(ns, target_ref, footprint, since_ts)
+    }
+
+    fn observation_frames_with_quiet_period(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+        quiet_period_secs: u64,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        self.check()?;
+        self.inner.observation_frames_with_quiet_period(
+            ns,
+            target_ref,
+            footprint,
+            since_ts,
+            quiet_period_secs,
+        )
     }
 
     fn snapshot_cluster(
@@ -708,13 +793,22 @@ where
     C: ClusterPort + Send + 'static,
     S: SandboxBackend + Send + 'static,
 {
-    run_controller_inner(config, client, ports, shutdown, None).await
+    run_controller_inner(
+        config,
+        client,
+        ports,
+        ActiveEpochSlot::new(),
+        shutdown,
+        None,
+    )
+    .await
 }
 
 async fn run_controller_inner<C, S>(
     config: RuntimeConfig,
     client: kube::Client,
     ports: RuntimePorts<C, S>,
+    epoch_slot: ActiveEpochSlot,
     shutdown: impl Future<Output = ()> + Send + Sync + 'static,
     bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
 ) -> Result<(), RuntimeError>
@@ -746,11 +840,13 @@ where
     let mut exit_err: Option<RuntimeError> = None;
 
     if !config.leader_elect {
+        let epoch_token = LeadershipEpoch::new();
+        epoch_slot.set(epoch_token.clone());
         let epoch_ctx = Arc::new(ControllerCtx {
             ports: shared_ports,
             metrics: Arc::clone(&metrics),
             error_requeue_secs: config.error_requeue_secs,
-            epoch: LeadershipEpoch::new(),
+            epoch: epoch_token,
         });
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut epoch = tokio::spawn(run_controller_epoch(
@@ -788,8 +884,10 @@ where
             let _ = stop_tx.send(true);
             let _ = epoch.await;
         }
+        epoch_slot.revoke_and_clear();
     } else {
-        let elector = LeaseElector::new(client.clone(), config.leader);
+        let elector =
+            LeaseElector::new(client.clone(), config.leader).with_epoch_slot(epoch_slot.clone());
         let mut leader_rx = elector.subscribe();
         let mut lease_healthy_rx = elector.subscribe_lease_healthy();
         let (elector_stop_tx, elector_stop_rx) = watch::channel(false);
@@ -801,6 +899,11 @@ where
             }
             if *leader_rx.borrow() {
                 let epoch_token = LeadershipEpoch::new();
+                epoch_slot.set(epoch_token.clone());
+                if !*leader_rx.borrow() {
+                    epoch_slot.revoke_and_clear();
+                    continue;
+                }
                 let epoch_ctx = Arc::new(ControllerCtx {
                     ports: Arc::clone(&shared_ports),
                     metrics: Arc::clone(&metrics),
@@ -828,6 +931,7 @@ where
                     }
                     if !*leader_rx.borrow() {
                         epoch_token.revoke();
+                        epoch_slot.revoke_and_clear();
                         break;
                     }
                     let shut_fut = shutdown_rx.changed();
@@ -843,6 +947,7 @@ where
                         Either::Left((Either::Right((changed, _)), _)) => {
                             if changed.is_err() {
                                 epoch_token.revoke();
+                                epoch_slot.revoke_and_clear();
                                 should_exit = true;
                                 break;
                             }
@@ -850,6 +955,7 @@ where
                         Either::Right((join_res, _)) => {
                             epoch_already_done = true;
                             epoch_token.revoke();
+                            epoch_slot.revoke_and_clear();
                             metrics.set_ready(false);
                             metrics.set_leader_elected(false);
                             match join_res {
@@ -869,8 +975,37 @@ where
                 metrics.set_leader_elected(false);
                 if !epoch_already_done {
                     let _ = epoch_stop_tx.send(true);
-                    let _ = epoch.await;
+                    let mut leader_lost_during_drain = !*leader_rx.borrow();
+                    if leader_lost_during_drain {
+                        epoch_token.revoke();
+                        epoch_slot.revoke_and_clear();
+                    }
+                    loop {
+                        if leader_lost_during_drain {
+                            let _ = epoch.await;
+                            break;
+                        }
+                        let changed = {
+                            let lead_fut = leader_rx.changed();
+                            pin_mut!(lead_fut);
+                            match future::select(lead_fut, &mut epoch).await {
+                                Either::Left((res, _)) => Some(res),
+                                Either::Right(_) => None,
+                            }
+                        };
+                        match changed {
+                            Some(res) => {
+                                if res.is_err() || !*leader_rx.borrow() {
+                                    epoch_token.revoke();
+                                    epoch_slot.revoke_and_clear();
+                                    leader_lost_during_drain = true;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
+                epoch_slot.revoke_and_clear();
                 if should_exit {
                     break;
                 }
@@ -910,6 +1045,7 @@ where
 
         let _ = elector_stop_tx.send(true);
         let _ = elector_task.await;
+        epoch_slot.revoke_and_clear();
     }
 
     metrics.set_ready(false);
@@ -931,8 +1067,10 @@ pub async fn run_controller(
 ) -> Result<(), RuntimeError> {
     config.validate()?;
     let handle = Handle::current();
+    let epoch_slot = ActiveEpochSlot::new();
+    let guarded_client = epoch_guarded_kube_client(client.clone(), epoch_slot.clone());
     let cluster = KubeClusterPort::new(
-        client.clone(),
+        guarded_client.clone(),
         handle.clone(),
         KubeClusterPortConfig {
             max_observation_frames: config.max_observation_frames,
@@ -940,18 +1078,20 @@ pub async fn run_controller(
         },
     );
     let sandboxes = KubeSandboxBackend::new(
-        client.clone(),
+        guarded_client,
         handle,
         KubeSandboxConfig {
             controller_namespace: config.controller_namespace.clone(),
             egress_canary: config.egress_canary.clone(),
         },
     );
-    run_controller_with_ports(
+    run_controller_inner(
         config,
         client,
         RuntimePorts { cluster, sandboxes },
+        epoch_slot,
         shutdown,
+        None,
     )
     .await
 }
@@ -1720,6 +1860,10 @@ mod tests {
             Err(PortError::Conflict(_))
         ));
         assert!(matches!(
+            c.observation_frames_with_quiet_period("default", &target_ref, &fp, None, 30),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
             c.snapshot_cluster(&fp, "default"),
             Err(PortError::Conflict(_))
         ));
@@ -1989,6 +2133,7 @@ mod tests {
                     cluster: InMemoryCluster::default(),
                     sandboxes: InMemorySandboxBackend::default(),
                 },
+                ActiveEpochSlot::new(),
                 async move {
                     let _ = stop_rx.await;
                 },
@@ -2147,6 +2292,7 @@ mod tests {
                     cluster: InMemoryCluster::default(),
                     sandboxes: InMemorySandboxBackend::default(),
                 },
+                ActiveEpochSlot::new(),
                 async move {
                     let _ = stop_rx.await;
                 },
@@ -2211,6 +2357,665 @@ mod tests {
             })
             .await
             .expect("standby /readyz should flip back to 503 on Lease GET error");
+
+            let _ = stop_tx.send(());
+            assert!(task.await.expect("join").is_ok());
+        });
+    }
+
+    #[test]
+    fn shutdown_drain_steps_down_on_lease_loss_and_blocks_mutations() {
+        run_async(async {
+            use http_body_util::BodyExt;
+            use std::sync::Mutex as StdMutex;
+
+            #[derive(Default)]
+            struct Shared {
+                lease: Option<serde_json::Value>,
+                next_rv: u64,
+            }
+
+            let shared = Arc::new(StdMutex::new(Shared {
+                lease: None,
+                next_rv: 1,
+            }));
+
+            let cupel_a = make_cupel("cupel-a");
+            let cupel_json = serde_json::to_value(&cupel_a).expect("cupel json");
+
+            let svc = service_fn({
+                let shared = Arc::clone(&shared);
+                move |req: Request<Body>| {
+                    let shared = Arc::clone(&shared);
+                    let cupel_json = cupel_json.clone();
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let query = req.uri().query().unwrap_or("").to_string();
+                        let body_bytes = req.into_body().collect().await.expect("body").to_bytes();
+
+                        if path.contains("/leases") {
+                            let mut st = shared.lock().expect("lock");
+                            return match method.as_str() {
+                                "GET" => match st.lease.clone() {
+                                    Some(l) => Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Body::from(Bytes::from(l.to_string())))
+                                            .expect("resp"),
+                                    ),
+                                    None => Ok(Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(
+                                            json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "reason": "NotFound",
+                                                "message": "NotFound",
+                                                "code": 404
+                                            })
+                                            .to_string(),
+                                        )))
+                                        .expect("resp")),
+                                },
+                                "POST" => {
+                                    if st.lease.is_some() {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::CONFLICT)
+                                            .header("content-type", "application/json")
+                                            .body(Body::from(Bytes::from(
+                                                json!({
+                                                    "kind": "Status",
+                                                    "apiVersion": "v1",
+                                                    "status": "Failure",
+                                                    "reason": "AlreadyExists",
+                                                    "message": "AlreadyExists",
+                                                    "code": 409
+                                                })
+                                                .to_string(),
+                                            )))
+                                            .expect("resp"));
+                                    }
+                                    let mut doc: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).expect("json");
+                                    let rv = st.next_rv.to_string();
+                                    st.next_rv += 1;
+                                    doc["metadata"]["resourceVersion"] = json!(rv);
+                                    st.lease = Some(doc.clone());
+                                    Ok(Response::builder()
+                                        .status(StatusCode::CREATED)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(doc.to_string())))
+                                        .expect("resp"))
+                                }
+                                "PUT" => {
+                                    let mut doc: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).expect("json");
+                                    let req_rv = doc["metadata"]["resourceVersion"].as_str();
+                                    let cur_rv = st
+                                        .lease
+                                        .as_ref()
+                                        .and_then(|l| l["metadata"]["resourceVersion"].as_str());
+                                    if st.lease.is_none() || req_rv != cur_rv {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::CONFLICT)
+                                            .header("content-type", "application/json")
+                                            .body(Body::from(Bytes::from(
+                                                json!({
+                                                    "kind": "Status",
+                                                    "apiVersion": "v1",
+                                                    "status": "Failure",
+                                                    "reason": "Conflict",
+                                                    "message": "Conflict",
+                                                    "code": 409
+                                                })
+                                                .to_string(),
+                                            )))
+                                            .expect("resp"));
+                                    }
+                                    let rv = st.next_rv.to_string();
+                                    st.next_rv += 1;
+                                    doc["metadata"]["resourceVersion"] = json!(rv);
+                                    st.lease = Some(doc.clone());
+                                    Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(doc.to_string())))
+                                        .expect("resp"))
+                                }
+                                _ => Ok(Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Body::from(Bytes::new()))
+                                    .expect("resp")),
+                            };
+                        }
+
+                        if query.contains("watch=true") {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(Bytes::new()))
+                                .expect("resp"));
+                        }
+
+                        let body = json!({
+                            "apiVersion": "cupeler.org/v1alpha1",
+                            "kind": "CupelList",
+                            "metadata": { "resourceVersion": "1" },
+                            "items": [cupel_json]
+                        });
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(Bytes::from(body.to_string())))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let client = kube::Client::new(svc, "default");
+            let mut inner = InMemoryCluster::default();
+            inner.upsert_cupel(cupel_a);
+
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+            let (release_a_tx, release_a_rx) = std::sync::mpsc::channel();
+            let b_entered = Arc::new(AtomicBool::new(false));
+            let mutations_after_revoke = Arc::new(AtomicUsize::new(0));
+            let revoked_flag = Arc::new(AtomicBool::new(false));
+
+            let cluster = BlockingClusterPort {
+                inner,
+                a_entered: Arc::new(a_entered_tx),
+                release_a: Arc::new(std::sync::Mutex::new(Some(release_a_rx))),
+                b_entered,
+                mutations_after_revoke: Arc::clone(&mutations_after_revoke),
+                revoked_flag: Arc::clone(&revoked_flag),
+            };
+            let sandboxes = InMemorySandboxBackend::default();
+            let epoch_slot = ActiveEpochSlot::new();
+
+            let cfg = RuntimeConfig {
+                namespace: Some("default".into()),
+                leader_elect: true,
+                leader: LeaderConfig {
+                    lease_name: "cupeler-leader".into(),
+                    lease_namespace: "cupeler-system".into(),
+                    identity: "drain-pod-a".into(),
+                    lease_duration_secs: 3,
+                    renew_deadline_secs: 2,
+                    retry_period_secs: 1,
+                },
+                metrics_bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                concurrency: 1,
+                error_requeue_secs: 1,
+                ..RuntimeConfig::default()
+            };
+
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(run_controller_inner(
+                cfg,
+                client,
+                RuntimePorts { cluster, sandboxes },
+                epoch_slot.clone(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                None,
+            ));
+
+            // Wait until the controller acquires leadership and enters the blocking read port call.
+            tokio::task::spawn_blocking(move || {
+                a_entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("controller must enter blocking get_cupel");
+            })
+            .await
+            .expect("wait get_cupel");
+            assert!(epoch_slot.is_active(), "epoch must be active while leader");
+
+            // 1. Signal shutdown FIRST while the blocking read is in-flight.
+            let _ = shutdown_tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // 2. Steal the Lease to a peer holder so the running elector steps down on its own
+            //    (do NOT call epoch.revoke() manually).
+            {
+                let mut st = shared.lock().expect("lock");
+                let rv = st.next_rv.to_string();
+                st.next_rv += 1;
+                if let Some(ref mut lease) = st.lease {
+                    lease["metadata"]["resourceVersion"] = json!(rv);
+                    lease["spec"]["holderIdentity"] = json!("peer-takeover");
+                    lease["spec"]["leaseTransitions"] = json!(1);
+                }
+            }
+
+            // 3. Wait for the running elector to step down and clear epoch_slot during drain.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while epoch_slot.is_active() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("running elector must revoke epoch_slot during shutdown drain");
+
+            // 4. Mark revoked and unblock the in-flight read; assert ZERO mutations occur afterward.
+            revoked_flag.store(true, Ordering::Release);
+            let _ = release_a_tx.send(());
+
+            assert!(task.await.expect("join").is_ok());
+            assert_eq!(
+                mutations_after_revoke.load(Ordering::SeqCst),
+                0,
+                "zero mutations may occur after lease loss during shutdown drain"
+            );
+            assert_eq!(
+                shared
+                    .lock()
+                    .expect("lock")
+                    .lease
+                    .as_ref()
+                    .and_then(|l| l["spec"]["holderIdentity"].as_str()),
+                Some("peer-takeover"),
+                "stepped-down controller must not overwrite peer holder lease"
+            );
+        });
+    }
+
+    #[test]
+    fn kube_cluster_port_aborts_patch_when_epoch_revoked_mid_flight() {
+        run_async(async {
+            let (get_entered_tx, get_entered_rx) = tokio::sync::oneshot::channel();
+            let (release_get_tx, release_get_rx) = tokio::sync::oneshot::channel();
+            let get_entered_tx = Arc::new(std::sync::Mutex::new(Some(get_entered_tx)));
+            let release_get_rx = Arc::new(tokio::sync::Mutex::new(Some(release_get_rx)));
+            let patch_count = Arc::new(AtomicUsize::new(0));
+
+            let svc = service_fn({
+                let get_entered_tx = Arc::clone(&get_entered_tx);
+                let release_get_rx = Arc::clone(&release_get_rx);
+                let patch_count = Arc::clone(&patch_count);
+                move |req: Request<Body>| {
+                    let get_entered_tx = Arc::clone(&get_entered_tx);
+                    let release_get_rx = Arc::clone(&release_get_rx);
+                    let patch_count = Arc::clone(&patch_count);
+                    async move {
+                        let method = req.method().clone();
+                        if method == http::Method::PATCH {
+                            patch_count.fetch_add(1, Ordering::SeqCst);
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(Bytes::from("{}")))
+                                    .expect("resp"),
+                            );
+                        }
+                        if method == http::Method::GET
+                            && let Some(tx) = get_entered_tx.lock().expect("lock").take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_get_rx.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        let dep = json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": "op",
+                                "namespace": "default",
+                                "uid": "uid-1",
+                                "generation": 1,
+                                "resourceVersion": "42"
+                            },
+                            "spec": {
+                                "replicas": 1,
+                                "selector": { "matchLabels": { "app": "op" } },
+                                "template": {
+                                    "metadata": { "labels": { "app": "op" } },
+                                    "spec": { "containers": [] }
+                                }
+                            }
+                        });
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(Bytes::from(dep.to_string())))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let epoch_slot = ActiveEpochSlot::new();
+            epoch_slot.set(LeadershipEpoch::new());
+            let guarded_client =
+                epoch_guarded_kube_client(kube::Client::new(svc, "default"), epoch_slot.clone());
+            let mut port = KubeClusterPort::new(
+                guarded_client,
+                Handle::current(),
+                KubeClusterPortConfig::default(),
+            );
+
+            let target_ref = TargetRef {
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                name: "op".into(),
+                namespace: Some("default".into()),
+            };
+            let expected = TargetExpectedRevision::new("uid-1", 1);
+
+            let call = tokio::task::spawn_blocking(move || {
+                port.apply_target_fence(
+                    "default",
+                    &target_ref,
+                    &expected,
+                    "cupeler.org/paused",
+                    Some("default/demo"),
+                    None,
+                )
+            });
+
+            get_entered_rx.await.expect("GET Deployment must start");
+            epoch_slot.revoke_and_clear();
+            let _ = release_get_tx.send(());
+
+            let res = call.await.expect("join blocking");
+            assert!(
+                matches!(res, Err(PortError::Conflict(ref msg)) if msg == "leadership lost"),
+                "expected PortError::Conflict(\"leadership lost\"), got {res:?}"
+            );
+            assert_eq!(
+                patch_count.load(Ordering::SeqCst),
+                0,
+                "mock service must receive ZERO PATCH requests after epoch revoke"
+            );
+        });
+    }
+
+    #[test]
+    fn kube_sandbox_backend_aborts_delete_when_epoch_revoked_mid_flight() {
+        run_async(async {
+            let (get_entered_tx, get_entered_rx) = tokio::sync::oneshot::channel();
+            let (release_get_tx, release_get_rx) = tokio::sync::oneshot::channel();
+            let get_entered_tx = Arc::new(std::sync::Mutex::new(Some(get_entered_tx)));
+            let release_get_rx = Arc::new(tokio::sync::Mutex::new(Some(release_get_rx)));
+            let write_count = Arc::new(AtomicUsize::new(0));
+
+            let svc = service_fn({
+                let get_entered_tx = Arc::clone(&get_entered_tx);
+                let release_get_rx = Arc::clone(&release_get_rx);
+                let write_count = Arc::clone(&write_count);
+                move |req: Request<Body>| {
+                    let get_entered_tx = Arc::clone(&get_entered_tx);
+                    let release_get_rx = Arc::clone(&release_get_rx);
+                    let write_count = Arc::clone(&write_count);
+                    async move {
+                        let method = req.method().clone();
+                        if matches!(method, http::Method::POST | http::Method::DELETE) {
+                            write_count.fetch_add(1, Ordering::SeqCst);
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(Bytes::from("{}")))
+                                    .expect("resp"),
+                            );
+                        }
+                        if let Some(tx) = get_entered_tx.lock().expect("lock").take() {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_get_rx.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        let ns_list = json!({
+                            "apiVersion": "v1",
+                            "kind": "NamespaceList",
+                            "metadata": { "resourceVersion": "1" },
+                            "items": [{
+                                "apiVersion": "v1",
+                                "kind": "Namespace",
+                                "metadata": {
+                                    "name": "cupeler-assay-stale",
+                                    "labels": {
+                                        "cupeler.org/managed-by": "cupeler"
+                                    },
+                                    "annotations": {
+                                        "cupeler.org/cupel-namespace": "default",
+                                        "cupeler.org/cupel-name": "demo",
+                                        "cupeler.org/run-seq": "1"
+                                    }
+                                }
+                            }]
+                        });
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(Bytes::from(ns_list.to_string())))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let epoch_slot = ActiveEpochSlot::new();
+            epoch_slot.set(LeadershipEpoch::new());
+            let guarded_client =
+                epoch_guarded_kube_client(kube::Client::new(svc, "default"), epoch_slot.clone());
+            let mut backend = KubeSandboxBackend::new(
+                guarded_client,
+                Handle::current(),
+                KubeSandboxConfig {
+                    controller_namespace: "cupeler-system".into(),
+                    egress_canary: None,
+                },
+            );
+
+            let call = tokio::task::spawn_blocking(move || {
+                backend.cleanup_unusable_sandboxes("default", "demo")
+            });
+
+            get_entered_rx.await.expect("GET NamespaceList must start");
+            epoch_slot.revoke_and_clear();
+            let _ = release_get_tx.send(());
+
+            let res = call.await.expect("join blocking");
+            assert!(
+                matches!(res, Err(SandboxError::Api(ref msg)) if msg.contains("leadership lost")),
+                "expected SandboxError::Api containing leadership lost, got {res:?}"
+            );
+            assert_eq!(
+                write_count.load(Ordering::SeqCst),
+                0,
+                "mock service must receive ZERO POST/DELETE requests after epoch revoke"
+            );
+        });
+    }
+
+    #[test]
+    fn standby_readyz_drops_on_empty_holder_takeover_403_and_500() {
+        run_async(async {
+            use std::sync::Mutex as StdMutex;
+
+            struct Shared {
+                lease: serde_json::Value,
+                put_error: Option<(StatusCode, &'static str)>,
+                put_attempts: usize,
+            }
+
+            let shared = Arc::new(StdMutex::new(Shared {
+                lease: json!({
+                    "apiVersion": "coordination.k8s.io/v1",
+                    "kind": "Lease",
+                    "metadata": {
+                        "name": "cupeler-leader",
+                        "namespace": "cupeler-system",
+                        "resourceVersion": "1"
+                    },
+                    "spec": {
+                        "holderIdentity": "",
+                        "leaseDurationSeconds": 15,
+                        "leaseTransitions": 1
+                    }
+                }),
+                put_error: Some((StatusCode::FORBIDDEN, "Forbidden")),
+                put_attempts: 0,
+            }));
+
+            let svc = service_fn({
+                let shared = Arc::clone(&shared);
+                move |req: Request<Body>| {
+                    let shared = Arc::clone(&shared);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        if path.contains("/leases") {
+                            let mut st = shared.lock().expect("lock");
+                            return match method {
+                                http::Method::GET => Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(st.lease.to_string())))
+                                        .expect("resp"),
+                                ),
+                                http::Method::PUT => {
+                                    st.put_attempts += 1;
+                                    if let Some((code, reason)) = st.put_error {
+                                        return Ok(Response::builder()
+                                            .status(code)
+                                            .header("content-type", "application/json")
+                                            .body(Body::from(Bytes::from(
+                                                json!({
+                                                    "kind": "Status",
+                                                    "apiVersion": "v1",
+                                                    "status": "Failure",
+                                                    "reason": reason,
+                                                    "message": reason,
+                                                    "code": code.as_u16()
+                                                })
+                                                .to_string(),
+                                            )))
+                                            .expect("resp"));
+                                    }
+                                    // Conflict simulates peer winning the race (healthy poll).
+                                    Ok(Response::builder()
+                                        .status(StatusCode::CONFLICT)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(
+                                            json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "reason": "Conflict",
+                                                "message": "Conflict",
+                                                "code": 409
+                                            })
+                                            .to_string(),
+                                        )))
+                                        .expect("resp"))
+                                }
+                                _ => Ok(Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Body::from(Bytes::new()))
+                                    .expect("resp")),
+                            };
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::from(Bytes::new()))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let client = kube::Client::new(svc, "default");
+            let cfg = RuntimeConfig {
+                namespace: Some("default".into()),
+                leader_elect: true,
+                leader: LeaderConfig {
+                    lease_name: "cupeler-leader".into(),
+                    lease_namespace: "cupeler-system".into(),
+                    identity: "standby-contender".into(),
+                    lease_duration_secs: 15,
+                    renew_deadline_secs: 10,
+                    retry_period_secs: 1,
+                },
+                metrics_bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                concurrency: 1,
+                error_requeue_secs: 1,
+                ..RuntimeConfig::default()
+            };
+
+            let (addr_tx, addr_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(run_controller_inner(
+                cfg,
+                client,
+                RuntimePorts {
+                    cluster: InMemoryCluster::default(),
+                    sandboxes: InMemorySandboxBackend::default(),
+                },
+                ActiveEpochSlot::new(),
+                async move {
+                    let _ = stop_rx.await;
+                },
+                Some(addr_tx),
+            ));
+
+            let addr = addr_rx.await.expect("http addr");
+
+            // Wait for PUT 403 -> /readyz stays 503.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while shared.lock().expect("lock").put_attempts < 1 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("empty-holder PUT 403 attempted");
+            assert!(
+                http_get(addr, "/readyz")
+                    .await
+                    .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+            );
+
+            // Recovery via 409 conflict -> /readyz flips to 200.
+            shared.lock().expect("lock").put_error = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if http_get(addr, "/readyz")
+                        .await
+                        .starts_with("HTTP/1.1 200 OK\r\n")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("standby /readyz must recover to 200 after 409");
+
+            // PUT 500 -> /readyz drops back to 503.
+            shared.lock().expect("lock").put_error =
+                Some((StatusCode::INTERNAL_SERVER_ERROR, "InternalError"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if http_get(addr, "/readyz")
+                        .await
+                        .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("standby /readyz must drop to 503 on empty-holder PUT 500");
 
             let _ = stop_tx.send(());
             assert!(task.await.expect("join").is_ok());

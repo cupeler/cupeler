@@ -2,8 +2,11 @@
 //! concurrency (`resourceVersion` CAS), fail-closed renewal deadlines, and
 //! best-effort release on graceful shutdown.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::{self, Either};
 use futures::pin_mut;
@@ -13,30 +16,55 @@ use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, PostParams};
 use tokio::sync::watch;
 
+use crate::runtime::ActiveEpochSlot;
+
 /// Wall-clock source returning a [`Timestamp`] (injectable for deterministic tests).
 pub type TimestampClockFn = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
-/// Resolves the default leader-election holder identity:
-/// `POD_NAME` -> `HOSTNAME` -> OS hostname -> `cupeler-<pid>`.
+/// Resolves a unique default leader-election holder identity using `env`:
+/// non-empty trimmed `POD_NAME` -> `HOSTNAME` -> OS hostname -> `"cupeler"`,
+/// suffixed with a fresh per-instance identifier (`-<pid>-<seq>-<rand>`).
+#[must_use]
+pub fn default_lease_identity_from_env<F>(env: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let base = env("POD_NAME")
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_string())
+        .or_else(|| {
+            env("HOSTNAME")
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_string())
+        })
+        .or_else(|| {
+            hostname::get().ok().and_then(|host| {
+                let s = host.to_string_lossy();
+                (!s.trim().is_empty()).then(|| s.trim().to_string())
+            })
+        })
+        .unwrap_or_else(|| "cupeler".to_string());
+
+    let pid = std::process::id();
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(nanos);
+    hasher.write_u64(seq);
+    let rand = hasher.finish() & 0xffff_ffff;
+    format!("{base}-{pid:x}-{seq:x}-{rand:08x}")
+}
+
+/// Resolves a unique default leader-election holder identity from process
+/// environment variables: `POD_NAME` -> `HOSTNAME` -> OS hostname -> `"cupeler"`,
+/// with a fresh per-instance suffix appended on every call.
 #[must_use]
 pub fn default_lease_identity() -> String {
-    if let Ok(val) = std::env::var("POD_NAME")
-        && !val.trim().is_empty()
-    {
-        return val.trim().to_string();
-    }
-    if let Ok(val) = std::env::var("HOSTNAME")
-        && !val.trim().is_empty()
-    {
-        return val.trim().to_string();
-    }
-    if let Ok(host) = hostname::get() {
-        let s = host.to_string_lossy();
-        if !s.trim().is_empty() {
-            return s.trim().to_string();
-        }
-    }
-    format!("cupeler-{}", std::process::id())
+    default_lease_identity_from_env(|k| std::env::var(k).ok())
 }
 
 /// Parameters controlling `Lease`-based leader election.
@@ -142,11 +170,20 @@ pub struct LeaseElector {
     clock: TimestampClockFn,
     leader_tx: watch::Sender<bool>,
     lease_healthy_tx: watch::Sender<bool>,
+    epoch_slot: Option<ActiveEpochSlot>,
     renew_deadline: Duration,
     retry_period: Duration,
     renew_deadline_at: Option<tokio::time::Instant>,
     observed: Option<(ObservedLeaseRecord, tokio::time::Instant)>,
     currently_leader: bool,
+}
+
+impl Drop for LeaseElector {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.epoch_slot {
+            slot.revoke_and_clear();
+        }
+    }
 }
 
 impl LeaseElector {
@@ -170,12 +207,20 @@ impl LeaseElector {
             clock,
             leader_tx,
             lease_healthy_tx,
+            epoch_slot: None,
             renew_deadline,
             retry_period,
             renew_deadline_at: None,
             observed: None,
             currently_leader: false,
         }
+    }
+
+    /// Attaches an [`ActiveEpochSlot`] that is synchronously revoked and cleared
+    /// whenever this elector loses, releases, or drops leadership.
+    pub(crate) fn with_epoch_slot(mut self, slot: ActiveEpochSlot) -> Self {
+        self.epoch_slot = Some(slot);
+        self
     }
 
     #[cfg(test)]
@@ -223,6 +268,9 @@ impl LeaseElector {
     }
 
     fn set_leader(&mut self, leader: bool) {
+        if !leader && let Some(slot) = &self.epoch_slot {
+            slot.revoke_and_clear();
+        }
         if self.currently_leader != leader {
             self.currently_leader = leader;
             let _ = self.leader_tx.send(leader);
@@ -248,6 +296,9 @@ impl LeaseElector {
         self.renew_deadline_at = None;
         if clear_observed {
             self.observed = None;
+        }
+        if let Some(slot) = &self.epoch_slot {
+            slot.revoke_and_clear();
         }
         self.set_leader(false);
     }
@@ -345,8 +396,13 @@ impl LeaseElector {
             {
                 Ok(_) => StepOutcome::AcquiredOrRenewed,
                 Err(err) => {
-                    tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire released leader lease");
-                    StepOutcome::EmptyHolder
+                    if is_conflict_or_not_found(&err) {
+                        tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire released leader lease");
+                        StepOutcome::EmptyHolder
+                    } else {
+                        tracing::warn!(error = %err, lease = %config.lease_name, "failed to acquire released leader lease");
+                        StepOutcome::TransientError
+                    }
                 }
             };
         }
@@ -377,8 +433,13 @@ impl LeaseElector {
             {
                 Ok(_) => StepOutcome::AcquiredOrRenewed,
                 Err(err) => {
-                    tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire expired leader lease");
-                    StepOutcome::ConflictOrReleased
+                    if is_conflict_or_not_found(&err) {
+                        tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire expired leader lease");
+                        StepOutcome::ConflictOrReleased
+                    } else {
+                        tracing::warn!(error = %err, lease = %config.lease_name, "failed to acquire expired leader lease");
+                        StepOutcome::TransientError
+                    }
                 }
             };
         }
@@ -584,6 +645,7 @@ mod tests {
         next_rv: u64,
         lease: Option<Value>,
         inject_error: Option<(StatusCode, &'static str)>,
+        inject_write_error: Option<(StatusCode, &'static str)>,
         force_replace_conflict: bool,
         get_delay: Option<Duration>,
         write_delay: Option<Duration>,
@@ -595,6 +657,7 @@ mod tests {
                 next_rv: 1,
                 lease: None,
                 inject_error: None,
+                inject_write_error: None,
                 force_replace_conflict: false,
                 get_delay: None,
                 write_delay: None,
@@ -648,6 +711,14 @@ mod tests {
                 }
                 let mut st = state.lock().expect("lock");
                 if let Some((code, reason)) = st.inject_error.take() {
+                    return Ok::<_, std::convert::Infallible>(status_response(
+                        code.as_u16(),
+                        reason,
+                    ));
+                }
+                if matches!(method.as_str(), "POST" | "PUT")
+                    && let Some((code, reason)) = st.inject_write_error.take()
+                {
                     return Ok::<_, std::convert::Infallible>(status_response(
                         code.as_u16(),
                         reason,
@@ -1125,6 +1196,202 @@ mod tests {
             let _ = stop_tx.send(true);
             task.await.expect("join");
             assert!(!*healthy_rx.borrow_and_update());
+        });
+    }
+
+    #[test]
+    fn default_lease_identity_same_hostname_elects_single_leader() {
+        run_async(async {
+            let env = |key: &str| (key == "HOSTNAME").then(|| "shared-host".to_string());
+            let id_a = default_lease_identity_from_env(env);
+            let id_b = default_lease_identity_from_env(env);
+            assert!(id_a.starts_with("shared-host-"), "got {id_a}");
+            assert!(id_b.starts_with("shared-host-"), "got {id_b}");
+            assert_ne!(id_a, id_b);
+
+            let now = Arc::new(Mutex::new(ts(5_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+
+            let mut elector_a = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config(&id_a),
+                Arc::clone(&clock),
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            let mut elector_b = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config(&id_b),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+
+            let a_leader = elector_a.step().await;
+            let b_leader = elector_b.step().await;
+            assert!(a_leader, "first elector should acquire the lease");
+            assert!(
+                !b_leader,
+                "second elector with same HOSTNAME must remain standby"
+            );
+            assert!(elector_a.is_leader());
+            assert!(!elector_b.is_leader());
+            let holder = state
+                .lock()
+                .expect("lock")
+                .lease
+                .as_ref()
+                .and_then(|l| l["spec"]["holderIdentity"].as_str())
+                .map(str::to_string);
+            assert_eq!(holder.as_deref(), Some(id_a.as_str()));
+        });
+    }
+
+    #[test]
+    fn takeover_replace_forbidden_and_server_error_mark_lease_unhealthy() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(6_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+
+            let mut elector = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("contender"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            let healthy_rx = elector.subscribe_lease_healthy();
+
+            // --- Empty-holder takeover errors: PUT 403 and PUT 500 ---
+            state.lock().expect("lock").lease = Some(json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {
+                    "name": "cupeler-leader",
+                    "namespace": "cupeler-system",
+                    "resourceVersion": "1"
+                },
+                "spec": {
+                    "holderIdentity": "",
+                    "leaseDurationSeconds": 1,
+                    "leaseTransitions": 1
+                }
+            }));
+
+            for (code, reason) in [
+                (StatusCode::FORBIDDEN, "Forbidden"),
+                (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            ] {
+                state.lock().expect("lock").inject_write_error = Some((code, reason));
+                assert!(!elector.step().await);
+                assert!(
+                    !*healthy_rx.borrow(),
+                    "empty-holder PUT {code} must mark lease_healthy=false"
+                );
+                // Recovery on next successful poll (conflict still counts as healthy API poll).
+                state.lock().expect("lock").force_replace_conflict = true;
+                assert!(!elector.step().await);
+                assert!(
+                    *healthy_rx.borrow(),
+                    "subsequent 409 poll must restore lease_healthy=true"
+                );
+            }
+
+            // --- Expired-holder takeover errors: PUT 403 and PUT 500 ---
+            state.lock().expect("lock").lease = Some(json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {
+                    "name": "cupeler-leader",
+                    "namespace": "cupeler-system",
+                    "resourceVersion": "2"
+                },
+                "spec": {
+                    "holderIdentity": "stale-holder",
+                    "leaseDurationSeconds": 1,
+                    "leaseTransitions": 2
+                }
+            }));
+
+            for (code, reason) in [
+                (StatusCode::FORBIDDEN, "Forbidden"),
+                (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            ] {
+                // Observe peer lease and wait out local monotonic leaseDurationSeconds (1s)
+                // (409 ConflictOrReleased clears prior_observed as required).
+                assert!(!elector.step().await);
+                assert!(*healthy_rx.borrow());
+                tokio::time::sleep(Duration::from_millis(1_050)).await;
+
+                state.lock().expect("lock").inject_write_error = Some((code, reason));
+                assert!(!elector.step().await);
+                assert!(
+                    state.lock().expect("lock").inject_write_error.is_none(),
+                    "expired-holder PUT {code} must have been dispatched"
+                );
+                assert!(
+                    !*healthy_rx.borrow(),
+                    "expired-holder PUT {code} must mark lease_healthy=false"
+                );
+                // Recovery on next successful poll (409 conflict is healthy).
+                state.lock().expect("lock").force_replace_conflict = true;
+                assert!(!elector.step().await);
+                assert!(
+                    *healthy_rx.borrow(),
+                    "subsequent 409 poll after expired-holder {code} must restore lease_healthy=true"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn epoch_slot_revoked_synchronously_on_step_down_and_drop() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(7_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+            let slot = ActiveEpochSlot::new();
+
+            let mut elector = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-slot"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            )
+            .with_epoch_slot(slot.clone());
+
+            assert!(elector.step().await);
+            let epoch1 = crate::runtime::LeadershipEpoch::new();
+            slot.set(epoch1.clone());
+            assert!(slot.is_active());
+            assert!(epoch1.is_active());
+
+            // 409 conflict on renew synchronously revokes both slot and epoch token.
+            state.lock().expect("lock").force_replace_conflict = true;
+            assert!(!elector.step().await);
+            assert!(!slot.is_active());
+            assert!(!epoch1.is_active());
+
+            // Dropping the elector also synchronously revokes the slot.
+            assert!(elector.step().await);
+            let epoch2 = crate::runtime::LeadershipEpoch::new();
+            slot.set(epoch2.clone());
+            assert!(slot.is_active());
+            drop(elector);
+            assert!(!slot.is_active());
+            assert!(!epoch2.is_active());
         });
     }
 }
