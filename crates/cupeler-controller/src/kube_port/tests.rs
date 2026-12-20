@@ -22,11 +22,13 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tower::service_fn;
 
-use super::{ClockFn, KubeClusterPort, KubeClusterPortConfig, map_kube_error};
+use super::{
+    ClockFn, KubeClusterPort, KubeClusterPortConfig, MIN_OBSERVATION_FRAMES, map_kube_error,
+};
 use crate::port::{
     CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, ClusterPort, DEFAULT_PAUSE_ANNOTATION,
     FENCE_PLAN_ANNOTATION, FENCED_BY_ANNOTATION, ObjectPreconditions,
-    PRE_FENCE_REPLICAS_ANNOTATION, PortError, TargetExpectedRevision,
+    PRE_FENCE_REPLICAS_ANNOTATION, PortError, ScrubTargetGuard, TargetExpectedRevision,
 };
 use crate::reconciler::{FINALIZER_NAME, ReconcileOutcome, reconcile_cupel};
 
@@ -217,6 +219,27 @@ fn merge_annotations(target: &mut Value, patch: &Value) {
                 anns.insert(k.clone(), v.clone());
             }
         }
+    }
+}
+
+fn apply_merge_patch(target: &mut Value, patch: &Value) {
+    if let Value::Object(patch_map) = patch {
+        if !target.is_object() {
+            *target = json!({});
+        }
+        let target_map = target.as_object_mut().expect("object");
+        for (k, v) in patch_map {
+            if v.is_null() {
+                target_map.remove(k);
+            } else if v.is_object() {
+                let entry = target_map.entry(k.clone()).or_insert_with(|| json!({}));
+                apply_merge_patch(entry, v);
+            } else {
+                target_map.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *target = patch.clone();
     }
 }
 
@@ -508,6 +531,38 @@ fn route_cluster(
             st.deployments.insert(key, incoming.clone());
             (StatusCode::OK, incoming)
         }
+        ("PATCH", ["apis", "apps", "v1", "namespaces", ns, "deployments", name]) => {
+            let patch: Value = serde_json::from_slice(body).expect("dep patch json");
+            let key = ((*ns).into(), (*name).into());
+            let Some(mut cur) = st.deployments.get(&key).cloned() else {
+                return status_err(404, "NotFound", "deployment not found");
+            };
+            if st.force_replace_conflict {
+                return status_err(409, "Conflict", "forced deploy conflict");
+            }
+            let exp_rv = patch
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            let cur_rv = cur
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            if exp_rv.is_some() && exp_rv != cur_rv {
+                return status_err(409, "Conflict", "dep rv mismatch");
+            }
+            let prev_spec = cur.get("spec").cloned();
+            let prev_gen = cur
+                .pointer("/metadata/generation")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            apply_merge_patch(&mut cur, &patch);
+            let next_rv = st.bump_rv();
+            let spec_changed = cur.get("spec") != prev_spec.as_ref();
+            cur["metadata"]["resourceVersion"] = json!(next_rv);
+            cur["metadata"]["generation"] =
+                json!(if spec_changed { prev_gen + 1 } else { prev_gen });
+            st.deployments.insert(key, cur.clone());
+            (StatusCode::OK, cur)
+        }
 
         // ReplicaSets & Pods
         ("GET", ["apis", "apps", "v1", "namespaces", ns, "replicasets"]) => {
@@ -604,7 +659,7 @@ fn route_cluster(
                 st.pods.retain(|(ns, _), _| ns != *name);
                 (
                     StatusCode::OK,
-                    json!({"kind": "Status", "status": "Success"}),
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Success"}),
                 )
             } else {
                 status_err(404, "NotFound", "ns not found")
@@ -889,6 +944,88 @@ fn route_cluster(
             (StatusCode::OK, incoming)
         }
         (
+            "PATCH",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+                "status",
+            ],
+        ) => {
+            if st.widget_status_subresource_404 {
+                return status_err(404, "NotFound", "status subresource absent");
+            }
+            let patch: Value = serde_json::from_slice(body).expect("widget status patch");
+            let key = ((*ns).into(), (*name).into());
+            let Some(mut cur) = st.widgets.get(&key).cloned() else {
+                return status_err(404, "NotFound", "widget not found");
+            };
+            let exp_rv = patch
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            let cur_rv = cur
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            if exp_rv.is_some() && exp_rv != cur_rv {
+                return status_err(409, "Conflict", "widget status rv mismatch");
+            }
+            if let Some(status_patch) = patch.get("status") {
+                if status_patch.is_null() {
+                    cur.as_object_mut().expect("obj").remove("status");
+                } else {
+                    let entry = cur
+                        .as_object_mut()
+                        .expect("obj")
+                        .entry("status")
+                        .or_insert_with(|| json!({}));
+                    apply_merge_patch(entry, status_patch);
+                    if entry.as_object().is_some_and(serde_json::Map::is_empty) {
+                        cur.as_object_mut().expect("obj").remove("status");
+                    }
+                }
+            }
+            let next_rv = st.bump_rv();
+            cur["metadata"]["resourceVersion"] = json!(next_rv);
+            st.widgets.insert(key, cur.clone());
+            (StatusCode::OK, cur)
+        }
+        (
+            "PATCH",
+            [
+                "apis",
+                "example.org",
+                "v1",
+                "namespaces",
+                ns,
+                "widgets",
+                name,
+            ],
+        ) => {
+            let patch: Value = serde_json::from_slice(body).expect("widget patch");
+            let key = ((*ns).into(), (*name).into());
+            let Some(mut cur) = st.widgets.get(&key).cloned() else {
+                return status_err(404, "NotFound", "widget not found");
+            };
+            let exp_rv = patch
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            let cur_rv = cur
+                .pointer("/metadata/resourceVersion")
+                .and_then(Value::as_str);
+            if exp_rv.is_some() && exp_rv != cur_rv {
+                return status_err(409, "Conflict", "widget rv mismatch");
+            }
+            apply_merge_patch(&mut cur, &patch);
+            let next_rv = st.bump_rv();
+            cur["metadata"]["resourceVersion"] = json!(next_rv);
+            st.widgets.insert(key, cur.clone());
+            (StatusCode::OK, cur)
+        }
+        (
             "DELETE",
             [
                 "apis",
@@ -936,6 +1073,7 @@ fn seed_demo_deployment(st: &mut MockClusterState) {
             },
             "spec": {
                 "replicas": 2,
+                "futureK8sField": true,
                 "selector": {"matchLabels": {"app": "demo-op"}},
                 "template": {
                     "metadata": {
@@ -1297,22 +1435,57 @@ fn discovery_crds_snapshot_and_observation_frames_work_end_to_end() {
         .insert(cm_gvr, ResourceScope::from_namespace(Some("other")));
 
     // Namespaced ResourceScope on a cluster-scoped resource (v1/namespaces) must not issue a LIST.
+    state.lock().expect("lock").namespaces.insert(
+        "dest-empty".into(),
+        json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "dest-empty", "uid": "ns-dest-empty", "resourceVersion": "1"}}),
+    );
+    state.lock().expect("lock").namespaces.insert(
+        "cupeler-assay-misref".into(),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "cupeler-assay-misref",
+                "uid": "ns-misref",
+                "labels": {"cupeler.org/managed-by": "cupeler", "cupeler.org/assay-id": "misref"}
+            }
+        }),
+    );
     let mut ns_fp = fp.clone();
     let ns_gvr = GvrSelector::core("v1", "namespaces");
     ns_fp.input_gvrs.insert(ns_gvr.clone());
     ns_fp
         .input_scopes
         .insert(ns_gvr, ResourceScope::from_namespace(Some("apps")));
+    let svc_gvr = GvrSelector::core("v1", "services");
+    ns_fp.creatable_output_scopes.insert(
+        svc_gvr,
+        ResourceScope::Namespaces(BTreeSet::from([
+            "dest-empty".into(),
+            "cupeler-assay-misref".into(),
+        ])),
+    );
 
     // Snapshot follows pagination, backfills missing apiVersion/kind, includes target-ns Lease, and fetches real Namespaces.
     let reqs_before_snap = state.lock().expect("lock").requests.len();
     let snap = port.snapshot_cluster(&ns_fp, "apps").expect("snapshot");
-    assert!(
-        !state.lock().expect("lock").requests[reqs_before_snap..]
-            .iter()
-            .any(|r| r.method == "GET" && r.path == "/api/v1/namespaces" && r.query.is_none()),
-        "cluster-scoped namespaces with namespaced ResourceScope must not issue unfiltered cluster-wide LIST"
-    );
+    {
+        let st = state.lock().expect("lock");
+        assert!(
+            !st.requests[reqs_before_snap..]
+                .iter()
+                .any(|r| r.method == "GET" && r.path == "/api/v1/namespaces" && r.query.is_none()),
+            "cluster-scoped namespaces with namespaced ResourceScope must not issue unfiltered cluster-wide LIST"
+        );
+        assert!(
+            st.requests[reqs_before_snap..].iter().any(|r| {
+                r.method == "GET"
+                    && r.path == "/apis/example.org/v1/widgets"
+                    && r.query.as_deref().is_some_and(|q| q.contains("limit=500"))
+            }),
+            "paginated dynamic LIST should request limit=500"
+        );
+    }
     assert!(
         snap.objects
             .contains_key(&ObjectKey::namespaced(widget_gvr.clone(), "apps", "w1"))
@@ -1342,6 +1515,20 @@ fn discovery_crds_snapshot_and_observation_frames_work_end_to_end() {
         GvrSelector::core("v1", "namespaces"),
         "other"
     )));
+    assert!(
+        snap.objects.contains_key(&ObjectKey::cluster(
+            GvrSelector::core("v1", "namespaces"),
+            "dest-empty"
+        )),
+        "empty creatable output namespace must be seeded"
+    );
+    assert!(
+        !snap.objects.contains_key(&ObjectKey::cluster(
+            GvrSelector::core("v1", "namespaces"),
+            "cupeler-assay-misref"
+        )),
+        "misreferenced sandbox namespace must never be seeded"
+    );
 
     // Observation frames record latest-by-time manager, collapse identical middle frames, and respect since_ts.
     let f1 = port
@@ -1430,6 +1617,51 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
                 "status": {"phase": "Failed"}
             }),
         );
+        // Terminating Pod whose 0-replica ReplicaSet was already GC'd (revisionHistoryLimit: 0).
+        st.pods.insert(
+            ("apps".into(), "demo-op-term-gc".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "demo-op-term-gc",
+                    "namespace": "apps",
+                    "labels": {"app": "demo-op"},
+                    "deletionTimestamp": "2026-12-19T12:00:00Z",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "demo-op-old-rs", "uid": "rs-uid-gc"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
+        // Pod owned by a different Deployment's ReplicaSet sharing the same label MUST be ignored.
+        st.replicasets.insert(
+            ("apps".into(), "other-rs".into()),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "other-rs",
+                    "namespace": "apps",
+                    "uid": "rs-uid-other",
+                    "labels": {"app": "demo-op"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "other-op", "uid": "uid-dep-other"}]
+                }
+            }),
+        );
+        st.pods.insert(
+            ("apps".into(), "other-p1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "other-p1",
+                    "namespace": "apps",
+                    "labels": {"app": "demo-op"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "other-rs", "uid": "rs-uid-other"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
     }
 
     let mut port = KubeClusterPort::new(
@@ -1441,7 +1673,30 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
     let st0 = port
         .target_workload_status("apps", &target_ref())
         .expect("status");
-    assert_eq!(st0.live_owned_pods, Some(1));
+    assert_eq!(
+        st0.live_owned_pods,
+        Some(2),
+        "must count active RS Pod + terminating GC'd-RS Pod while ignoring Failed and foreign-RS Pods"
+    );
+    {
+        let st = state.lock().expect("lock");
+        for path in [
+            "/apis/apps/v1/namespaces/apps/replicasets",
+            "/api/v1/namespaces/apps/pods",
+        ] {
+            assert!(
+                st.requests.iter().any(|r| {
+                    r.method == "GET"
+                        && r.path == path
+                        && r.query.as_deref().is_some_and(|q| {
+                            q.contains("labelSelector=app%3Ddemo-op")
+                                || q.contains("labelSelector=app=demo-op")
+                        })
+                }),
+                "expected labelSelector query on {path}"
+            );
+        }
+    }
     let rev0 = TargetExpectedRevision::from_status(&st0);
 
     // Wrong UID/generation rejected.
@@ -1517,8 +1772,8 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
     assert!(
         !state.lock().expect("lock").requests[reqs_before_mark..]
             .iter()
-            .any(|r| r.method == "PUT"),
-        "already-completed fence plan should not trigger a redundant PUT"
+            .any(|r| r.method == "PUT" || r.method == "PATCH"),
+        "already-completed fence plan should not trigger a redundant PUT/PATCH"
     );
 
     port.unfence_and_restart_target(
@@ -1627,7 +1882,22 @@ fn workload_status_drain_counting_and_control_mutations_match_contract() {
         Some("tok-clear")
     );
 
-    // 409 conflict on replace surfaces as PortError::Conflict.
+    // All 6 control mutations must use targeted PATCH, never full-struct PUT, preserving unknown fields.
+    {
+        let st = state.lock().expect("lock");
+        assert!(
+            !st.requests.iter().any(|r| r.method == "PUT"
+                && r.path == "/apis/apps/v1/namespaces/apps/deployments/demo-op"),
+            "control mutations must never issue full-struct Deployment PUT"
+        );
+        assert_eq!(
+            st.deployments[&("apps".into(), "demo-op".into())]["spec"]["futureK8sField"],
+            json!(true),
+            "unknown future Kubernetes Deployment fields must survive Merge PATCH"
+        );
+    }
+
+    // 409 conflict on patch surfaces as PortError::Conflict.
     state.lock().expect("lock").force_replace_conflict = true;
     let rev_c = TargetExpectedRevision::from_status(&st_cleared);
     assert!(matches!(
@@ -1647,6 +1917,15 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
     {
         let mut st = state.lock().expect("lock");
         seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["spec"]["replicas"] = json!(0);
+        dep["metadata"]["annotations"] = json!({
+            FENCED_BY_ANNOTATION: "apps/demo",
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-1","actions":[],"scrubCompleted":false}"#,
+        });
         st.services.insert(
             ("apps".into(), "fin-svc".into()),
             json!({
@@ -1661,6 +1940,14 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
                 }
             }),
         );
+        st.namespaces.insert(
+            "empty-ns-cluster".into(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": "empty-ns-cluster", "uid": "ns-empty-uid", "resourceVersion": "1"}
+            }),
+        );
         st.widgets.insert(
             ("apps".into(), "w1".into()),
             json!({
@@ -1670,7 +1957,27 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
                 "status": {"phase": "Ready"}
             }),
         );
+        st.widgets.insert(
+            ("apps".into(), "w2".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w2", "namespace": "apps", "uid": "w2-uid", "resourceVersion": "21"},
+                "status": {
+                    "parents": [
+                        {"controllerName": "demo-op", "conditions": []},
+                        {"controllerName": "other-op", "conditions": []}
+                    ]
+                }
+            }),
+        );
     }
+
+    let guard = ScrubTargetGuard {
+        expected: TargetExpectedRevision::new("uid-dep-1", 2),
+        fenced_by: "apps/demo".into(),
+        assay_id: Some("assay-1".into()),
+    };
 
     let mut port = KubeClusterPort::new(
         make_client(Arc::clone(&state), rt.handle()),
@@ -1684,9 +1991,9 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         uid: Some("svc-uid-1".into()),
         resource_version: Some("10".into()),
     };
-    port.delete_object("apps", &target_ref(), &svc_key, &svc_pre)
+    port.delete_object("apps", &target_ref(), &guard, &svc_key, &svc_pre)
         .expect("first delete");
-    port.delete_object("apps", &target_ref(), &svc_key, &svc_pre)
+    port.delete_object("apps", &target_ref(), &guard, &svc_key, &svc_pre)
         .expect("idempotent finalizing retry");
 
     // Follow-up GET 500 after DELETE 412 must surface as Transport (not Conflict).
@@ -1698,12 +2005,12 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         status_err(500, "InternalError", "transient read failure"),
     );
     assert!(matches!(
-        port.delete_object("apps", &target_ref(), &svc_key, &svc_pre),
+        port.delete_object("apps", &target_ref(), &guard, &svc_key, &svc_pre),
         Err(PortError::Transport(_))
     ));
     state.lock().expect("lock").injected_errors.clear();
 
-    // Verify exact impersonation headers were attached to DELETE and follow-up GET.
+    // Verify exact impersonation headers on DELETE and NO impersonation on post-412 follow-up GET.
     {
         let st = state.lock().expect("lock");
         let del_req = st
@@ -1723,30 +2030,145 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
                 "system:authenticated"
             ]
         );
+        let get_req = st
+            .requests
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/api/v1/namespaces/apps/services/fin-svc")
+            .expect("post-412 get req");
+        assert_eq!(
+            get_req.impersonate_user, None,
+            "post-412 delete verification GET must use cupeler's client without impersonation"
+        );
+        assert!(get_req.impersonate_groups.is_empty());
     }
 
-    // 2. strip_object_status: 403 on /status MUST return Forbidden without falling back to main PUT.
+    // Empty namespace string Some("") must resolve as cluster-scoped URL without `//`.
+    let empty_ns_key = ObjectKey {
+        gvr: GvrSelector::core("v1", "namespaces"),
+        namespace: Some(String::new()),
+        name: "empty-ns-cluster".into(),
+    };
+    port.delete_object(
+        "apps",
+        &target_ref(),
+        &guard,
+        &empty_ns_key,
+        &ObjectPreconditions::default(),
+    )
+    .expect("cluster delete with empty namespace string");
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/api/v1/namespaces/empty-ns-cluster")
+    );
+
+    // 2. strip_object_status: PUT /status 403 retries conditional PATCH /status on the *same* endpoint.
     let w_key = ObjectKey::namespaced(
         GvrSelector::new("example.org", "v1", "widgets"),
         "apps",
         "w1",
     );
+    let w2_key = ObjectKey::namespaced(
+        GvrSelector::new("example.org", "v1", "widgets"),
+        "apps",
+        "w2",
+    );
     let rule = StatusStripRule::whole_status(GvrSelector::new("example.org", "v1", "widgets"));
+    let slice_rule = StatusStripRule::shared_slice_by_field(
+        GvrSelector::new("example.org", "v1", "widgets"),
+        vec!["status".into(), "parents".into()],
+        "controllerName",
+        "demo-op",
+    );
     let w_pre = ObjectPreconditions {
         uid: Some("w1-uid".into()),
         resource_version: Some("20".into()),
     };
-    state.lock().expect("lock").injected_errors.insert(
-        (
-            "PUT".into(),
-            "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
-        ),
-        status_err(403, "Forbidden", "no status write"),
+    let w2_pre = ObjectPreconditions {
+        uid: Some("w2-uid".into()),
+        resource_version: Some("21".into()),
+    };
+    {
+        let mut st = state.lock().expect("lock");
+        st.injected_errors.insert(
+            (
+                "PUT".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+            ),
+            status_err(403, "Forbidden", "update denied; patch only"),
+        );
+        st.injected_errors.insert(
+            (
+                "PUT".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w2/status".into(),
+            ),
+            status_err(403, "Forbidden", "update denied; patch only"),
+        );
+    }
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &guard,
+        &w_key,
+        std::slice::from_ref(&rule),
+        &w_pre,
+    )
+    .expect("patch-only whole status strip");
+    assert!(
+        state.lock().expect("lock").widgets[&("apps".into(), "w1".into())]
+            .get("status")
+            .is_none()
     );
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &guard,
+        &w2_key,
+        std::slice::from_ref(&slice_rule),
+        &w2_pre,
+    )
+    .expect("patch-only shared slice status strip");
+    assert_eq!(
+        state.lock().expect("lock").widgets[&("apps".into(), "w2".into())]["status"]["parents"],
+        json!([{"controllerName": "other-op", "conditions": []}])
+    );
+    assert!(
+        !state.lock().expect("lock").requests.iter().any(|r| {
+            (r.method == "PUT" || r.method == "PATCH")
+                && (r.path == "/apis/example.org/v1/namespaces/apps/widgets/w1"
+                    || r.path == "/apis/example.org/v1/namespaces/apps/widgets/w2")
+        }),
+        "403 on /status must never fall back to main resource PUT/PATCH"
+    );
+
+    // 2b. Both PUT /status 403 AND PATCH /status 403 MUST return Forbidden without falling back to main.
+    {
+        let mut st = state.lock().expect("lock");
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "20"},
+                "status": {"phase": "Ready"}
+            }),
+        );
+        st.injected_errors.insert(
+            (
+                "PATCH".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets/w1/status".into(),
+            ),
+            status_err(403, "Forbidden", "no status patch either"),
+        );
+    }
     assert!(matches!(
         port.strip_object_status(
             "apps",
             &target_ref(),
+            &guard,
             &w_key,
             std::slice::from_ref(&rule),
             &w_pre
@@ -1754,14 +2176,11 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         Err(PortError::Forbidden(_))
     ));
     assert!(
-        !state
-            .lock()
-            .expect("lock")
-            .requests
-            .iter()
-            .any(|r| r.method == "PUT"
-                && r.path == "/apis/example.org/v1/namespaces/apps/widgets/w1"),
-        "403 on /status must never fall back to main resource PUT"
+        !state.lock().expect("lock").requests.iter().any(|r| {
+            (r.method == "PUT" || r.method == "PATCH")
+                && r.path == "/apis/example.org/v1/namespaces/apps/widgets/w1"
+        }),
+        "403 on /status PUT+PATCH must never fall back to main resource PUT/PATCH"
     );
 
     // 3. /status 404 falls back cleanly to main-resource PUT and strips status.
@@ -1773,6 +2192,7 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
     port.strip_object_status(
         "apps",
         &target_ref(),
+        &guard,
         &w_key,
         std::slice::from_ref(&rule),
         &w_pre,
@@ -1784,11 +2204,12 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
             .is_none()
     );
 
-    // 4. UID mismatch returns Conflict; no-op strip returns Ok without issuing PUT.
+    // 4. UID mismatch returns Conflict; no-op strip returns Ok without issuing PUT/PATCH.
     let reqs_before = state.lock().expect("lock").requests.len();
     port.strip_object_status(
         "apps",
         &target_ref(),
+        &guard,
         &w_key,
         std::slice::from_ref(&rule),
         &ObjectPreconditions {
@@ -1800,14 +2221,15 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
     assert!(
         !state.lock().expect("lock").requests[reqs_before..]
             .iter()
-            .any(|r| r.method == "PUT")
+            .any(|r| r.method == "PUT" || r.method == "PATCH")
     );
     assert!(matches!(
         port.strip_object_status(
             "apps",
             &target_ref(),
+            &guard,
             &w_key,
-            &[rule],
+            std::slice::from_ref(&rule),
             &ObjectPreconditions {
                 uid: Some("wrong-uid".into()),
                 resource_version: None,
@@ -1815,6 +2237,70 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
         ),
         Err(PortError::Conflict(_))
     ));
+
+    // 5. ScrubTargetGuard rejects UID swap and unfenced replicas > 0 with ZERO child writes.
+    {
+        let mut st = state.lock().expect("lock");
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["metadata"]["uid"] = json!("uid-dep-replaced");
+    }
+    let reqs_before_swap = state.lock().expect("lock").requests.len();
+    assert!(matches!(
+        port.delete_object("apps", &target_ref(), &guard, &svc_key, &svc_pre),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(matches!(
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            std::slice::from_ref(&rule),
+            &ObjectPreconditions::default(),
+        ),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_swap..]
+            .iter()
+            .any(|r| matches!(r.method.as_str(), "DELETE" | "PUT" | "PATCH")),
+        "UID-swapped target must reject scrub with zero child mutations"
+    );
+
+    {
+        let mut st = state.lock().expect("lock");
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["metadata"]["uid"] = json!("uid-dep-1");
+        dep["spec"]["replicas"] = json!(1);
+    }
+    let reqs_before_unfence = state.lock().expect("lock").requests.len();
+    assert!(matches!(
+        port.delete_object("apps", &target_ref(), &guard, &svc_key, &svc_pre),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(matches!(
+        port.strip_object_status(
+            "apps",
+            &target_ref(),
+            &guard,
+            &w_key,
+            &[rule],
+            &ObjectPreconditions::default(),
+        ),
+        Err(PortError::Conflict(_))
+    ));
+    assert!(
+        !state.lock().expect("lock").requests[reqs_before_unfence..]
+            .iter()
+            .any(|r| matches!(r.method.as_str(), "DELETE" | "PUT" | "PATCH")),
+        "unscaled target must reject scrub with zero child mutations"
+    );
 }
 
 #[test]
@@ -2251,4 +2737,425 @@ fn sandbox_namespace_filter_excludes_managed_and_preserves_user_namespaces() {
     assert!(frames[0].versions.contains_key(&user_ns_key));
     assert!(frames[0].versions.contains_key(&user_svc_key));
     assert!(frames[0].versions.contains_key(&live_svc_key));
+}
+
+#[test]
+fn count_live_owned_pods_handles_match_expressions_and_standalone_foreign_rs() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        st.deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep")["spec"]["selector"] = json!({
+            "matchLabels": {"app": "demo-op"},
+            "matchExpressions": [
+                {"key": "tier", "operator": "In", "values": ["ctrl", "ops"]},
+                {"key": "env", "operator": "NotIn", "values": ["canary"]},
+                {"key": "track", "operator": "Exists"},
+                {"key": "deprecated", "operator": "DoesNotExist"}
+            ]
+        });
+        // Standalone ReplicaSet with NO ownerReferences MUST be excluded from GC'd fallback.
+        st.replicasets.insert(
+            ("apps".into(), "standalone-rs".into()),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {"name": "standalone-rs", "namespace": "apps", "uid": "rs-standalone"}
+            }),
+        );
+        // Matching GC'd-RS Pod -> MUST be counted.
+        st.pods.insert(
+            ("apps".into(), "p-match".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "p-match",
+                    "namespace": "apps",
+                    "labels": {"app": "demo-op", "tier": "ctrl", "env": "prod", "track": "stable"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "gone-rs", "uid": "rs-gone"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
+        // Pod owned by standalone foreign ReplicaSet -> MUST be ignored even with matching labels.
+        st.pods.insert(
+            ("apps".into(), "p-standalone".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "p-standalone",
+                    "namespace": "apps",
+                    "labels": {"app": "demo-op", "tier": "ctrl", "env": "prod", "track": "stable"},
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "standalone-rs", "uid": "rs-standalone"}]
+                },
+                "status": {"phase": "Running"}
+            }),
+        );
+        // Pods violating each matchExpression operator -> MUST be ignored.
+        for (name, labels) in [
+            (
+                "p-bad-in",
+                json!({"app": "demo-op", "tier": "web", "env": "prod", "track": "stable"}),
+            ),
+            (
+                "p-bad-notin",
+                json!({"app": "demo-op", "tier": "ops", "env": "canary", "track": "stable"}),
+            ),
+            (
+                "p-bad-exists",
+                json!({"app": "demo-op", "tier": "ops", "env": "prod"}),
+            ),
+            (
+                "p-bad-dne",
+                json!({"app": "demo-op", "tier": "ops", "env": "prod", "track": "stable", "deprecated": "1"}),
+            ),
+        ] {
+            st.pods.insert(
+                ("apps".into(), name.into()),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": name,
+                        "namespace": "apps",
+                        "labels": labels,
+                        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "gone-rs", "uid": "rs-gone"}]
+                    },
+                    "status": {"phase": "Running"}
+                }),
+            );
+        }
+    }
+
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let st0 = port
+        .target_workload_status("apps", &target_ref())
+        .expect("status");
+    assert_eq!(st0.live_owned_pods, Some(1));
+
+    let st = state.lock().expect("lock");
+    for path in [
+        "/apis/apps/v1/namespaces/apps/replicasets",
+        "/api/v1/namespaces/apps/pods",
+    ] {
+        let req = st
+            .requests
+            .iter()
+            .find(|r| r.method == "GET" && r.path == path)
+            .expect("list req");
+        let q = req.query.as_deref().expect("labelSelector query");
+        assert!(q.contains("labelSelector="), "expected labelSelector: {q}");
+        assert!(q.contains("tier") && q.contains("notin") && q.contains("deprecated"));
+    }
+}
+
+#[test]
+fn observation_frames_isolate_interleaved_footprints_for_same_target() {
+    use cupeler_core::quiescence::{
+        QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence_with_attribution,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.configmaps.insert(
+            ("apps".into(), "cm1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "cm1", "namespace": "apps", "uid": "cm-1", "resourceVersion": "1"}
+            }),
+        );
+        st.services.insert(
+            ("apps".into(), "svc1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "svc1", "namespace": "apps", "uid": "svc-1", "resourceVersion": "1"}
+            }),
+        );
+    }
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let port = KubeClusterPort::with_clock(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let mut fp_cm = DiscoveredFootprint::default();
+    fp_cm.input_gvrs.insert(cm_gvr.clone());
+    fp_cm
+        .input_scopes
+        .insert(cm_gvr, ResourceScope::from_namespace(Some("apps")));
+
+    let svc_gvr = GvrSelector::core("v1", "services");
+    let mut fp_svc = DiscoveredFootprint::default();
+    fp_svc.input_gvrs.insert(svc_gvr.clone());
+    fp_svc
+        .input_scopes
+        .insert(svc_gvr, ResourceScope::from_namespace(Some("apps")));
+
+    let mut last_cm = Vec::new();
+    let mut last_svc = Vec::new();
+    for t in [1_000, 1_015, 1_030, 1_060] {
+        now.store(t, Ordering::SeqCst);
+        last_cm = port
+            .observation_frames("apps", &target_ref(), &fp_cm, None)
+            .expect("cm frames");
+        last_svc = port
+            .observation_frames("apps", &target_ref(), &fp_svc, None)
+            .expect("svc frames");
+    }
+    let attr = QuiescenceAttribution::default();
+    assert!(matches!(
+        evaluate_quiescence_with_attribution(&last_cm, 30, 3, &attr, None),
+        QuiescenceVerdict::Quiescent { .. }
+    ));
+    assert!(matches!(
+        evaluate_quiescence_with_attribution(&last_svc, 30, 3, &attr, None),
+        QuiescenceVerdict::Quiescent { .. }
+    ));
+}
+
+#[test]
+fn crd_webhook_conversion_normalizes_single_version_and_fails_closed_multi_version() {
+    use cupeler_sandbox::backend::SandboxError;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.crds.insert(
+            "widgets.example.org".into(),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "widgets.example.org"},
+                "spec": {
+                    "group": "example.org",
+                    "names": {"plural": "widgets", "kind": "Widget"},
+                    "scope": "Namespaced",
+                    "conversion": {
+                        "strategy": "Webhook",
+                        "webhook": {
+                            "conversionReviewVersions": ["v1"],
+                            "clientConfig": {"url": "https://webhook.example.org/convert"}
+                        }
+                    },
+                    "versions": [
+                        {"name": "v1", "served": true, "storage": true},
+                        {"name": "v1beta1", "served": true, "storage": false}
+                    ]
+                },
+                "status": {"storedVersions": ["v1"]}
+            }),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    // Single storage-matched version rewrites Webhook -> None and drops webhook config.
+    let single = port
+        .crd_manifests_for_gvrs(&BTreeSet::from([GvrSelector::new(
+            "example.org",
+            "v1",
+            "widgets",
+        )]))
+        .expect("single-version webhook normalized");
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single[0].pointer("/spec/conversion"),
+        Some(&json!({"strategy": "None"}))
+    );
+
+    // Multi-version or non-storage version request fails closed with InvalidManifest.
+    let multi_err = port
+        .crd_manifests_for_gvrs(&BTreeSet::from([
+            GvrSelector::new("example.org", "v1", "widgets"),
+            GvrSelector::new("example.org", "v1beta1", "widgets"),
+        ]))
+        .expect_err("multi-version webhook must fail closed");
+    assert!(matches!(
+        multi_err,
+        PortError::Sandbox(SandboxError::InvalidManifest(_))
+    ));
+
+    let non_storage_err = port
+        .crd_manifests_for_gvrs(&BTreeSet::from([GvrSelector::new(
+            "example.org",
+            "v1beta1",
+            "widgets",
+        )]))
+        .expect_err("non-storage webhook version must fail closed");
+    assert!(matches!(
+        non_storage_err,
+        PortError::Sandbox(SandboxError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn max_observation_frames_clamps_to_oscillation_detection_floor() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let port = KubeClusterPort::with_clock(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_frames: 2,
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(cm_gvr.clone());
+    fp.input_scopes
+        .insert(cm_gvr, ResourceScope::from_namespace(Some("apps")));
+
+    let mut frames = Vec::new();
+    for rv in 1..=6u64 {
+        now.store(1_000 + rv * 5, Ordering::SeqCst);
+        state.lock().expect("lock").configmaps.insert(
+            ("apps".into(), "cm1".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "cm1", "namespace": "apps", "uid": "cm-1", "resourceVersion": rv.to_string()}
+            }),
+        );
+        frames = port
+            .observation_frames("apps", &target_ref(), &fp, None)
+            .expect("frames");
+    }
+    assert_eq!(MIN_OBSERVATION_FRAMES, 5);
+    assert_eq!(frames.len(), MIN_OBSERVATION_FRAMES);
+}
+
+#[test]
+fn inspect_target_excludes_rolebindings_in_sandbox_namespaces() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        seed_demo_rbac(&mut st);
+        st.namespaces.insert(
+            "cupeler-assay-live".into(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": "cupeler-assay-live",
+                    "uid": "ns-sb-live",
+                    "labels": {
+                        "cupeler.org/managed-by": "cupeler",
+                        "cupeler.org/assay-id": "live"
+                    }
+                }
+            }),
+        );
+        st.roles.insert(
+            ("cupeler-assay-live".into(), "sb-secret-reader".into()),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "sb-secret-reader", "namespace": "cupeler-assay-live"},
+                "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "watch"]}]
+            }),
+        );
+        st.role_bindings.insert(
+            ("cupeler-assay-live".into(), "sb-rb".into()),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": "sb-rb", "namespace": "cupeler-assay-live"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "sb-secret-reader"},
+                "subjects": [{"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": "system:authenticated"}]
+            }),
+        );
+        st.roles.insert(
+            ("apps".into(), "normal-reader".into()),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "normal-reader", "namespace": "apps"},
+                "rules": [{"apiGroups": [""], "resources": ["endpoints"], "verbs": ["get", "list"]}]
+            }),
+        );
+        st.role_bindings.insert(
+            ("apps".into(), "normal-rb".into()),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": "normal-rb", "namespace": "apps"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "normal-reader"},
+                "subjects": [{"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": "system:authenticated"}]
+            }),
+        );
+    }
+
+    let port = KubeClusterPort::new(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let info = port.inspect_target("apps", &target_ref()).expect("inspect");
+    assert!(
+        !info
+            .rbac_rules
+            .iter()
+            .any(|r| r.namespace.as_deref() == Some("cupeler-assay-live")),
+        "RoleBindings inside active sandbox namespaces must be excluded from RBAC discovery"
+    );
+    assert!(
+        info.rbac_rules
+            .iter()
+            .any(|r| r.namespace.as_deref() == Some("apps")
+                && r.resources.contains(&"endpoints".to_string())),
+        "RoleBindings in normal namespaces must still be collected"
+    );
 }

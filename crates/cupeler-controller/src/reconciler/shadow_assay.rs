@@ -190,17 +190,33 @@ pub(super) fn provision_sandbox(
             )));
         }
     }
-    let mut crd_gvrs = params.observable_gvrs.clone();
-    for key in params.seed.objects.keys() {
-        crd_gvrs.insert(key.gvr.clone());
-    }
-    for key in &params.seed.stripped_children {
-        crd_gvrs.insert(key.gvr.clone());
-    }
-    for key in params.seed.external_status_replay_map.keys() {
-        crd_gvrs.insert(key.gvr.clone());
-    }
-    let crds = cluster.crd_manifests_for_gvrs(&crd_gvrs)?;
+    let crd_gvrs = cupeler_sandbox::kube_backend::compute_effective_gvrs(
+        &params.observable_gvrs,
+        &params.seed,
+    );
+    let crds = match cluster.crd_manifests_for_gvrs(&crd_gvrs) {
+        Ok(crds) => crds,
+        Err(PortError::Sandbox(SandboxError::InvalidManifest(msg))) => {
+            return finish_timeout_or_failure(
+                ctx,
+                TerminalAssayOutcome {
+                    assay_id: params.assay_id.to_string(),
+                    run_seq: params.run_seq,
+                    verdict: AssayVerdict::SandboxFailed,
+                    reason: "SandboxFailed",
+                    message: msg,
+                    drift_class: None,
+                    rv: params.rv,
+                    has_wildcard_rbac: params.has_wildcard_rbac,
+                    has_unversioned_crd: params.has_unversioned_crd,
+                },
+                cluster,
+                sandboxes,
+            )
+            .map(Some);
+        }
+        Err(err) => return Err(err),
+    };
 
     let req = SandboxRequest {
         assay_id: params.assay_id.to_string(),

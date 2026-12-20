@@ -479,19 +479,21 @@ impl ClusterPort for ModelClusterPort {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
         self.check_sticky_scrub_fault()?;
         self.consume_fault()?;
         self.inner
-            .delete_object(target_ns, target_ref, key, preconditions)
+            .delete_object(target_ns, target_ref, guard, key, preconditions)
     }
 
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
@@ -499,7 +501,7 @@ impl ClusterPort for ModelClusterPort {
         self.check_sticky_scrub_fault()?;
         self.consume_fault()?;
         self.inner
-            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+            .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
     }
 }
 

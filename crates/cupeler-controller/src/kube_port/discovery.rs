@@ -9,9 +9,11 @@ use cupeler_core::discovery::{
     ControllerTargetInfo, DiscoveredFootprint, RbacRule, ResourceScope,
     builtin_group_default_version,
 };
+use cupeler_core::hash::DeterministicHasher;
 use cupeler_core::ownership::is_noise_gvr;
 use cupeler_core::quiescence::{ObjectVersionSample, ObservationFrame};
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
+use cupeler_sandbox::backend::SandboxError;
 use cupeler_sandbox::manifests::{
     SANDBOX_NAMESPACE_LABEL_SELECTOR, SANDBOX_NAMESPACE_PREFIX, is_sandbox_namespace,
 };
@@ -24,11 +26,11 @@ use k8s_openapi::api::rbac::v1::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{APIGroupList, APIResourceList, Time};
 use kube::api::{Api, ListParams};
 use kube::core::{ApiResource, DynamicObject};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
-    CachedResourceMeta, KubeClusterPort, api_resource_for_gvr, is_status_code, list_all_dynamic,
-    list_all_typed, list_all_typed_with_params, map_kube_error,
+    CachedResourceMeta, KubeClusterPort, api_resource_for_gvr, is_status_code, list_all_typed,
+    list_all_typed_with_params, map_kube_error,
 };
 use crate::port::{PortError, validate_target_ref};
 
@@ -234,19 +236,14 @@ impl SandboxNamespaceFilter {
         })
     }
 
-    async fn is_excluded(
+    async fn is_namespace_excluded(
         &mut self,
         client: &kube::Client,
-        key: &ObjectKey,
+        ns_name: &str,
     ) -> Result<bool, PortError> {
-        let candidate = if key.gvr.group.is_empty() && key.gvr.resource == "namespaces" {
-            Some(key.name.as_str())
-        } else {
-            key.namespace.as_deref()
-        };
-        let Some(ns_name) = candidate.filter(|n| !n.is_empty()) else {
+        if ns_name.is_empty() {
             return Ok(false);
-        };
+        }
         if self.sandbox_namespaces.contains(ns_name) {
             return Ok(true);
         }
@@ -264,6 +261,22 @@ impl SandboxNamespaceFilter {
         }
         self.non_sandbox_checked.insert(ns_name.to_string());
         Ok(false)
+    }
+
+    async fn is_excluded(
+        &mut self,
+        client: &kube::Client,
+        key: &ObjectKey,
+    ) -> Result<bool, PortError> {
+        let candidate = if key.gvr.group.is_empty() && key.gvr.resource == "namespaces" {
+            Some(key.name.as_str())
+        } else {
+            key.namespace.as_deref()
+        };
+        match candidate {
+            Some(ns_name) => self.is_namespace_excluded(client, ns_name).await,
+            None => Ok(false),
+        }
     }
 }
 
@@ -374,11 +387,18 @@ impl KubeClusterPort {
             }
         }
 
+        let mut sandbox_filter = SandboxNamespaceFilter::load(&self.client).await?;
         let rbs: Api<RoleBinding> = Api::all(self.client.clone());
         for rb in list_all_typed(&rbs).await.map_err(map_kube_error)? {
             let Some(rb_ns) = rb.metadata.namespace.as_deref().filter(|n| !n.is_empty()) else {
                 continue;
             };
+            if sandbox_filter
+                .is_namespace_excluded(&self.client, rb_ns)
+                .await?
+            {
+                continue;
+            }
             let matches = rb
                 .subjects
                 .as_deref()
@@ -584,12 +604,19 @@ impl KubeClusterPort {
         &self,
         gvrs: &BTreeSet<GvrSelector>,
     ) -> Result<Vec<Value>, PortError> {
-        let crd_names: BTreeSet<String> = gvrs
-            .iter()
-            .filter(|gvr| builtin_group_default_version(&gvr.group).is_none())
-            .map(|gvr| format!("{}.{}", gvr.resource, gvr.group))
-            .collect();
-        if crd_names.is_empty() {
+        let mut requested_by_crd: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for gvr in gvrs {
+            if builtin_group_default_version(&gvr.group).is_some() {
+                continue;
+            }
+            let entry = requested_by_crd
+                .entry(format!("{}.{}", gvr.resource, gvr.group))
+                .or_default();
+            if !gvr.version.is_empty() {
+                entry.insert(gvr.version.as_str());
+            }
+        }
+        if requested_by_crd.is_empty() {
             return Ok(Vec::new());
         }
         let crd_ar = ApiResource {
@@ -600,8 +627,8 @@ impl KubeClusterPort {
             plural: "customresourcedefinitions".into(),
         };
         let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &crd_ar);
-        let mut out = Vec::with_capacity(crd_names.len());
-        for name in crd_names {
+        let mut out = Vec::with_capacity(requested_by_crd.len());
+        for (name, requested_versions) in requested_by_crd {
             let Some(obj) = api.get_opt(&name).await.map_err(map_kube_error)? else {
                 continue;
             };
@@ -629,24 +656,28 @@ impl KubeClusterPort {
                     );
                 }
             }
+            normalize_crd_conversion(&name, &mut val, &requested_versions)?;
             out.push(val);
         }
         Ok(out)
     }
 
-    async fn list_gvr_in_scope(
+    async fn for_each_gvr_object_in_scope<F>(
         &self,
         gvr: &GvrSelector,
         scope: &ResourceScope,
         sandbox_filter: &mut SandboxNamespaceFilter,
-    ) -> Result<Vec<StoredObject>, PortError> {
+        mut on_object: F,
+    ) -> Result<(), PortError>
+    where
+        F: FnMut(StoredObject),
+    {
         let ar = api_resource_for_gvr(gvr);
         let namespaced = self.is_gvr_namespaced(gvr);
         if !namespaced && matches!(scope, ResourceScope::Namespaces(_)) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let cached_kind = self.cached_kind_for_gvr(gvr);
-        let mut out = Vec::new();
         let apis: Vec<Api<DynamicObject>> = match (namespaced, scope) {
             (true, ResourceScope::Namespaces(ns_set)) => ns_set
                 .iter()
@@ -656,29 +687,44 @@ impl KubeClusterPort {
             _ => vec![Api::all_with(self.client.clone(), &ar)],
         };
         for api in apis {
-            let (items, list_kind) = match list_all_dynamic(&api).await {
-                Ok(pair) => pair,
-                Err(ref err) if is_status_code(err, 404) => continue,
-                Err(err) => return Err(map_kube_error(err)),
-            };
-            let item_kind = list_kind
-                .as_deref()
-                .and_then(|k| k.strip_suffix("List"))
-                .filter(|k| !k.is_empty())
-                .or(cached_kind.as_deref());
-            for item in &items {
-                if let Some(stored) = dynamic_object_to_stored(gvr, &ar, item_kind, item)? {
-                    if sandbox_filter
-                        .is_excluded(&self.client, &stored.key)
-                        .await?
-                    {
-                        continue;
+            let mut list_kind: Option<String> = None;
+            let mut continue_token: Option<String> = None;
+            loop {
+                let mut lp = ListParams::default().limit(super::DEFAULT_LIST_PAGE_LIMIT);
+                if let Some(tok) = continue_token.as_deref() {
+                    lp = lp.continue_token(tok);
+                }
+                let page = match api.list(&lp).await.map_err(map_kube_error) {
+                    Ok(page) => page,
+                    Err(PortError::NotFound(_)) => break,
+                    Err(err) => return Err(err),
+                };
+                if list_kind.is_none() && !page.types.kind.is_empty() {
+                    list_kind = Some(page.types.kind);
+                }
+                let item_kind = list_kind
+                    .as_deref()
+                    .and_then(|k| k.strip_suffix("List"))
+                    .filter(|k| !k.is_empty())
+                    .or(cached_kind.as_deref());
+                for item in &page.items {
+                    if let Some(stored) = dynamic_object_to_stored(gvr, &ar, item_kind, item)? {
+                        if sandbox_filter
+                            .is_excluded(&self.client, &stored.key)
+                            .await?
+                        {
+                            continue;
+                        }
+                        on_object(stored);
                     }
-                    out.push(stored);
+                }
+                continue_token = page.metadata.continue_.filter(|c| !c.is_empty());
+                if continue_token.is_none() {
+                    break;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub(super) async fn snapshot_cluster_async(
@@ -697,25 +743,26 @@ impl KubeClusterPort {
             if is_noise_gvr(gvr) {
                 continue;
             }
-            for obj in self
-                .list_gvr_in_scope(gvr, scope, &mut sandbox_filter)
-                .await?
-            {
+            self.for_each_gvr_object_in_scope(gvr, scope, &mut sandbox_filter, |obj| {
                 if footprint.allows_any(&obj.key) {
                     snap.insert(obj);
                 }
-            }
+            })
+            .await?;
         }
 
         if !target_ns.is_empty() {
             let lease_gvr = GvrSelector::new("coordination.k8s.io", "v1", "leases");
             let lease_scope = ResourceScope::from_namespace(Some(target_ns));
-            for obj in self
-                .list_gvr_in_scope(&lease_gvr, &lease_scope, &mut sandbox_filter)
-                .await?
-            {
-                snap.insert(obj);
-            }
+            self.for_each_gvr_object_in_scope(
+                &lease_gvr,
+                &lease_scope,
+                &mut sandbox_filter,
+                |obj| {
+                    snap.insert(obj);
+                },
+            )
+            .await?;
         }
 
         let mut referenced_namespaces: BTreeSet<String> = snap
@@ -726,14 +773,32 @@ impl KubeClusterPort {
         if !target_ns.is_empty() {
             referenced_namespaces.insert(target_ns.to_string());
         }
+        for scope in footprint.creatable_output_scopes.values() {
+            if let ResourceScope::Namespaces(ns_set) = scope {
+                for ns in ns_set {
+                    if !ns.is_empty() {
+                        referenced_namespaces.insert(ns.clone());
+                    }
+                }
+            }
+        }
         let ns_gvr = GvrSelector::core("v1", "namespaces");
         let ns_api: Api<Namespace> = Api::all(self.client.clone());
         for ns in referenced_namespaces {
+            if sandbox_filter
+                .is_namespace_excluded(&self.client, &ns)
+                .await?
+            {
+                continue;
+            }
             let ns_key = ObjectKey::cluster(ns_gvr.clone(), &ns);
             if snap.objects.contains_key(&ns_key) {
                 continue;
             }
             if let Some(ns_obj) = ns_api.get_opt(&ns).await.map_err(map_kube_error)? {
+                if is_sandbox_namespace(&ns_obj) {
+                    continue;
+                }
                 let mut raw = serde_json::to_value(&ns_obj)
                     .map_err(|err| PortError::Invalid(err.to_string()))?;
                 if let Some(map) = raw.as_object_mut() {
@@ -768,6 +833,7 @@ impl KubeClusterPort {
         validate_target_ref(target_ref)?;
         let target_ns = target_ref.namespace.as_deref().unwrap_or(ns);
         let scoped = collect_scoped_gvrs(footprint);
+        let scope_key = scope_fingerprint(&scoped);
         let mut sandbox_filter = if scoped.is_empty() {
             SandboxNamespaceFilter::default()
         } else {
@@ -780,12 +846,9 @@ impl KubeClusterPort {
             if is_noise_gvr(gvr) {
                 continue;
             }
-            for obj in self
-                .list_gvr_in_scope(gvr, scope, &mut sandbox_filter)
-                .await?
-            {
+            self.for_each_gvr_object_in_scope(gvr, scope, &mut sandbox_filter, |obj| {
                 if !footprint.allows_any(&obj.key) {
-                    continue;
+                    return;
                 }
                 let sample = ObjectVersionSample {
                     generation: obj.generation(),
@@ -794,7 +857,8 @@ impl KubeClusterPort {
                     field_owners: obj.managed_field_path_owners(),
                 };
                 versions.insert(obj.key, sample);
-            }
+            })
+            .await?;
         }
         let scan_finished_at = (self.clock)();
 
@@ -803,7 +867,7 @@ impl KubeClusterPort {
             .lock()
             .map_err(|_| PortError::Transport("observation history lock poisoned".into()))?;
         let history = guard
-            .entry((target_ns.to_string(), target_ref.name.clone()))
+            .entry((target_ns.to_string(), target_ref.name.clone(), scope_key))
             .or_default();
 
         let (timestamp_secs, changed) = match history.back() {
@@ -842,6 +906,83 @@ impl KubeClusterPort {
             .cloned()
             .collect())
     }
+}
+
+fn normalize_crd_conversion(
+    name: &str,
+    val: &mut Value,
+    requested_versions: &BTreeSet<&str>,
+) -> Result<(), PortError> {
+    if val
+        .pointer("/spec/conversion/strategy")
+        .and_then(Value::as_str)
+        != Some("Webhook")
+    {
+        return Ok(());
+    }
+    let mut storage_versions: BTreeSet<String> = BTreeSet::new();
+    for v in val
+        .pointer("/spec/versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if v.get("storage").and_then(Value::as_bool).unwrap_or(false)
+            && let Some(ver) = v.get("name").and_then(Value::as_str)
+            && !ver.is_empty()
+        {
+            storage_versions.insert(ver.to_string());
+        }
+    }
+    for ver in val
+        .pointer("/status/storedVersions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !ver.is_empty() {
+            storage_versions.insert(ver.to_string());
+        }
+    }
+    let single_version_safe = requested_versions.len() <= 1
+        && (storage_versions.is_empty()
+            || (storage_versions.len() == 1
+                && requested_versions
+                    .iter()
+                    .all(|v| storage_versions.contains(*v))));
+    if single_version_safe {
+        if let Some(spec) = val.get_mut("spec").and_then(Value::as_object_mut) {
+            spec.insert("conversion".into(), json!({ "strategy": "None" }));
+        }
+        return Ok(());
+    }
+    Err(PortError::Sandbox(SandboxError::InvalidManifest(format!(
+        "CRD `{name}` uses conversion strategy `Webhook` across multiple versions (requested={requested_versions:?}, storage={storage_versions:?}), which cannot execute in the air-gapped scratch control plane"
+    ))))
+}
+
+fn scope_fingerprint(scoped: &BTreeMap<GvrSelector, ResourceScope>) -> String {
+    let mut h = DeterministicHasher::new();
+    for (gvr, scope) in scoped {
+        if is_noise_gvr(gvr) {
+            continue;
+        }
+        h.write_str(&gvr.group);
+        h.write_str(&gvr.version);
+        h.write_str(&gvr.resource);
+        match scope {
+            ResourceScope::Cluster => h.write_delimited(&[1]),
+            ResourceScope::Namespaces(ns_set) => {
+                h.write_delimited(&[2]);
+                h.write_usize(ns_set.len());
+                for ns in ns_set {
+                    h.write_str(ns);
+                }
+            }
+        }
+    }
+    h.finish_hex()
 }
 
 fn version_maps_differ(

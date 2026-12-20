@@ -859,17 +859,19 @@ impl ClusterPort for FailOnceCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
         self.inner
-            .delete_object(target_ns, target_ref, key, preconditions)
+            .delete_object(target_ns, target_ref, guard, key, preconditions)
     }
 
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
@@ -881,7 +883,7 @@ impl ClusterPort for FailOnceCluster {
             ));
         }
         self.inner
-            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+            .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
     }
 }
 
@@ -1625,21 +1627,24 @@ fn persistent_spec_mismatch_bounds_retries_and_backs_off() {
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -2141,10 +2146,29 @@ fn scrub_enforces_preconditions_rbac_and_max_scrub_ops_blast_radius() {
 
     // Preconditions reject UID / RV mismatch, and RBAC rejects unauthorized Secret delete.
     let target_ref = sample_cupel(AssayMode::Remediate).spec.target_ref;
+    let guard = {
+        let w = cluster
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.replicas = 0;
+        w.annotations
+            .insert(FENCED_BY_ANNOTATION.into(), "minkgw-system/cpl".into());
+        w.annotations.insert(
+            FENCE_PLAN_ANNOTATION.into(),
+            r#"{"assayId":"test-a1","actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1}"#.into(),
+        );
+        crate::port::ScrubTargetGuard {
+            expected: crate::port::TargetExpectedRevision::new(w.uid.clone(), w.generation.max(1)),
+            fenced_by: "minkgw-system/cpl".into(),
+            assay_id: Some("test-a1".into()),
+        }
+    };
     assert!(matches!(
         cluster.delete_object(
             "minkgw-system",
             &target_ref,
+            &guard,
             &k1,
             &ObjectPreconditions {
                 uid: Some("wrong-uid".into()),
@@ -2158,6 +2182,7 @@ fn scrub_enforces_preconditions_rbac_and_max_scrub_ops_blast_radius() {
         cluster.delete_object(
             "minkgw-system",
             &target_ref,
+            &guard,
             &sec_key,
             &ObjectPreconditions::default(),
         ),
@@ -2357,21 +2382,23 @@ fn active_assay_poll_skips_prod_snapshot_and_status_conflict_keeps_sandbox() {
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.0.delete_object(target_ns, target_ref, key, pre)
+            self.0.delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.0
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -2691,6 +2718,118 @@ fn forbidden_scrub_prevented_pre_fence_and_aborted_post_fence() {
     assert_eq!(st_b.conditions[0].reason, "ScrubAbandoned");
     assert_eq!(st_b.remediation_attempts, 1);
     assert!(st_b.active_target_lock.is_none());
+
+    // Part C: list/watch-only on tcproutes (missing named `get`) + patch on tcproutes/status
+    // MUST be rejected pre-fence without scaling the target down.
+    let route_key = ObjectKey::namespaced(
+        GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
+        "infra",
+        "r-stale",
+    );
+    let mut cluster_c = setup_cluster(AssayMode::Remediate);
+    {
+        let w = cluster_c
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.replicas = 3;
+        w.info.rbac_rules = vec![
+            RbacRule {
+                api_groups: vec!["gateway.networking.k8s.io".into()],
+                resources: vec!["tcproutes".into()],
+                verbs: vec!["list".into(), "watch".into()],
+                ..RbacRule::default()
+            },
+            RbacRule {
+                api_groups: vec!["gateway.networking.k8s.io".into()],
+                resources: vec!["tcproutes/status".into()],
+                verbs: vec!["patch".into()],
+                ..RbacRule::default()
+            },
+        ];
+    }
+    cluster_c.objects.insert(StoredObject::new(
+        route_key.clone(),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r-stale", "namespace": "infra", "uid": "rt-1", "resourceVersion": "5"},
+            "spec": {},
+            "status": {"parents": [{"controllerName": "minkgw.io/gw", "conditions": []}]}
+        }),
+    ));
+    let mut shadow_clean_route = ClusterSnapshot::default();
+    shadow_clean_route.insert(StoredObject::new(
+        route_key.clone(),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r-stale", "namespace": "infra", "uid": "rt-1", "resourceVersion": "5"},
+            "spec": {},
+            "status": {"parents": []}
+        }),
+    ));
+    let mut sandboxes_c = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(shadow_clean_route.clone())),
+        ..Default::default()
+    };
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster_c, &mut sandboxes_c).expect("fin");
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster_c, &mut sandboxes_c).expect("precheck");
+    let wc = &cluster_c.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+    assert_eq!(wc.replicas, 3);
+    let st_c = cluster_c
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("cpl")
+        .status
+        .expect("st");
+    assert_eq!(st_c.conditions[0].reason, "ScrubUnauthorizedByTargetRbac");
+
+    // Part D: adding named `get` with patch-only on tcproutes/status passes pre-fence and fences target.
+    let mut cluster_d = setup_cluster(AssayMode::Remediate);
+    {
+        let w = cluster_d
+            .workloads
+            .get_mut(&("minkgw-system".into(), "minkgw-controller".into()))
+            .expect("w");
+        w.replicas = 3;
+        w.info.rbac_rules = vec![
+            RbacRule {
+                api_groups: vec!["gateway.networking.k8s.io".into()],
+                resources: vec!["tcproutes".into()],
+                verbs: vec!["get".into(), "list".into(), "watch".into()],
+                ..RbacRule::default()
+            },
+            RbacRule {
+                api_groups: vec!["gateway.networking.k8s.io".into()],
+                resources: vec!["tcproutes/status".into()],
+                verbs: vec!["patch".into()],
+                ..RbacRule::default()
+            },
+        ];
+    }
+    cluster_d.objects.insert(StoredObject::new(
+        route_key,
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r-stale", "namespace": "infra", "uid": "rt-1", "resourceVersion": "5"},
+            "spec": {},
+            "status": {"parents": [{"controllerName": "minkgw.io/gw", "conditions": []}]}
+        }),
+    ));
+    let mut sandboxes_d = InMemorySandboxBackend {
+        default_outcome: Some(ShadowPollStatus::Quiescent(shadow_clean_route)),
+        ..Default::default()
+    };
+    reconcile_cupel("minkgw-system", "cpl", &mut cluster_d, &mut sandboxes_d).expect("fin");
+    assert_eq!(
+        reconcile_cupel("minkgw-system", "cpl", &mut cluster_d, &mut sandboxes_d).expect("fence"),
+        ReconcileOutcome::RequeueImmediate
+    );
+    let wd = &cluster_d.workloads[&("minkgw-system".into(), "minkgw-controller".into())];
+    assert_eq!(wd.replicas, 0);
+    assert!(wd.annotations.contains_key(FENCED_BY_ANNOTATION));
 }
 
 #[test]
@@ -3519,22 +3658,24 @@ fn circuit_breaker_persists_lock_ahead_of_scale_down_and_recovers_after_status_c
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             preconditions: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .delete_object(target_ns, target_ref, key, preconditions)
+                .delete_object(target_ns, target_ref, guard, key, preconditions)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             preconditions: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
         }
     }
 
@@ -4291,21 +4432,23 @@ fn concurrent_cupels_enforce_fence_and_breaker_mutual_exclusion_and_reassess_aft
             &mut self,
             target_ns: &str,
             tr: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, tr, key, pre)
+            self.inner.delete_object(target_ns, tr, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             tr: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, tr, key, rules, pre)
+                .strip_object_status(target_ns, tr, guard, key, rules, pre)
         }
     }
 
@@ -5452,21 +5595,24 @@ fn target_mutation_write_boundary_swap_returns_conflict_and_leaves_replacement_u
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -6290,6 +6436,7 @@ fn missing_or_corrupt_fence_plan_finalizing_orphan_retry_and_oversized_plan_cap(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
@@ -6298,18 +6445,20 @@ fn missing_or_corrupt_fence_plan_finalizing_orphan_retry_and_oversized_plan_cap(
                 self.fail_second_delete_once = false;
                 return Err(PortError::Transport("transient blip on 2nd scrub".into()));
             }
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -6612,21 +6761,24 @@ fn interrupted_abort_on_drain_timeout_never_resumes_abandoned_scrub_actions() {
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -6871,21 +7023,24 @@ fn bounce_status_conflict_reconciles_pending_bounce_without_exceeding_max_attemp
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -7903,22 +8058,24 @@ fn post_remediation_waiting_prod_quiescent_does_not_reset_quiet_anchor_or_livelo
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             preconditions: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .delete_object(target_ns, target_ref, key, preconditions)
+                .delete_object(target_ns, target_ref, guard, key, preconditions)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             preconditions: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
         }
     }
 
@@ -8324,22 +8481,24 @@ impl ClusterPort for FailOnStatusWriteCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
         self.inner
-            .delete_object(target_ns, target_ref, key, preconditions)
+            .delete_object(target_ns, target_ref, guard, key, preconditions)
     }
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
         self.inner
-            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+            .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
     }
 }
 
@@ -11081,21 +11240,24 @@ fn settling_poll_with_learned_generic_manager_skips_snapshot_until_churn_hits_th
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
     }
 
@@ -11656,21 +11818,24 @@ fn provision_sandbox_forwards_deployment_and_crds_and_rejects_drifted_target() {
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
-            self.inner.delete_object(target_ns, target_ref, key, pre)
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, pre)
         }
         fn strip_object_status(
             &mut self,
             target_ns: &str,
             target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
             key: &ObjectKey,
             rules: &[StatusStripRule],
             pre: &ObjectPreconditions,
         ) -> Result<(), PortError> {
             self.inner
-                .strip_object_status(target_ns, target_ref, key, rules, pre)
+                .strip_object_status(target_ns, target_ref, guard, key, rules, pre)
         }
         fn target_deployment(
             &self,
@@ -11778,4 +11943,208 @@ fn provision_sandbox_forwards_deployment_and_crds_and_rejects_drifted_target() {
         Err(PortError::Conflict(_))
     ));
     assert!(drifted_sb.captured.is_none());
+}
+
+#[test]
+fn reconcile_cupel_maps_crd_invalid_manifest_to_sandbox_failed() {
+    struct InvalidCrdPort {
+        inner: InMemoryCluster,
+    }
+    impl ClusterPort for InvalidCrdPort {
+        fn now_secs(&self) -> u64 {
+            self.inner.now_secs()
+        }
+        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+            self.inner.get_cupel(ns, name)
+        }
+        fn patch_cupel_finalizers(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            finalizers: Vec<String>,
+        ) -> Result<Cupel, PortError> {
+            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
+        }
+        fn update_cupel_status(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            status: CupelStatus,
+        ) -> Result<Cupel, PortError> {
+            self.inner.update_cupel_status(ns, name, rv, status)
+        }
+        fn inspect_target(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<ControllerTargetInfo, PortError> {
+            self.inner.inspect_target(ns, target_ref)
+        }
+        fn target_workload_status(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<TargetWorkloadStatus, PortError> {
+            self.inner.target_workload_status(ns, target_ref)
+        }
+        fn observation_frames(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+            footprint: &DiscoveredFootprint,
+            since_ts: Option<u64>,
+        ) -> Result<Vec<ObservationFrame>, PortError> {
+            self.inner
+                .observation_frames(ns, target_ref, footprint, since_ts)
+        }
+        fn snapshot_cluster(
+            &self,
+            footprint: &DiscoveredFootprint,
+            target_ns: &str,
+        ) -> Result<ClusterSnapshot, PortError> {
+            self.inner.snapshot_cluster(footprint, target_ns)
+        }
+        fn apply_target_fence(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause_annotation: &str,
+            fenced_by: Option<&str>,
+            fence_plan_json: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.inner.apply_target_fence(
+                ns,
+                target_ref,
+                expected,
+                pause_annotation,
+                fenced_by,
+                fence_plan_json,
+            )
+        }
+        fn mark_target_scrub_completed(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            fenced_by: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.inner
+                .mark_target_scrub_completed(ns, target_ref, fenced_by)
+        }
+        fn unfence_and_restart_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause_annotation: &str,
+            fenced_by: Option<&str>,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.inner.unfence_and_restart_target(
+                ns,
+                target_ref,
+                pause_annotation,
+                fenced_by,
+                restart_token,
+            )
+        }
+        fn bounce_target_pods(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.inner
+                .bounce_target_pods(ns, target_ref, expected, restart_token)
+        }
+        fn circuit_break_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause_annotation: &str,
+            owner: &str,
+            generation: i64,
+            allow_scale_zero: bool,
+        ) -> Result<(), PortError> {
+            self.inner.circuit_break_target(
+                ns,
+                target_ref,
+                expected,
+                pause_annotation,
+                owner,
+                generation,
+                allow_scale_zero,
+            )
+        }
+        fn clear_circuit_breaker(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause_annotation: &str,
+            expected_owner: &str,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.inner.clear_circuit_breaker(
+                ns,
+                target_ref,
+                pause_annotation,
+                expected_owner,
+                restart_token,
+            )
+        }
+        fn delete_object(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
+            key: &ObjectKey,
+            preconditions: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, preconditions)
+        }
+        fn strip_object_status(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            guard: &crate::port::ScrubTargetGuard,
+            key: &ObjectKey,
+            rules: &[StatusStripRule],
+            preconditions: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.inner
+                .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
+        }
+        fn crd_manifests_for_gvrs(
+            &self,
+            _gvrs: &BTreeSet<GvrSelector>,
+        ) -> Result<Vec<serde_json::Value>, PortError> {
+            Err(PortError::Sandbox(SandboxError::InvalidManifest(
+                "CRD uses Webhook conversion across multiple versions".into(),
+            )))
+        }
+    }
+
+    let mut port = InvalidCrdPort {
+        inner: setup_cluster(AssayMode::Audit),
+    };
+    let mut sb = InMemorySandboxBackend::default();
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("add fin");
+    reconcile_cupel("minkgw-system", "cpl", &mut port, &mut sb).expect("sandbox failed");
+    let cupel = port
+        .get_cupel("minkgw-system", "cpl")
+        .expect("get")
+        .expect("some");
+    let status = cupel.status.expect("status");
+    assert_eq!(status.phase, CupelPhase::Inconclusive);
+    let last = status.last_assay.expect("last assay");
+    assert_eq!(last.verdict, AssayVerdict::SandboxFailed);
+    assert!(
+        last.message
+            .as_deref()
+            .is_some_and(|m| m.contains("Webhook conversion"))
+    );
 }

@@ -123,6 +123,19 @@ impl TargetExpectedRevision {
     }
 }
 
+/// Precondition binding a fenced scrub action (`delete_object` /
+/// `strip_object_status`) to the exact drained target `Deployment` and active
+/// fence ownership verified before executing the mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubTargetGuard {
+    /// Expected drained `Deployment` `uid` and `generation`.
+    pub expected: TargetExpectedRevision,
+    /// Expected `cupeler.org/fenced-by` owner tag (`<cupel_ns>/<cupel_name>`).
+    pub fenced_by: String,
+    /// Optional expected `assayId` recorded in `cupeler.org/fence-plan`.
+    pub assay_id: Option<String>,
+}
+
 /// Snapshot of a target controller `Deployment`'s annotations, desired replicas,
 /// and rollout readiness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,7 +387,8 @@ pub trait ClusterPort {
     ) -> Result<(), PortError>;
 
     /// Idempotently deletes an orphaned object while impersonating `target_ref`'s
-    /// `ServiceAccount` and enforcing `preconditions`.
+    /// `ServiceAccount`, verifying `guard` still matches the drained fenced
+    /// target, and enforcing `preconditions`.
     ///
     /// If an object matching `preconditions.uid` already carries
     /// `metadata.deletionTimestamp` (because a prior `DELETE` succeeded and a
@@ -384,16 +398,19 @@ pub trait ClusterPort {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError>;
 
     /// Strips controller-owned `.status` from an object while impersonating
-    /// `target_ref`'s `ServiceAccount` and enforcing `preconditions`.
+    /// `target_ref`'s `ServiceAccount`, verifying `guard` still matches the
+    /// drained fenced target, and enforcing `preconditions`.
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
@@ -749,6 +766,41 @@ pub(crate) fn ensure_target_control_ownership(
     Ok(())
 }
 
+fn verify_scrub_target_guard(
+    w: &TargetWorkloadState,
+    target_ns: &str,
+    target_name: &str,
+    guard: &ScrubTargetGuard,
+) -> Result<(), PortError> {
+    verify_expected_target(w, target_ns, target_name, &guard.expected)?;
+    if w.replicas != 0 {
+        return Err(PortError::Conflict(format!(
+            "target {target_ns}/{target_name} is not scaled to zero before scrub (replicas={})",
+            w.replicas
+        )));
+    }
+    if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(guard.fenced_by.as_str())
+    {
+        return Err(PortError::Conflict(format!(
+            "target {target_ns}/{target_name} is no longer fenced by {}",
+            guard.fenced_by
+        )));
+    }
+    if let Some(expected_assay) = guard.assay_id.as_deref() {
+        let actual_assay = w
+            .annotations
+            .get(FENCE_PLAN_ANNOTATION)
+            .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok())
+            .and_then(|p| p.assay_id);
+        if actual_assay.as_deref() != Some(expected_assay) {
+            return Err(PortError::Conflict(format!(
+                "target {target_ns}/{target_name} fence plan assayId mismatch: expected {expected_assay}, actual {actual_assay:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ClusterPort for InMemoryCluster {
     fn now_secs(&self) -> u64 {
         self.now_secs
@@ -1008,6 +1060,15 @@ impl ClusterPort for InMemoryCluster {
         if !target_ns.is_empty() {
             referenced_namespaces.insert(target_ns.to_string());
         }
+        for scope in footprint.creatable_output_scopes.values() {
+            if let cupeler_core::discovery::ResourceScope::Namespaces(ns_set) = scope {
+                for ns in ns_set {
+                    if !ns.is_empty() {
+                        referenced_namespaces.insert(ns.clone());
+                    }
+                }
+            }
+        }
         let ns_gvr = GvrSelector {
             group: String::new(),
             version: "v1".into(),
@@ -1228,11 +1289,13 @@ impl ClusterPort for InMemoryCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        let info = &self.workload(target_ns, target_ref)?.info;
-        if !info.can_delete_object(key) {
+        let w = self.workload(target_ns, target_ref)?;
+        verify_scrub_target_guard(w, target_ns, &target_ref.name, guard)?;
+        if !w.info.can_delete_object(key) {
             return Err(PortError::Forbidden(key.to_string()));
         }
         let Some(obj) = self.objects.get(key) else {
@@ -1285,15 +1348,14 @@ impl ClusterPort for InMemoryCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        let allowed = self
-            .workload(target_ns, target_ref)?
-            .info
-            .can_strip_status(key);
-        if !allowed {
+        let w = self.workload(target_ns, target_ref)?;
+        verify_scrub_target_guard(w, target_ns, &target_ref.name, guard)?;
+        if !w.info.can_strip_status(key) {
             return Err(PortError::Forbidden(key.to_string()));
         }
 
@@ -1582,10 +1644,16 @@ mod tests {
                 },
                 uid: "u1".into(),
                 generation: 1,
-                replicas: 1,
+                replicas: 0,
                 fence_drain_pending: false,
                 terminating_replicas: None,
-                annotations: BTreeMap::new(),
+                annotations: BTreeMap::from([
+                    (FENCED_BY_ANNOTATION.into(), "ns/cpl".into()),
+                    (
+                        FENCE_PLAN_ANNOTATION.into(),
+                        r#"{"assayId":"a1","actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1}"#.into(),
+                    ),
+                ]),
                 template_annotations: BTreeMap::new(),
                 write_war_active: false,
                 contested_key: None,
@@ -1613,10 +1681,15 @@ mod tests {
             uid: Some("svc-1".into()),
             resource_version: Some("10".into()),
         };
+        let guard = ScrubTargetGuard {
+            expected: TargetExpectedRevision::new("u1", 1),
+            fenced_by: "ns/cpl".into(),
+            assay_id: Some("a1".into()),
+        };
 
         // First DELETE stamps deletionTimestamp and bumps resourceVersion.
         cluster
-            .delete_object("ns", &target_ref, &svc_key, &pre)
+            .delete_object("ns", &target_ref, &guard, &svc_key, &pre)
             .expect("first delete");
         let after = cluster.objects.get(&svc_key).expect("still finalizing");
         assert!(after.raw.pointer("/metadata/deletionTimestamp").is_some());
@@ -1624,7 +1697,7 @@ mod tests {
 
         // Retry with original preconditions succeeds idempotently instead of 409 Conflict.
         cluster
-            .delete_object("ns", &target_ref, &svc_key, &pre)
+            .delete_object("ns", &target_ref, &guard, &svc_key, &pre)
             .expect("idempotent retry");
     }
 

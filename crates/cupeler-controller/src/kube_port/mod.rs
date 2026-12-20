@@ -14,16 +14,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::snapshot::ClusterSnapshot;
+pub(super) use cupeler_sandbox::kube_backend::api_resource_for_gvr;
+use cupeler_sandbox::kube_backend::run_sync_on_handle;
 use cupeler_types::{Cupel, CupelStatus, GvrSelector, ObjectKey, StatusStripRule, TargetRef};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
-use kube::core::{ApiResource, DynamicObject};
 use serde_json::{Value, json};
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::runtime::Handle;
 
 use crate::port::{
-    ClusterPort, ObjectPreconditions, PortError, TargetExpectedRevision, TargetWorkloadStatus,
+    ClusterPort, ObjectPreconditions, PortError, ScrubTargetGuard, TargetExpectedRevision,
+    TargetWorkloadStatus,
 };
+use crate::reconciler::PROD_OSCILLATION_CHURN_THRESHOLD;
+
+/// Minimum retained [`ObservationFrame`] buffer size required so hot-loop and
+/// write-war detection (`PROD_OSCILLATION_CHURN_THRESHOLD` transitions plus a
+/// pre-`since_ts` anchor frame) always has sufficient history.
+pub const MIN_OBSERVATION_FRAMES: usize = PROD_OSCILLATION_CHURN_THRESHOLD + 2;
+
+/// Default page size passed to paginated Kubernetes `LIST` requests.
+pub(super) const DEFAULT_LIST_PAGE_LIMIT: u32 = 500;
 
 /// Wall-clock source returning UNIX epoch seconds.
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -31,8 +42,8 @@ pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Runtime configuration for [`KubeClusterPort`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KubeClusterPortConfig {
-    /// Maximum number of retained [`ObservationFrame`]s per target workload
-    /// (clamped to at least `2`).
+    /// Maximum number of retained [`ObservationFrame`]s per `(target, footprint)`
+    /// (clamped to at least [`MIN_OBSERVATION_FRAMES`]).
     pub max_observation_frames: usize,
 }
 
@@ -66,7 +77,7 @@ pub struct KubeClusterPort {
     handle: Handle,
     config: KubeClusterPortConfig,
     clock: ClockFn,
-    observation_history: Mutex<BTreeMap<(String, String), VecDeque<ObservationFrame>>>,
+    observation_history: Mutex<BTreeMap<(String, String, String), VecDeque<ObservationFrame>>>,
     resource_meta: Mutex<BTreeMap<(String, String, String), CachedResourceMeta>>,
 }
 
@@ -74,7 +85,7 @@ impl KubeClusterPort {
     /// Constructs a live [`KubeClusterPort`] using the system wall clock.
     #[must_use]
     pub fn new(client: kube::Client, handle: Handle, mut config: KubeClusterPortConfig) -> Self {
-        config.max_observation_frames = config.max_observation_frames.max(2);
+        config.max_observation_frames = config.max_observation_frames.max(MIN_OBSERVATION_FRAMES);
         let clock: ClockFn = Arc::new(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -98,7 +109,7 @@ impl KubeClusterPort {
         mut config: KubeClusterPortConfig,
         clock: ClockFn,
     ) -> Self {
-        config.max_observation_frames = config.max_observation_frames.max(2);
+        config.max_observation_frames = config.max_observation_frames.max(MIN_OBSERVATION_FRAMES);
         Self {
             client,
             handle,
@@ -114,23 +125,7 @@ impl KubeClusterPort {
         F: std::future::Future + Send,
         F::Output: Send,
     {
-        match Handle::try_current() {
-            Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| self.handle.block_on(fut))
-            }
-            Ok(current) => {
-                assert_ne!(
-                    current.id(),
-                    self.handle.id(),
-                    "KubeClusterPort cannot synchronously bridge onto the same CurrentThread Tokio runtime; pass a MultiThread or separate runtime Handle"
-                );
-                std::thread::scope(|s| match s.spawn(|| self.handle.block_on(fut)).join() {
-                    Ok(out) => out,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-            }
-            Err(_) => self.handle.block_on(fut),
-        }
+        run_sync_on_handle(&self.handle, "KubeClusterPort", fut)
     }
 
     async fn get_cupel_async(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
@@ -359,16 +354,18 @@ impl ClusterPort for KubeClusterPort {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        self.run_sync(self.delete_object_async(target_ns, target_ref, key, preconditions))
+        self.run_sync(self.delete_object_async(target_ns, target_ref, guard, key, preconditions))
     }
 
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
@@ -376,6 +373,7 @@ impl ClusterPort for KubeClusterPort {
         self.run_sync(self.strip_object_status_async(
             target_ns,
             target_ref,
+            guard,
             key,
             rules,
             preconditions,
@@ -416,45 +414,6 @@ pub(super) fn is_status_code(err: &kube::Error, code: u16) -> bool {
     matches!(err, kube::Error::Api(status) if status.code == code)
 }
 
-pub(super) fn api_resource_for_gvr(gvr: &GvrSelector) -> ApiResource {
-    let api_version = if gvr.group.is_empty() {
-        gvr.version.clone()
-    } else {
-        format!("{}/{}", gvr.group, gvr.version)
-    };
-    ApiResource {
-        group: gvr.group.clone(),
-        version: gvr.version.clone(),
-        api_version,
-        kind: gvr.resource.clone(),
-        plural: gvr.resource.clone(),
-    }
-}
-
-pub(super) async fn list_all_dynamic(
-    api: &Api<DynamicObject>,
-) -> Result<(Vec<DynamicObject>, Option<String>), kube::Error> {
-    let mut items = Vec::new();
-    let mut list_kind = None;
-    let mut continue_token: Option<String> = None;
-    loop {
-        let lp = match continue_token.as_deref() {
-            Some(tok) => ListParams::default().continue_token(tok),
-            None => ListParams::default(),
-        };
-        let page = api.list(&lp).await?;
-        if list_kind.is_none() && !page.types.kind.is_empty() {
-            list_kind = Some(page.types.kind);
-        }
-        items.extend(page.items);
-        continue_token = page.metadata.continue_.filter(|c| !c.is_empty());
-        if continue_token.is_none() {
-            break;
-        }
-    }
-    Ok((items, list_kind))
-}
-
 pub(super) async fn list_all_typed_with_params<K>(
     api: &Api<K>,
     base: &ListParams,
@@ -464,6 +423,11 @@ where
 {
     let mut items = Vec::new();
     let mut continue_token: Option<String> = None;
+    let base = if base.limit.is_none() {
+        base.clone().limit(DEFAULT_LIST_PAGE_LIMIT)
+    } else {
+        base.clone()
+    };
     loop {
         let lp = match continue_token.as_deref() {
             Some(tok) => base.clone().continue_token(tok),

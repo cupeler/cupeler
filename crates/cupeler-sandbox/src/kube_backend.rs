@@ -270,23 +270,7 @@ impl KubeSandboxBackend {
         F: std::future::Future + Send,
         F::Output: Send,
     {
-        match Handle::try_current() {
-            Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| self.handle.block_on(fut))
-            }
-            Ok(current) => {
-                assert_ne!(
-                    current.id(),
-                    self.handle.id(),
-                    "KubeSandboxBackend cannot synchronously bridge onto the same CurrentThread Tokio runtime; pass a MultiThread or separate runtime Handle"
-                );
-                std::thread::scope(|s| match s.spawn(|| self.handle.block_on(fut)).join() {
-                    Ok(out) => out,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-            }
-            Err(_) => self.handle.block_on(fut),
-        }
+        run_sync_on_handle(&self.handle, "KubeSandboxBackend", fut)
     }
 
     fn is_not_found(err: &kube::Error) -> bool {
@@ -1602,7 +1586,41 @@ fn format_unavailable_gvrs_reason(gvrs: &[GvrSelector], elapsed_secs: u64) -> St
     )
 }
 
-fn compute_effective_gvrs(
+/// Synchronously executes `fut` on `handle` safely from both Tokio and
+/// non-Tokio callers.
+///
+/// Uses `tokio::task::block_in_place` when called inside a multi-threaded
+/// Tokio runtime, a scoped thread when called from a separate `current_thread`
+/// runtime (panicking with `caller` if called on the same `current_thread`
+/// runtime), and direct `handle.block_on` outside any Tokio runtime.
+pub fn run_sync_on_handle<F>(handle: &Handle, caller: &str, fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    match Handle::try_current() {
+        Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(current) => {
+            assert_ne!(
+                current.id(),
+                handle.id(),
+                "{caller} cannot synchronously bridge onto the same CurrentThread Tokio runtime; pass a MultiThread or separate runtime Handle"
+            );
+            std::thread::scope(|s| match s.spawn(|| handle.block_on(fut)).join() {
+                Ok(out) => out,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+        }
+        Err(_) => handle.block_on(fut),
+    }
+}
+
+/// Computes the union of non-noise GVRs referenced by `requested` and `seed`
+/// (live objects, stripped children, and external status replay targets).
+#[must_use]
+pub fn compute_effective_gvrs(
     requested: &BTreeSet<GvrSelector>,
     seed: &SanitizedSeed,
 ) -> BTreeSet<GvrSelector> {
@@ -1620,7 +1638,9 @@ fn compute_effective_gvrs(
     gvrs
 }
 
-fn api_resource_for_gvr(gvr: &GvrSelector) -> ApiResource {
+/// Builds a [`kube::core::ApiResource`] descriptor for `gvr`.
+#[must_use]
+pub fn api_resource_for_gvr(gvr: &GvrSelector) -> ApiResource {
     let api_version = if gvr.group.is_empty() {
         gvr.version.clone()
     } else {

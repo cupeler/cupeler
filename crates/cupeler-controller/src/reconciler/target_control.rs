@@ -949,11 +949,17 @@ pub(super) fn drive_active_fence(
     }
 
     if !plan.scrub_completed {
+        let scrub_guard = crate::port::ScrubTargetGuard {
+            expected: TargetExpectedRevision::from_status(target_st),
+            fenced_by: ctx.owner_tag.clone(),
+            assay_id: Some(receipt_assay_id.clone()),
+        };
         for action in plan.actions {
             let step_result = match action {
                 PersistedScrubAction::DeleteObject { key, preconditions } => cluster.delete_object(
                     ctx.target_ns,
                     &ctx.cupel.spec.target_ref,
+                    &scrub_guard,
                     &key,
                     &preconditions,
                 ),
@@ -964,6 +970,7 @@ pub(super) fn drive_active_fence(
                 } => cluster.strip_object_status(
                     ctx.target_ns,
                     &ctx.cupel.spec.target_ref,
+                    &scrub_guard,
                     &key,
                     &rules,
                     &preconditions,
