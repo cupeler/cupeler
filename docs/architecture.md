@@ -377,8 +377,11 @@ paired with production manifests in `deploy/`:
   in `apiGroups`, `resources`, or `verbs`. Grants `cupels/status` `update`
   (matching `replace_status` HTTP `PUT`), `impersonate` on `serviceaccounts`
   only (never `users` or `groups`; `KubeClusterPort` sends only
-  `Impersonate-User` so the apiserver derives SA groups automatically, and
-  operators may narrow the rule via `resourceNames`), explicit read-only
+  `Impersonate-User` so the apiserver derives SA groups automatically; because
+  `resourceNames` on a `ClusterRole` matches that SA name in every namespace,
+  multi-tenant clusters should move this rule into a namespaced
+  `Role`/`RoleBinding` with `resourceNames` in each approved target namespace),
+  explicit read-only
   (`get`, `list`) snapshot rules across built-in Kubernetes and Gateway API
   resources (with opt-in `deploy/rbac-custom-crds-example.yaml` for custom
   CRDs), and a namespaced `Role` scoped to `create` plus named `get`/`update`

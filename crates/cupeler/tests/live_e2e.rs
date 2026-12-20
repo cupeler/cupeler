@@ -12,7 +12,9 @@ use cupeler_controller::port::{
     ClusterPort, InMemoryCluster, RESTARTED_GEN_ANNOTATION, TargetWorkloadState,
 };
 use cupeler_controller::reconciler::{ReconcileOutcome, reconcile_cupel};
-use cupeler_controller::runtime::{RuntimeConfig, RuntimePorts, run_controller_with_ports};
+use cupeler_controller::runtime::{
+    RuntimeConfig, RuntimePorts, run_controller_with_ports_and_bound_addr,
+};
 use cupeler_core::discovery::{ControllerTargetInfo, RbacRule};
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_sandbox::backend::{InMemorySandboxBackend, SandboxBackend, ShadowPollStatus};
@@ -1082,11 +1084,6 @@ where
     }
 }
 
-fn pick_ephemeral_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
-}
-
 struct MockK8sState {
     lease: Option<JsonValue>,
     next_rv: u64,
@@ -1355,7 +1352,7 @@ fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
     rt.block_on(async {
         let state = Arc::new(Mutex::new(MockK8sState::new()));
         let (api_addr, api_stop, api_task) = spawn_mock_k8s_server(Arc::clone(&state));
-        let metrics_addr = pick_ephemeral_addr();
+        let metrics_bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("ephemeral bind addr");
 
         let cluster = setup_cluster(AssayMode::Audit);
         let mut cupel = cluster
@@ -1381,21 +1378,25 @@ fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
                 renew_deadline_secs: 3,
                 retry_period_secs: 1,
             },
-            metrics_bind_addr: metrics_addr,
+            metrics_bind_addr,
             concurrency: 1,
             error_requeue_secs: 1,
             ..RuntimeConfig::default()
         };
 
+        let (addr_tx, addr_rx) = oneshot::channel();
         let (shut_tx, shut_rx) = oneshot::channel::<()>();
-        let controller_task = tokio::spawn(run_controller_with_ports(
+        let controller_task = tokio::spawn(run_controller_with_ports_and_bound_addr(
             cfg,
             mock_kube_client(api_addr),
             RuntimePorts { cluster, sandboxes },
             async move {
                 let _ = shut_rx.await;
             },
+            addr_tx,
         ));
+        let metrics_addr = addr_rx.await.expect("bound metrics addr");
+        assert_ne!(metrics_addr.port(), 0);
 
         // Wait until runtime acquires leadership and completes initial watch sync (empty list).
         wait_for_condition(Duration::from_secs(10), "leader ready", || async {
@@ -1478,10 +1479,9 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
     rt.block_on(async {
         let state = Arc::new(Mutex::new(MockK8sState::new()));
         let (api_addr, api_stop, api_task) = spawn_mock_k8s_server(Arc::clone(&state));
-        let addr_a = pick_ephemeral_addr();
-        let addr_b = pick_ephemeral_addr();
+        let metrics_bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("ephemeral bind addr");
 
-        let make_cfg = |identity: &str, metrics_addr: SocketAddr| RuntimeConfig {
+        let make_cfg = |identity: &str| RuntimeConfig {
             namespace: Some("minkgw-system".into()),
             leader_elect: true,
             leader: LeaderConfig {
@@ -1492,15 +1492,16 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
                 renew_deadline_secs: 3,
                 retry_period_secs: 1,
             },
-            metrics_bind_addr: metrics_addr,
+            metrics_bind_addr,
             concurrency: 1,
             error_requeue_secs: 1,
             ..RuntimeConfig::default()
         };
 
+        let (addr_a_tx, addr_a_rx) = oneshot::channel();
         let (shut_a_tx, shut_a_rx) = oneshot::channel::<()>();
-        let task_a = tokio::spawn(run_controller_with_ports(
-            make_cfg("pod-a", addr_a),
+        let task_a = tokio::spawn(run_controller_with_ports_and_bound_addr(
+            make_cfg("pod-a"),
             mock_kube_client(api_addr),
             RuntimePorts {
                 cluster: setup_cluster(AssayMode::Audit),
@@ -1509,11 +1510,13 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
             async move {
                 let _ = shut_a_rx.await;
             },
+            addr_a_tx,
         ));
 
+        let (addr_b_tx, addr_b_rx) = oneshot::channel();
         let (shut_b_tx, shut_b_rx) = oneshot::channel::<()>();
-        let task_b = tokio::spawn(run_controller_with_ports(
-            make_cfg("pod-b", addr_b),
+        let task_b = tokio::spawn(run_controller_with_ports_and_bound_addr(
+            make_cfg("pod-b"),
             mock_kube_client(api_addr),
             RuntimePorts {
                 cluster: setup_cluster(AssayMode::Audit),
@@ -1522,7 +1525,13 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
             async move {
                 let _ = shut_b_rx.await;
             },
+            addr_b_tx,
         ));
+
+        let addr_a = addr_a_rx.await.expect("bound addr a");
+        let addr_b = addr_b_rx.await.expect("bound addr b");
+        assert_ne!(addr_a.port(), 0);
+        assert_ne!(addr_b.port(), 0);
 
         // Wait until BOTH replicas report 200 on /readyz simultaneously, with exact leader count == 1.
         wait_for_condition(

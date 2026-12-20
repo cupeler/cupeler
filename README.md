@@ -73,8 +73,11 @@ server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
   template for additional custom CRDs), `cupels/status` `update` for status
   replacement, `impersonate` on `serviceaccounts` only (never `users` or
   `groups` — Kubernetes apiserver derives SA groups automatically when no
-  `Impersonate-Group` headers are sent, and operators may further narrow the
-  rule via `resourceNames`), and a namespaced `Role` scoped to `create` plus
+  `Impersonate-Group` headers are sent; because `resourceNames` on a
+  `ClusterRole` matches that SA name in every namespace, multi-tenant clusters
+  should move this rule into a namespaced `Role`/`RoleBinding` with
+  `resourceNames` in each approved target namespace), and a namespaced `Role`
+  scoped to `create` plus
   named `get`/`update` on `cupeler-controller-leader`. No `pods/exec`,
   `pods/log`, `pods/attach`, `pods/portforward`, `services/proxy`, or
   `nodes/proxy` permissions are requested.

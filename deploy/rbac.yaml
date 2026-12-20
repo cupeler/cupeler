@@ -39,7 +39,10 @@ rules:
     verbs: ["get", "create"]
   # Target-SA impersonation only; Kubernetes apiserver automatically derives SA groups
   # and `system:authenticated` when no `Impersonate-Group` headers are sent.
-  # Operators may further restrict this rule via `resourceNames` to approved target SAs.
+  # Note: adding `resourceNames` directly on this `ClusterRole` matches that SA name in
+  # every namespace. In multi-tenant clusters, move this rule out of the `ClusterRole`
+  # into a namespaced `Role`/`RoleBinding` (with `resourceNames`) in each approved target
+  # namespace.
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["impersonate"]

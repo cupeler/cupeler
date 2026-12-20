@@ -2070,13 +2070,9 @@ fn impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallback
             del_req.impersonate_user.as_deref(),
             Some("system:serviceaccount:apps:demo-sa")
         );
-        assert_eq!(
-            del_req.impersonate_groups,
-            vec![
-                "system:serviceaccounts",
-                "system:serviceaccounts:apps",
-                "system:authenticated"
-            ]
+        assert!(
+            del_req.impersonate_groups.is_empty(),
+            "DELETE must not send Impersonate-Group headers (apiserver derives SA groups)"
         );
         let get_req = st
             .requests

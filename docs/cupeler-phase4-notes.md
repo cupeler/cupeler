@@ -4,11 +4,11 @@
 
 - **Phase:** 4 — Production Kubernetes manifests, least-privilege RBAC, hardened `Deployment`, example `Cupel` resources, multi-arch `Dockerfile`, and manifest/E2E verification suite
 - **Branch:** `antigravity/add-deploy-and-e2e`
-- **Stacked base:** `antigravity/add-controller-runtime` (`fd9b780`, PR #6 with Gemini standby `/readyz == 200` and round-2 Astra epoch-guard/identity/takeover fixes)
+- **Stacked base:** `antigravity/add-controller-runtime` (`0a1dfee`, PR #6 with round-1/2/3 Gemini and Astra fixes)
 - **Prior PR references:**
-  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`2939186`)
-  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `fd9b780`)
-  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `fd9b780`, initial commit `722baa4`)
+  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`13130c7`)
+  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `0a1dfee`)
+  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `0a1dfee`; commits `a14e372`, `4aa6524`, plus round-2 polish)
 
 ## Deliverables & Key Invariants
 
@@ -29,7 +29,7 @@
    - `ClusterRole` + `ClusterRoleBinding` `cupeler-controller` — **zero `*` wildcards** in `apiGroups`, `resources`, or `verbs`:
      - `cupeler.org`: `cupels` (`get`, `list`, `watch`, `patch`), `cupels/status` (`get`, `update` — required for `replace_status` HTTP `PUT`), `cupels/finalizers` (`update`).
      - `""`: `namespaces` (`get`, `list`, `create`, `patch`, `delete`), `pods` (`get`, `list`, `create`), `services` (`get`, `list`, `create`), `secrets` (`get`, `create`), `configmaps`, `endpoints`, `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (`get`, `list`).
-     - `""` impersonation rule (isolated so operators may further narrow via `resourceNames`): `serviceaccounts` (`impersonate` only — no `users` or `groups`). `KubeClusterPort::attach_sa_impersonation` sends only `Impersonate-User: system:serviceaccount:<ns>:<sa>` so Kubernetes apiserver derives SA groups and `system:authenticated` automatically.
+     - `""` impersonation rule: `serviceaccounts` (`impersonate` only — no `users` or `groups`). `KubeClusterPort::attach_sa_impersonation` sends only `Impersonate-User: system:serviceaccount:<ns>:<sa>` so Kubernetes apiserver derives SA groups and `system:authenticated` automatically. Because adding `resourceNames` directly on a `ClusterRole` matches that SA name in every namespace, multi-tenant clusters should move this rule into a namespaced `Role`/`RoleBinding` (with `resourceNames`) in each approved target namespace.
      - `apps`: `deployments` (`get`, `list`, `patch`), `daemonsets`, `replicasets`, `statefulsets` (`get`, `list`).
      - `batch`: `cronjobs`, `jobs` (`get`, `list`).
      - `discovery.k8s.io`: `endpointslices` (`get`, `list`).
@@ -77,12 +77,18 @@
 4. **Gemini P2 (`4991028011`) — Headless `cupeler-metrics` Service:** Set `clusterIP: None` on `Service/cupeler-metrics` and asserted it in `live_e2e.rs`.
 5. **Gemini P3 (`4991028014`) — Soft `podAntiAffinity`:** Added `preferredDuringSchedulingIgnoredDuringExecution` (weight `100`, `kubernetes.io/hostname`) on `Deployment/cupeler-controller` and asserted it in `live_e2e.rs`.
 6. **Gemini P3 (`4991028017`) — `.dockerignore` & stripped release binary:** Added `.dockerignore` (keeping `!README.md`) and `ENV CARGO_PROFILE_RELEASE_STRIP=symbols` in `Dockerfile`.
-7. **Astra P1 (`4990990656`) + Astra P2 (`4990990660`) — Runtime-driven HTTP metrics & 2-replica HA failover E2E:** Replaced manual-metric test with `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` and `ha_two_replica_readiness_and_rolling_restart_failover` driving real `run_controller_with_ports` instances over a zero-extra-dep loopback HTTP/1.1 mock Kubernetes API server (`Lease` CAS + chunked `Cupel` watch).
+7. **Astra P1 (`4990990656`) + Astra P2 (`4990990660`) — Runtime-driven HTTP metrics & 2-replica HA failover E2E:** Replaced manual-metric test with `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` and `ha_two_replica_readiness_and_rolling_restart_failover` driving real `run_controller_with_ports` (updated to `run_controller_with_ports_and_bound_addr` in round 2) instances over a zero-extra-dep loopback HTTP/1.1 mock Kubernetes API server (`Lease` CAS + chunked `Cupel` watch).
 8. **Docs:** Synced `README.md`, `docs/architecture.md`, and `docs/cupeler-phase4-notes.md`.
+
+### Round-2 P3 Polish & Rebase Alignment
+
+1. **Gemini P3 (`4992173280`, `deploy/rbac.yaml:42`) — `ClusterRole` `resourceNames` scoping caveat:** Updated the inline comment in `deploy/rbac.yaml` and notes in `README.md`, `docs/architecture.md`, and this document to clarify that `resourceNames` on a `ClusterRole` matches that SA name in every namespace; multi-tenant clusters should move the `serviceaccounts` `impersonate` rule into a namespaced `Role`/`RoleBinding` (with `resourceNames`) in each approved target namespace.
+2. **Gemini P3 (`4992173284`, `crates/cupeler/tests/live_e2e.rs:1085`) — TOCTOU-free ephemeral port binding:** Removed `pick_ephemeral_addr()` and switched both `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` and `ha_two_replica_readiness_and_rolling_restart_failover` to bind `127.0.0.1:0` directly via `cupeler_controller::runtime::run_controller_with_ports_and_bound_addr`, awaiting the `oneshot::Receiver<SocketAddr>` for each bound probe/metrics address. (Verified no stale `log_format`/`log_level` fields remained in `RuntimeConfig` literals in `live_e2e.rs`.)
+3. **Rebase test alignment (`crates/cupeler-controller/src/kube_port/tests.rs`):** Updated `impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallbacks` (introduced in `13130c7`) to assert `del_req.impersonate_groups.is_empty()` so it matches the `Impersonate-Group` header removal from `4aa6524`.
 
 ## E2E & Manifest Verification Suite (`crates/cupeler/tests/live_e2e.rs`)
 
-Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `cupeler::cli::run_cli`, `cupeler_controller` public APIs including `run_controller_with_ports`, `InMemoryCluster`, `InMemorySandboxBackend`, `futures`, `serde_yaml_ng`, `serde_json`, and `tokio::net::{TcpListener, TcpStream}`).
+Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `cupeler::cli::run_cli`, `cupeler_controller` public APIs including `run_controller_with_ports_and_bound_addr`, `InMemoryCluster`, `InMemorySandboxBackend`, `futures`, `serde_yaml_ng`, `serde_json`, and `tokio::net::{TcpListener, TcpStream}`).
 
 - **Manifest & RBAC matcher tests (4):**
   - `deploy_crd_matches_generated_cupel_crd_exactly`
@@ -105,13 +111,13 @@ All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warni
 
 - `cargo fmt --all -- --check`: passed
 - `cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings`: passed
-- `cargo test --offline --workspace --all-targets --all-features --locked`: **280 passed, 0 failed**
+- `cargo test --offline --workspace --all-targets --all-features --locked`: **298 passed, 0 failed**
   - `cupeler` (lib): 9 passed (`bin`: 0)
   - `cupeler` (`tests/live_e2e.rs`): 11 passed (4 manifest/RBAC + 5 state-machine E2E + 2 runtime/HA E2E)
-  - `cupeler-controller`: 144 passed (131 unit + 13 ESR model tests)
+  - `cupeler-controller`: 162 passed (149 unit + 13 ESR model tests)
   - `cupeler-core`: 72 passed
   - `cupeler-sandbox`: 36 passed
   - `cupeler-types`: 8 passed
 - `cargo test --offline --workspace --doc --all-features --locked`: 0 passed, 0 failed
 - `RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features --locked`: passed
-- `cargo coverage --offline --locked`: **92.58% line coverage** (28,653 lines, 2,126 missed; gate `>= 85%`), 92.43% region coverage, 88.99% function coverage
+- `cargo coverage --offline --locked`: **92.57% line coverage** (30,155 lines, 2,240 missed; gate `>= 85%`), 92.46% region coverage, 89.19% function coverage
