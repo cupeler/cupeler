@@ -334,6 +334,9 @@ impl KubeClusterPort {
             })
             .collect();
         let mut cache = self.resource_meta.lock().ok();
+        if let Some(guard) = cache.as_deref_mut() {
+            guard.retain(|(g, v, _), _| !(g == group && v == version));
+        }
         for res in &list.resources {
             if res.name.contains('/') {
                 continue;
@@ -356,6 +359,12 @@ impl KubeClusterPort {
                     },
                 );
             }
+        }
+    }
+
+    fn evict_group_version_meta(&self, group: &str, version: &str) {
+        if let Ok(mut guard) = self.resource_meta.lock() {
+            guard.retain(|(g, v, _), _| !(g == group && v == version));
         }
     }
 
@@ -393,7 +402,10 @@ impl KubeClusterPort {
         };
         let list: APIResourceList = match self.fetch_api_json(&uri).await {
             Ok(list) => list,
-            Err(ref err) if is_status_code(err, 404) => return Ok(false),
+            Err(ref err) if is_status_code(err, 404) => {
+                self.evict_group_version_meta(&gvr.group, ver);
+                return Ok(false);
+            }
             Err(err) => return Err(map_kube_error(err)),
         };
         self.record_api_resource_list(
@@ -520,10 +532,15 @@ impl KubeClusterPort {
         let mut served_versions = BTreeMap::new();
         let mut non_listable_resources = BTreeSet::new();
 
-        let core_list: APIResourceList = self
-            .fetch_api_json("/api/v1")
-            .await
-            .map_err(map_kube_error)?;
+        let core_list: APIResourceList = match self.fetch_api_json("/api/v1").await {
+            Ok(list) => list,
+            Err(err) => {
+                if is_status_code(&err, 404) {
+                    self.evict_group_version_meta("", "v1");
+                }
+                return Err(map_kube_error(err));
+            }
+        };
         self.record_api_resource_list(
             "",
             "v1",
@@ -577,7 +594,9 @@ impl KubeClusterPort {
                             &mut non_listable_resources,
                         );
                     }
-                    Err(ref err) if is_status_code(err, 404) => {}
+                    Err(ref err) if is_status_code(err, 404) => {
+                        self.evict_group_version_meta(group_name, version);
+                    }
                     Err(ref err) if (!is_explicit || !is_preferred) && is_status_code(err, 503) => {
                         tracing::warn!(
                             group = group_name,
@@ -748,6 +767,7 @@ impl KubeClusterPort {
                 .collect(),
             _ => vec![Api::all_with(self.client.clone(), &ar)],
         };
+        let mut saw_any_page = false;
         for api in apis {
             let mut list_kind: Option<String> = None;
             let mut continue_token: Option<String> = None;
@@ -757,12 +777,17 @@ impl KubeClusterPort {
                     lp = lp.continue_token(tok);
                 }
                 let page = match api.list(&lp).await.map_err(map_kube_error) {
-                    Ok(page) => page,
-                    Err(PortError::NotFound(_)) if continue_token.is_none() => break,
+                    Ok(page) => {
+                        saw_any_page = true;
+                        page
+                    }
                     Err(PortError::NotFound(msg)) => {
-                        return Err(PortError::Transport(format!(
-                            "paginated LIST for {gvr} returned NotFound mid-scan: {msg}"
-                        )));
+                        if saw_any_page || continue_token.is_some() {
+                            return Err(PortError::Transport(format!(
+                                "incomplete paginated/multi-namespace list for {gvr}: {msg}"
+                            )));
+                        }
+                        return Ok(());
                     }
                     Err(err) => return Err(err),
                 };

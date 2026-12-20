@@ -19,6 +19,7 @@
   - Kubernetes increments `Deployment` `metadata.generation` on both `spec` and `metadata.annotations` changes. Because `shadow_assay` only writes brand-new fences (active fences are handled by `drive_active_fence`), the first fence of even a zero-replica `Deployment` advances `target_generation` to `generation.max(1).saturating_add(1)`.
 - **`CachedResourceMeta` & Remediation Verification:**
   - Keyed by exact `(group, version, resource)` and stores `namespaced`, `kind`, and `has_status_subresource` (true iff `<plural>/status` appears in the version's `APIResourceList`).
+  - `record_api_resource_list` evicts all cached `(group, version, *)` entries under the same lock before inserting the newly fetched `APIResourceList`, and `evict_group_version_meta` clears `(group, version, *)` whenever `/api/v1` or `/apis/{group}/{version}` returns `404` during `gvr_has_status_subresource` or `discover_apis`, preventing stale metadata for removed resources/versions.
   - `strip_object_status_async` targets `Some("status")` or `None` directly with no blind `/status` -> main-resource fallback.
   - On `404` from either `PUT` or `PATCH`-after-`403`, a non-impersonated GET distinguishes object deletion (`Ok(None)`) from write-endpoint drift on a live object (invalidates `resource_meta` via `invalidate_resource_meta` and returns `PortError::Conflict` so `drive_active_fence` aborts via `ScrubAbandoned` and restores the target).
   - On `2xx` status-strip responses, all `StatusStripRule`s are re-applied to the returned object; if any rule still modifies it (e.g. a CRD that gained `/status` while cached as statusless), `resource_meta` is invalidated and `PortError::Conflict` is returned for reassessment.
@@ -26,7 +27,7 @@
   - `normalize_crd_conversion` collects `storage_versions` strictly from `spec.versions` entries with `storage == true` (ignoring historical `status.storedVersions`). Single-version webhook CRDs are rewritten to `conversion.strategy: "None"`, non-storage versions are forced to `served: false`, and `status.storedVersions` is reset to `[storage_ver]`.
 - **Drain & Pagination Safety:**
   - `count_live_owned_pods` lists `ReplicaSet`s without `dep.spec.selector` so foreign `ReplicaSet`s omitting selector labels still register in `foreign_rs_uids`; `Pod` listing remains label-filtered.
-  - `for_each_gvr_object_in_scope` only treats `PortError::NotFound` as skip/break when `continue_token.is_none()`. Mid-scan `404`s return `PortError::Transport` without mutating `observation_history`.
+  - `for_each_gvr_object_in_scope` tracks `saw_any_page` across the entire namespace loop: a `PortError::NotFound` on the very first page before any namespace returned a page returns `Ok(())` immediately without probing the remaining namespaces, while any `NotFound` after `saw_any_page || continue_token.is_some()` returns `PortError::Transport` without mutating `observation_history`.
 - **`KubeClusterPortConfig` & `ObservationHistoryCache`:**
   - `max_observation_frames` is clamped to `>= MIN_OBSERVATION_FRAMES`.
   - `max_observation_scopes` defaults to `256` and is clamped to `>= 1`.

@@ -4135,3 +4135,243 @@ fn observation_frames_cap_plus_one_round_robin_makes_eventual_progress() {
         );
     }
 }
+
+#[test]
+fn observation_frames_rejects_multi_namespace_partial_404_without_polluting_history() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.widgets.insert(
+            ("apps".into(), "w1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "apps", "uid": "w1-uid", "resourceVersion": "1"}
+            }),
+        );
+        st.injected_errors.insert(
+            (
+                "GET".into(),
+                "/apis/example.org/v1/namespaces/other/widgets".into(),
+            ),
+            status_err(404, "NotFound", "widgets disappeared"),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let widget_gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(widget_gvr.clone());
+    fp.input_scopes.insert(
+        widget_gvr,
+        ResourceScope::Namespaces(BTreeSet::from(["apps".into(), "other".into()])),
+    );
+
+    let err = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect_err("multi-namespace partial 404 must fail");
+    assert!(
+        matches!(err, PortError::Transport(ref msg) if msg.contains("incomplete paginated/multi-namespace list")),
+        "expected Transport error on multi-namespace partial 404, got {err:?}"
+    );
+    assert_eq!(
+        port.observation_history.lock().expect("lock").len(),
+        0,
+        "partial multi-namespace scan must not be committed to observation_history"
+    );
+}
+
+#[test]
+fn observation_frames_returns_early_on_first_namespace_404() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        st.injected_errors.insert(
+            (
+                "GET".into(),
+                "/apis/example.org/v1/namespaces/apps/widgets".into(),
+            ),
+            status_err(404, "NotFound", "widgets not served"),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let widget_gvr = GvrSelector::new("example.org", "v1", "widgets");
+    let mut fp = DiscoveredFootprint::default();
+    fp.input_gvrs.insert(widget_gvr.clone());
+    fp.input_scopes.insert(
+        widget_gvr,
+        ResourceScope::Namespaces(BTreeSet::from(["apps".into(), "other".into()])),
+    );
+
+    let frames = port
+        .observation_frames("apps", &target_ref(), &fp, None)
+        .expect("first-namespace 404 must succeed as empty resource");
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].versions.is_empty());
+
+    let widget_list_reqs: Vec<String> = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.contains("/widgets"))
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(
+        widget_list_reqs,
+        vec!["/apis/example.org/v1/namespaces/apps/widgets".to_string()],
+        "must stop after first namespace 404 without probing remaining namespaces"
+    );
+}
+
+#[test]
+fn discovery_evicts_vanished_group_version_resource_meta() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        seed_demo_rbac(&mut st);
+        st.group_resources.insert(
+            "/apis/example.org/v1".into(),
+            (
+                StatusCode::OK,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "example.org/v1",
+                    "resources": [
+                        {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch"]},
+                        {"name": "widgets/status", "namespaced": true, "kind": "Widget", "verbs": ["get", "update"]},
+                        {"name": "gadgets", "namespaced": true, "kind": "Gadget", "verbs": ["get", "list", "watch"]}
+                    ]
+                }),
+            ),
+        );
+    }
+    let port = KubeClusterPort::new(
+        make_client(Arc::clone(&state), rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+    let widgets_key = ("example.org".into(), "v1".into(), "widgets".into());
+    let gadgets_key = ("example.org".into(), "v1".into(), "gadgets".into());
+    let services_key = (String::new(), "v1".into(), "services".into());
+
+    // Pass 1: caches both widgets and gadgets.
+    port.inspect_target("apps", &target_ref())
+        .expect("initial inspect");
+    {
+        let cache = port.resource_meta.lock().expect("lock");
+        assert!(cache.contains_key(&widgets_key));
+        assert!(cache.contains_key(&gadgets_key));
+        assert!(cache.contains_key(&services_key));
+    }
+
+    // Pass 2: remove `gadgets` from `/apis/example.org/v1`.
+    state.lock().expect("lock").group_resources.insert(
+        "/apis/example.org/v1".into(),
+        (
+            StatusCode::OK,
+            json!({
+                "kind": "APIResourceList",
+                "apiVersion": "v1",
+                "groupVersion": "example.org/v1",
+                "resources": [
+                    {"name": "widgets", "namespaced": true, "kind": "Widget", "verbs": ["get", "list", "watch"]}
+                ]
+            }),
+        ),
+    );
+    port.inspect_target("apps", &target_ref())
+        .expect("inspect after resource removal");
+    {
+        let cache = port.resource_meta.lock().expect("lock");
+        assert!(
+            cache.contains_key(&widgets_key),
+            "still-present resource must remain cached"
+        );
+        assert!(
+            !cache.contains_key(&gadgets_key),
+            "vanished resource must be evicted from resource_meta"
+        );
+    }
+
+    // Pass 3: `/apis/example.org/v1` returns 404 in gvr_has_status_subresource for a sibling key.
+    state.lock().expect("lock").group_resources.insert(
+        "/apis/example.org/v1".into(),
+        status_err(404, "NotFound", "gone"),
+    );
+    let missing = GvrSelector::new("example.org", "v1", "missing");
+    let has_status = rt
+        .block_on(port.gvr_has_status_subresource(&missing))
+        .expect("404 in gvr_has_status_subresource returns false");
+    assert!(!has_status);
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&widgets_key),
+        "404 from gvr_has_status_subresource must evict sibling (group, version, *) entries"
+    );
+
+    // Re-seed widgets, then verify discover_apis 404 on `/apis/example.org/v1` evicts it too.
+    port.resource_meta.lock().expect("lock").insert(
+        widgets_key.clone(),
+        super::CachedResourceMeta {
+            namespaced: true,
+            kind: "Widget".into(),
+            has_status_subresource: true,
+        },
+    );
+    port.inspect_target("apps", &target_ref())
+        .expect("inspect with 404 group/version");
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&widgets_key),
+        "404 from discover_apis must evict cached (group, version, *) entries"
+    );
+
+    // Verify `/api/v1` 404 in discover_apis evicts core v1 entries.
+    state.lock().expect("lock").injected_errors.insert(
+        ("GET".into(), "/api/v1".into()),
+        status_err(404, "NotFound", "core v1 gone"),
+    );
+    let err = port
+        .inspect_target("apps", &target_ref())
+        .expect_err("/api/v1 404 must fail inspect_target");
+    assert!(matches!(err, PortError::NotFound(_)), "got {err:?}");
+    assert!(
+        !port
+            .resource_meta
+            .lock()
+            .expect("lock")
+            .contains_key(&services_key),
+        "404 from /api/v1 must evict cached core v1 entries"
+    );
+}
