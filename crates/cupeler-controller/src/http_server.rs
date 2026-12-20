@@ -38,6 +38,8 @@ pub struct RuntimeMetrics {
     pub outcome_requeue_after_total: AtomicU64,
     /// Duration of the most recent completed reconciliation in milliseconds.
     pub last_reconcile_duration_ms: AtomicU64,
+    /// Time spent waiting for the controller ports mutex before the most recent reconciliation (ms).
+    pub last_lock_wait_ms: AtomicU64,
     /// Liveness probe flag served on `/healthz`.
     pub live: AtomicBool,
     /// Readiness probe flag served on `/readyz`.
@@ -66,6 +68,12 @@ impl RuntimeMetrics {
     /// Sets the leader-elected gauge.
     pub fn set_leader_elected(&self, leader: bool) {
         self.leader_elected.store(leader, Ordering::Release);
+    }
+
+    /// Records time spent waiting for the controller ports mutex before a reconciliation.
+    pub fn record_lock_wait(&self, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.last_lock_wait_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Records a successful reconciliation outcome and elapsed duration.
@@ -107,6 +115,7 @@ impl RuntimeMetrics {
         let requeue_imm = self.outcome_requeue_immediate_total.load(Ordering::Relaxed);
         let requeue_after = self.outcome_requeue_after_total.load(Ordering::Relaxed);
         let last_ms = self.last_reconcile_duration_ms.load(Ordering::Relaxed);
+        let last_lock_wait_ms = self.last_lock_wait_ms.load(Ordering::Relaxed);
         let live = u8::from(self.live.load(Ordering::Acquire));
         let ready = u8::from(self.ready.load(Ordering::Acquire));
         let leader = u8::from(self.leader_elected.load(Ordering::Acquire));
@@ -127,6 +136,9 @@ impl RuntimeMetrics {
              # HELP cupeler_last_reconcile_duration_ms Duration of the most recent reconciliation in milliseconds.\n\
              # TYPE cupeler_last_reconcile_duration_ms gauge\n\
              cupeler_last_reconcile_duration_ms {last_ms}\n\
+             # HELP cupeler_last_lock_wait_ms Time spent waiting for the controller ports mutex before the most recent reconciliation in milliseconds.\n\
+             # TYPE cupeler_last_lock_wait_ms gauge\n\
+             cupeler_last_lock_wait_ms {last_lock_wait_ms}\n\
              # HELP cupeler_live Liveness probe status (1 = live, 0 = not live).\n\
              # TYPE cupeler_live gauge\n\
              cupeler_live {live}\n\
@@ -449,6 +461,7 @@ mod tests {
             metrics.set_live(true);
 
             // /metrics exposition
+            metrics.record_lock_wait(Duration::from_millis(7));
             metrics
                 .record_reconcile_success(ReconcileOutcome::AwaitChange, Duration::from_millis(12));
             metrics.record_reconcile_success(
@@ -472,6 +485,7 @@ mod tests {
             );
             assert!(prom.contains("cupeler_reconcile_outcomes_total{outcome=\"requeue_after\"} 1"));
             assert!(prom.contains("cupeler_last_reconcile_duration_ms 42"));
+            assert!(prom.contains("cupeler_last_lock_wait_ms 7"));
             assert!(prom.contains("cupeler_live 1"));
             assert!(prom.contains("cupeler_ready 1"));
             assert!(prom.contains("cupeler_leader_elected 1"));

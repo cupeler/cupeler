@@ -101,21 +101,38 @@ fn is_conflict_or_not_found(err: &kube::Error) -> bool {
     matches!(err, kube::Error::Api(status) if status.code == 409 || status.code == 404)
 }
 
-fn lease_is_expired(spec: &LeaseSpec, now: Timestamp, default_duration_secs: u64) -> bool {
-    let holder = spec.holder_identity.as_deref().unwrap_or("");
-    if holder.is_empty() {
-        return true;
-    }
-    let Some(renew_time) = spec.renew_time.as_ref().or(spec.acquire_time.as_ref()) else {
-        return true;
-    };
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedLeaseRecord {
+    holder: String,
+    acquire_time: Option<Timestamp>,
+    renew_time: Option<Timestamp>,
+    lease_duration_secs: u64,
+    lease_transitions: Option<i32>,
+}
+
+fn observed_lease_record(spec: &LeaseSpec, default_duration_secs: u64) -> ObservedLeaseRecord {
     let duration_secs = spec
         .lease_duration_seconds
         .and_then(|d| if d > 0 { u64::try_from(d).ok() } else { None })
         .unwrap_or(default_duration_secs);
-    let duration_ms = i128::from(duration_secs) * 1000;
-    let elapsed_ms = i128::from(now.as_millisecond()) - i128::from(renew_time.0.as_millisecond());
-    elapsed_ms >= duration_ms
+    ObservedLeaseRecord {
+        holder: spec.holder_identity.clone().unwrap_or_default(),
+        acquire_time: spec.acquire_time.as_ref().map(|t| t.0),
+        renew_time: spec.renew_time.as_ref().map(|t| t.0),
+        lease_duration_secs: duration_secs,
+        lease_transitions: spec.lease_transitions,
+    }
+}
+
+enum StepOutcome {
+    AcquiredOrRenewed,
+    ConflictOrReleased,
+    TransientError,
+    PeerObserved {
+        record: ObservedLeaseRecord,
+        observed_at: tokio::time::Instant,
+    },
+    EmptyHolder,
 }
 
 /// Leader elector over a Kubernetes `coordination.k8s.io/v1` `Lease`.
@@ -124,7 +141,10 @@ pub struct LeaseElector {
     api: Api<Lease>,
     clock: TimestampClockFn,
     leader_tx: watch::Sender<bool>,
-    last_renewed: Option<Timestamp>,
+    renew_deadline: Duration,
+    retry_period: Duration,
+    renew_deadline_at: Option<tokio::time::Instant>,
+    observed: Option<(ObservedLeaseRecord, tokio::time::Instant)>,
     currently_leader: bool,
 }
 
@@ -138,6 +158,8 @@ impl LeaseElector {
     /// Creates a [`LeaseElector`] with an injectable clock (for unit tests).
     #[must_use]
     pub fn with_clock(client: kube::Client, config: LeaderConfig, clock: TimestampClockFn) -> Self {
+        let renew_deadline = Duration::from_secs(config.renew_deadline_secs);
+        let retry_period = Duration::from_secs(config.retry_period_secs.max(1));
         let api = Api::namespaced(client, &config.lease_namespace);
         let (leader_tx, _rx) = watch::channel(false);
         Self {
@@ -145,9 +167,26 @@ impl LeaseElector {
             api,
             clock,
             leader_tx,
-            last_renewed: None,
+            renew_deadline,
+            retry_period,
+            renew_deadline_at: None,
+            observed: None,
             currently_leader: false,
         }
+    }
+
+    #[cfg(test)]
+    fn with_clock_and_durations(
+        client: kube::Client,
+        config: LeaderConfig,
+        clock: TimestampClockFn,
+        renew_deadline: Duration,
+        retry_period: Duration,
+    ) -> Self {
+        let mut elector = Self::with_clock(client, config, clock);
+        elector.renew_deadline = renew_deadline;
+        elector.retry_period = retry_period;
+        elector
     }
 
     /// Subscribes to leadership state transitions (`true` when elected).
@@ -184,35 +223,27 @@ impl LeaseElector {
         }
     }
 
-    fn check_renew_deadline(&mut self, now: Timestamp) {
-        if !self.currently_leader {
-            return;
+    fn drop_leadership(&mut self, clear_observed: bool) {
+        self.renew_deadline_at = None;
+        if clear_observed {
+            self.observed = None;
         }
-        let deadline_ms = i128::from(self.config.renew_deadline_secs) * 1000;
-        let expired = match self.last_renewed {
-            None => true,
-            Some(last) => {
-                i128::from(now.as_millisecond()) - i128::from(last.as_millisecond()) >= deadline_ms
-            }
-        };
-        if expired {
-            self.last_renewed = None;
-            self.set_leader(false);
-        }
+        self.set_leader(false);
     }
 
-    /// Executes a single acquire-or-renew step and returns the resulting
-    /// leadership state.
-    pub async fn step(&mut self) -> bool {
-        let now = (self.clock)();
-        let duration_i32 = i32::try_from(self.config.lease_duration_secs).unwrap_or(i32::MAX);
+    async fn attempt_io(
+        api: Api<Lease>,
+        config: LeaderConfig,
+        now_wall: Timestamp,
+        prior_observed: Option<(ObservedLeaseRecord, tokio::time::Instant)>,
+    ) -> StepOutcome {
+        let duration_i32 = i32::try_from(config.lease_duration_secs).unwrap_or(i32::MAX);
 
-        let existing = match self.api.get_opt(&self.config.lease_name).await {
+        let existing = match api.get_opt(&config.lease_name).await {
             Ok(opt) => opt,
             Err(err) => {
-                tracing::warn!(error = %err, lease = %self.config.lease_name, "failed to get leader lease");
-                self.check_renew_deadline(now);
-                return self.currently_leader;
+                tracing::warn!(error = %err, lease = %config.lease_name, "failed to get leader lease");
+                return StepOutcome::TransientError;
             }
         };
 
@@ -220,104 +251,207 @@ impl LeaseElector {
             // Lease does not exist yet: attempt create-if-missing.
             let fresh = Lease {
                 metadata: ObjectMeta {
-                    name: Some(self.config.lease_name.clone()),
-                    namespace: Some(self.config.lease_namespace.clone()),
+                    name: Some(config.lease_name.clone()),
+                    namespace: Some(config.lease_namespace.clone()),
                     ..ObjectMeta::default()
                 },
                 spec: Some(LeaseSpec {
-                    holder_identity: Some(self.config.identity.clone()),
+                    holder_identity: Some(config.identity.clone()),
                     lease_duration_seconds: Some(duration_i32),
-                    acquire_time: Some(MicroTime(now)),
-                    renew_time: Some(MicroTime(now)),
+                    acquire_time: Some(MicroTime(now_wall)),
+                    renew_time: Some(MicroTime(now_wall)),
                     lease_transitions: Some(0),
                     ..LeaseSpec::default()
                 }),
             };
-            match self.api.create(&PostParams::default(), &fresh).await {
-                Ok(_) => {
-                    self.last_renewed = Some(now);
-                    self.set_leader(true);
-                }
+            return match api.create(&PostParams::default(), &fresh).await {
+                Ok(_) => StepOutcome::AcquiredOrRenewed,
                 Err(err) => {
-                    tracing::debug!(error = %err, lease = %self.config.lease_name, "failed to create leader lease");
+                    tracing::debug!(error = %err, lease = %config.lease_name, "failed to create leader lease");
                     if is_conflict_or_not_found(&err) {
-                        self.last_renewed = None;
-                        self.set_leader(false);
+                        StepOutcome::ConflictOrReleased
                     } else {
-                        self.check_renew_deadline(now);
+                        StepOutcome::TransientError
                     }
                 }
-            }
-            return self.currently_leader;
+            };
         };
 
         let spec = lease.spec.clone().unwrap_or_default();
         let holder = spec.holder_identity.as_deref().unwrap_or("");
-        let held_by_us = holder == self.config.identity;
-
-        if held_by_us {
+        if holder == config.identity {
             let mut updated = lease;
-            let acquire_time = spec.acquire_time.or(Some(MicroTime(now)));
+            let acquire_time = spec.acquire_time.or(Some(MicroTime(now_wall)));
             updated.spec = Some(LeaseSpec {
-                holder_identity: Some(self.config.identity.clone()),
+                holder_identity: Some(config.identity.clone()),
                 lease_duration_seconds: Some(duration_i32),
                 acquire_time,
-                renew_time: Some(MicroTime(now)),
+                renew_time: Some(MicroTime(now_wall)),
                 lease_transitions: spec.lease_transitions,
                 ..spec
             });
-            match self
-                .api
-                .replace(&self.config.lease_name, &PostParams::default(), &updated)
+            return match api
+                .replace(&config.lease_name, &PostParams::default(), &updated)
                 .await
             {
-                Ok(_) => {
-                    self.last_renewed = Some(now);
-                    self.set_leader(true);
-                }
+                Ok(_) => StepOutcome::AcquiredOrRenewed,
                 Err(err) => {
-                    tracing::warn!(error = %err, lease = %self.config.lease_name, "failed to renew leader lease");
+                    tracing::warn!(error = %err, lease = %config.lease_name, "failed to renew leader lease");
                     if is_conflict_or_not_found(&err) {
-                        self.last_renewed = None;
-                        self.set_leader(false);
+                        StepOutcome::ConflictOrReleased
                     } else {
-                        self.check_renew_deadline(now);
+                        StepOutcome::TransientError
                     }
                 }
-            }
-            return self.currently_leader;
+            };
         }
 
-        if lease_is_expired(&spec, now, self.config.lease_duration_secs) {
+        // Explicitly released lease: acquirable immediately without waiting.
+        if holder.is_empty() {
             let transitions = spec.lease_transitions.unwrap_or(0).saturating_add(1);
             let mut updated = lease;
             updated.spec = Some(LeaseSpec {
-                holder_identity: Some(self.config.identity.clone()),
+                holder_identity: Some(config.identity.clone()),
                 lease_duration_seconds: Some(duration_i32),
-                acquire_time: Some(MicroTime(now)),
-                renew_time: Some(MicroTime(now)),
+                acquire_time: Some(MicroTime(now_wall)),
+                renew_time: Some(MicroTime(now_wall)),
                 lease_transitions: Some(transitions),
                 ..spec
             });
-            match self
-                .api
-                .replace(&self.config.lease_name, &PostParams::default(), &updated)
+            return match api
+                .replace(&config.lease_name, &PostParams::default(), &updated)
                 .await
             {
-                Ok(_) => {
-                    self.last_renewed = Some(now);
-                    self.set_leader(true);
-                }
+                Ok(_) => StepOutcome::AcquiredOrRenewed,
                 Err(err) => {
-                    tracing::debug!(error = %err, lease = %self.config.lease_name, "lost race to acquire expired leader lease");
-                    self.last_renewed = None;
-                    self.set_leader(false);
+                    tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire released leader lease");
+                    StepOutcome::EmptyHolder
+                }
+            };
+        }
+
+        // Peer-held lease: track strictly via local monotonic observation timer.
+        let rec = observed_lease_record(&spec, config.lease_duration_secs);
+        let now_mono = tokio::time::Instant::now();
+        let observed_at = match prior_observed {
+            Some((prev, at)) if prev == rec => at,
+            _ => now_mono,
+        };
+        if now_mono.saturating_duration_since(observed_at)
+            >= Duration::from_secs(rec.lease_duration_secs)
+        {
+            let transitions = spec.lease_transitions.unwrap_or(0).saturating_add(1);
+            let mut updated = lease;
+            updated.spec = Some(LeaseSpec {
+                holder_identity: Some(config.identity.clone()),
+                lease_duration_seconds: Some(duration_i32),
+                acquire_time: Some(MicroTime(now_wall)),
+                renew_time: Some(MicroTime(now_wall)),
+                lease_transitions: Some(transitions),
+                ..spec
+            });
+            return match api
+                .replace(&config.lease_name, &PostParams::default(), &updated)
+                .await
+            {
+                Ok(_) => StepOutcome::AcquiredOrRenewed,
+                Err(err) => {
+                    tracing::debug!(error = %err, lease = %config.lease_name, "lost race to acquire expired leader lease");
+                    StepOutcome::ConflictOrReleased
+                }
+            };
+        }
+
+        StepOutcome::PeerObserved {
+            record: rec,
+            observed_at,
+        }
+    }
+
+    /// Executes a single acquire-or-renew step and returns the resulting
+    /// leadership state.
+    pub async fn step(&mut self) -> bool {
+        let attempt_start = tokio::time::Instant::now();
+        let now_wall = (self.clock)();
+        let was_leader = self.currently_leader;
+
+        let io_deadline = if was_leader {
+            let deadline = self.renew_deadline_at.unwrap_or(attempt_start);
+            if attempt_start >= deadline {
+                self.drop_leadership(true);
+                return false;
+            }
+            deadline
+        } else {
+            attempt_start + self.renew_deadline
+        };
+
+        let prior_observed = if was_leader {
+            None
+        } else {
+            self.observed.clone()
+        };
+        let io_res = tokio::time::timeout_at(
+            io_deadline,
+            Self::attempt_io(
+                self.api.clone(),
+                self.config.clone(),
+                now_wall,
+                prior_observed,
+            ),
+        )
+        .await;
+
+        let completed_at = tokio::time::Instant::now();
+        let Ok(outcome) = io_res else {
+            if was_leader {
+                tracing::warn!(lease = %self.config.lease_name, "leader lease renewal timed out at renew deadline");
+                self.drop_leadership(true);
+            } else {
+                tracing::debug!(lease = %self.config.lease_name, "standby lease acquire attempt timed out");
+            }
+            return self.currently_leader;
+        };
+
+        // Enforce absolute monotonic deadline even on a late Ok(_) response.
+        if was_leader && completed_at >= io_deadline {
+            tracing::warn!(lease = %self.config.lease_name, "leader lease renewal completed past renew deadline; stepping down");
+            self.drop_leadership(true);
+            return false;
+        }
+        if !was_leader
+            && completed_at.saturating_duration_since(attempt_start) >= self.renew_deadline
+        {
+            tracing::debug!(lease = %self.config.lease_name, "rejecting stale standby acquire completed past renew deadline");
+            self.observed = None;
+            return false;
+        }
+
+        match outcome {
+            StepOutcome::AcquiredOrRenewed => {
+                self.renew_deadline_at = Some(attempt_start + self.renew_deadline);
+                self.observed = None;
+                self.set_leader(true);
+            }
+            StepOutcome::ConflictOrReleased => {
+                self.drop_leadership(true);
+            }
+            StepOutcome::EmptyHolder => {
+                self.drop_leadership(true);
+            }
+            StepOutcome::PeerObserved {
+                record,
+                observed_at,
+            } => {
+                self.observed = Some((record, observed_at));
+                self.renew_deadline_at = None;
+                self.set_leader(false);
+            }
+            StepOutcome::TransientError => {
+                if !was_leader {
+                    self.renew_deadline_at = None;
                 }
             }
-        } else {
-            // Lease actively held by another identity.
-            self.last_renewed = None;
-            self.set_leader(false);
         }
 
         self.currently_leader
@@ -328,8 +462,7 @@ impl LeaseElector {
     /// can acquire immediately without resetting `leaseTransitions`.
     pub async fn release(&mut self) {
         let had_leader = self.currently_leader;
-        self.last_renewed = None;
-        self.set_leader(false);
+        self.drop_leadership(true);
         if !had_leader {
             return;
         }
@@ -357,7 +490,7 @@ impl LeaseElector {
     /// Runs the election loop until `shutdown` becomes `true`, then performs
     /// best-effort lease release.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
-        let period = Duration::from_secs(self.config.retry_period_secs.max(1));
+        let period = self.retry_period;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -366,7 +499,20 @@ impl LeaseElector {
             if *shutdown.borrow() {
                 break;
             }
-            let sleep_fut = tokio::time::sleep(period);
+            let now = tokio::time::Instant::now();
+            let mut wake_at = now + period;
+            if self.currently_leader {
+                match self.renew_deadline_at {
+                    Some(deadline) if now < deadline => {
+                        wake_at = wake_at.min(deadline);
+                    }
+                    _ => {
+                        self.drop_leadership(true);
+                        continue;
+                    }
+                }
+            }
+            let sleep_fut = tokio::time::sleep_until(wake_at);
             let shutdown_fut = shutdown.changed();
             pin_mut!(sleep_fut, shutdown_fut);
             if matches!(
@@ -398,6 +544,21 @@ mod tests {
         lease: Option<Value>,
         inject_error: Option<(StatusCode, &'static str)>,
         force_replace_conflict: bool,
+        get_delay: Option<Duration>,
+        write_delay: Option<Duration>,
+    }
+
+    impl MockLeaseApi {
+        fn new() -> Self {
+            Self {
+                next_rv: 1,
+                lease: None,
+                inject_error: None,
+                force_replace_conflict: false,
+                get_delay: None,
+                write_delay: None,
+            }
+        }
     }
 
     fn json_response(status: StatusCode, value: Value) -> Response<Body> {
@@ -433,6 +594,17 @@ mod tests {
                     .await
                     .expect("collect body")
                     .to_bytes();
+                let delay = {
+                    let mut st = state.lock().expect("lock");
+                    match method.as_str() {
+                        "GET" => st.get_delay.take(),
+                        "POST" | "PUT" => st.write_delay.take(),
+                        _ => None,
+                    }
+                };
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
                 let mut st = state.lock().expect("lock");
                 if let Some((code, reason)) = st.inject_error.take() {
                     return Ok::<_, std::convert::Infallible>(status_response(
@@ -507,6 +679,17 @@ mod tests {
         }
     }
 
+    fn short_config(identity: &str) -> LeaderConfig {
+        LeaderConfig {
+            lease_name: "cupeler-leader".into(),
+            lease_namespace: "cupeler-system".into(),
+            identity: identity.into(),
+            lease_duration_secs: 1,
+            renew_deadline_secs: 1,
+            retry_period_secs: 1,
+        }
+    }
+
     #[test]
     fn validates_leader_config() {
         assert!(test_config("pod-a").validate().is_ok());
@@ -544,17 +727,14 @@ mod tests {
                 let now = Arc::clone(&now);
                 Arc::new(move || *now.lock().expect("clock"))
             };
-            let state = Arc::new(Mutex::new(MockLeaseApi {
-                next_rv: 1,
-                lease: None,
-                inject_error: None,
-                force_replace_conflict: false,
-            }));
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
 
-            let mut pod_a = LeaseElector::with_clock(
+            let mut pod_a = LeaseElector::with_clock_and_durations(
                 mock_client(Arc::clone(&state)),
-                test_config("pod-a"),
+                short_config("pod-a"),
                 Arc::clone(&clock),
+                Duration::from_millis(180),
+                Duration::from_millis(50),
             );
             let mut rx_a = pod_a.subscribe();
 
@@ -567,10 +747,12 @@ mod tests {
             assert_eq!(created["spec"]["leaseTransitions"], 0);
 
             // 2. Standby cannot acquire while active
-            let mut pod_b = LeaseElector::with_clock(
+            let mut pod_b = LeaseElector::with_clock_and_durations(
                 mock_client(Arc::clone(&state)),
-                test_config("pod-b"),
+                short_config("pod-b"),
                 Arc::clone(&clock),
+                Duration::from_millis(180),
+                Duration::from_millis(50),
             );
             assert!(!pod_b.step().await);
             assert!(!pod_b.is_leader());
@@ -586,21 +768,19 @@ mod tests {
                 .expect("valid timestamp");
             assert_eq!(renewed_ts, ts(1_004));
 
-            // 4. Transient error within deadline keeps leadership
+            // 4. Transient error within monotonic renew deadline keeps leadership
             state.lock().expect("lock").inject_error =
                 Some((StatusCode::INTERNAL_SERVER_ERROR, "InternalError"));
-            *now.lock().expect("clock") = ts(1_008);
             assert!(pod_a.step().await);
 
-            // 5. Transient error past renew deadline loses leadership fail-closed
-            state.lock().expect("lock").inject_error =
-                Some((StatusCode::INTERNAL_SERVER_ERROR, "InternalError"));
-            *now.lock().expect("clock") = ts(1_015);
+            // 5. Past monotonic renew deadline, step() drops leadership locally without issuing I/O
+            tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(!pod_a.step().await);
             assert!(!*rx_a.borrow_and_update());
 
-            // 6. Expired lease acquired by pod-b, incrementing leaseTransitions
-            *now.lock().expect("clock") = ts(1_020);
+            // 6. Standby must wait out full local monotonic lease_duration (1s) since last observed record
+            assert!(!pod_b.step().await);
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
             assert!(pod_b.step().await);
             let taken = state.lock().expect("lock").lease.clone().expect("lease");
             assert_eq!(taken["spec"]["holderIdentity"], "pod-b");
@@ -608,11 +788,9 @@ mod tests {
 
             // 7. 409 conflict on renew immediately steps down
             state.lock().expect("lock").force_replace_conflict = true;
-            *now.lock().expect("clock") = ts(1_022);
             assert!(!pod_b.step().await);
 
-            // Re-acquire and release on shutdown
-            *now.lock().expect("clock") = ts(1_040);
+            // Re-acquire (already held by us) and release on shutdown
             assert!(pod_b.step().await);
             pod_b.release().await;
             assert!(!pod_b.is_leader());
@@ -622,11 +800,184 @@ mod tests {
             assert_eq!(released["spec"]["leaseTransitions"], 1);
 
             // pod-a can immediately acquire released lease, incrementing leaseTransitions
-            *now.lock().expect("clock") = ts(1_041);
             assert!(pod_a.step().await);
             assert!(pod_a.is_leader());
             let reacquired = state.lock().expect("lock").lease.clone().expect("lease");
             assert_eq!(reacquired["spec"]["leaseTransitions"], 2);
+        });
+    }
+
+    #[test]
+    fn clock_skew_never_steals_leadership_and_empty_holder_acquires_immediately() {
+        run_async(async {
+            let leader_wall = Arc::new(Mutex::new(ts(1_000)));
+            let standby_wall = Arc::new(Mutex::new(ts(1_060))); // +60s wall-clock skew ahead of leader
+            let leader_clock: TimestampClockFn = {
+                let c = Arc::clone(&leader_wall);
+                Arc::new(move || *c.lock().expect("leader clock"))
+            };
+            let standby_clock: TimestampClockFn = {
+                let c = Arc::clone(&standby_wall);
+                Arc::new(move || *c.lock().expect("standby clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+
+            let mut leader = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("leader"),
+                leader_clock,
+                Duration::from_millis(250),
+                Duration::from_millis(50),
+            );
+            let mut standby = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("standby"),
+                standby_clock,
+                Duration::from_millis(250),
+                Duration::from_millis(50),
+            );
+
+            assert!(leader.step().await);
+            // Standby sees leader's lease stamped 60s behind its own wall clock,
+            // yet MUST NOT steal leadership while leader keeps renewing.
+            for i in 1..=6 {
+                *leader_wall.lock().expect("clock") = ts(1_000 + i);
+                *standby_wall.lock().expect("clock") = ts(1_060 + i);
+                assert!(leader.step().await);
+                assert!(
+                    !standby.step().await,
+                    "standby must not steal leadership despite +60s wall-clock skew (iter {i})"
+                );
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+
+            // Once leader stops renewing, standby still waits local monotonic lease_duration (1s)
+            assert!(!standby.step().await);
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            assert!(standby.step().await);
+            assert!(standby.is_leader());
+
+            // Expired former leader drops locally first; explicit empty holderIdentity
+            // is then acquirable immediately without waiting.
+            assert!(!leader.step().await);
+            {
+                let mut st = state.lock().expect("lock");
+                if let Some(ref mut l) = st.lease {
+                    l["spec"]["holderIdentity"] = json!("");
+                }
+            }
+            assert!(leader.step().await);
+            assert!(leader.is_leader());
+        });
+    }
+
+    #[test]
+    fn blocked_get_delayed_put_stale_acquire_and_bounded_run_sleep() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(2_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+
+            let mut leader = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-a"),
+                Arc::clone(&clock),
+                Duration::from_millis(150),
+                Duration::from_millis(500),
+            );
+            let mut leader_rx = leader.subscribe();
+
+            // Acquire initially
+            assert!(leader.step().await);
+            assert!(leader.is_leader());
+
+            // 1. Blocked GET exceeding renew_deadline drops leadership before peer lease expires (1s)
+            state.lock().expect("lock").get_delay = Some(Duration::from_millis(300));
+            let t0 = tokio::time::Instant::now();
+            assert!(!leader.step().await);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(280),
+                "step should abort at renew_deadline, took {elapsed:?}"
+            );
+            assert!(!leader.is_leader());
+            assert!(!*leader_rx.borrow_and_update());
+
+            // 2. Delayed PUT exceeding renew_deadline drops leadership promptly
+            assert!(leader.step().await);
+            state.lock().expect("lock").write_delay = Some(Duration::from_millis(300));
+            let t1 = tokio::time::Instant::now();
+            assert!(!leader.step().await);
+            let elapsed = t1.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(280),
+                "step should abort delayed PUT at renew_deadline, took {elapsed:?}"
+            );
+            assert!(!leader.is_leader());
+
+            // 3. Standby acquire with delayed POST/PUT must NOT publish stale leadership
+            let mut standby = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-b"),
+                Arc::clone(&clock),
+                Duration::from_millis(150),
+                Duration::from_millis(500),
+            );
+            let mut standby_rx = standby.subscribe();
+            {
+                let mut st = state.lock().expect("lock");
+                st.lease = None;
+                st.write_delay = Some(Duration::from_millis(300));
+            }
+            assert!(!standby.step().await);
+            assert!(!standby.is_leader());
+            assert!(!*standby_rx.borrow_and_update());
+
+            // 4. run() bounds sleep to min(now + retry_period, renew_deadline_at)
+            //    so leadership drops at ~150ms even when retry_period is 500ms.
+            let runner = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-c"),
+                clock,
+                Duration::from_millis(150),
+                Duration::from_millis(500),
+            );
+            let mut runner_rx = runner.subscribe();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(runner.run(stop_rx));
+
+            // Wait to acquire
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while !*runner_rx.borrow_and_update() {
+                    runner_rx.changed().await.expect("rx");
+                }
+            })
+            .await
+            .expect("acquired");
+
+            // Inject 500 error so next step cannot renew; watch should drop at ~150ms
+            // (well before the 500ms retry_period!).
+            state.lock().expect("lock").inject_error =
+                Some((StatusCode::INTERNAL_SERVER_ERROR, "boom"));
+            let drop_start = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_millis(400), async {
+                while *runner_rx.borrow_and_update() {
+                    runner_rx.changed().await.expect("rx");
+                }
+            })
+            .await
+            .expect("leadership should drop at renew_deadline, not wait for retry_period");
+            let drop_elapsed = drop_start.elapsed();
+            assert!(
+                drop_elapsed < Duration::from_millis(350),
+                "run() dropped leadership too slowly: {drop_elapsed:?}"
+            );
+
+            let _ = stop_tx.send(true);
+            task.await.expect("join");
         });
     }
 }

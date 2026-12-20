@@ -498,7 +498,7 @@ RUN OPTIONS:
     --renew-deadline-seconds <N>    Renew deadline in seconds (default: 10)
     --retry-period-seconds <N>      Retry period in seconds (default: 2)
     --metrics-bind-addr <ADDR>      HTTP probe/metrics bind address (default: 0.0.0.0:8080)
-    --concurrency <N>               Max concurrent reconciliations (default: 4)
+    --concurrency <N>               Max concurrent reconciliations (default: 1)
     --log-format <json|text>        Log output format (default: json)
     --log-level <LEVEL>             Log level: error|warn|info|debug|trace (env: RUST_LOG; default: info)
     --egress-canary-host <HOST>     Optional paired egress canary probe host
@@ -557,7 +557,7 @@ where
     let mut renew_deadline_seconds: u64 = 10;
     let mut retry_period_seconds: u64 = 2;
     let mut metrics_bind_addr: SocketAddr = "0.0.0.0:8080".parse().expect("valid default addr");
-    let mut concurrency: u16 = 4;
+    let mut concurrency: u16 = 1;
     let mut log_format: LogFormat = LogFormat::Json;
     let mut log_level: LogLevel = non_empty_env("RUST_LOG")
         .map(|s| LogLevel::from_rust_log(&s))
@@ -1323,7 +1323,7 @@ status:
             args.metrics_bind_addr,
             "0.0.0.0:8080".parse().expect("addr")
         );
-        assert_eq!(args.concurrency, 4);
+        assert_eq!(args.concurrency, 1);
         assert_eq!(args.log_format, LogFormat::Json);
         assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.egress_canary, None);

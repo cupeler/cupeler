@@ -1,17 +1,27 @@
 //! Live `kube::runtime::Controller` loop wiring `KubeClusterPort`,
 //! `KubeSandboxBackend`, `LeaseElector`, and the HTTP probe/metrics server.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cupeler_sandbox::backend::SandboxBackend;
+use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
+use cupeler_core::quiescence::ObservationFrame;
+use cupeler_core::sanitize::SanitizedSeed;
+use cupeler_core::snapshot::ClusterSnapshot;
+use cupeler_sandbox::backend::{
+    ActiveSandboxInfo, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
+    UnusableCleanupReport,
+};
 use cupeler_sandbox::kube_backend::{EgressCanaryConfig, KubeSandboxBackend, KubeSandboxConfig};
-use cupeler_types::Cupel;
+use cupeler_types::{Cupel, CupelStatus, GvrSelector, ObjectKey, StatusStripRule, TargetRef};
 use futures::future::{self, Either};
 use futures::{StreamExt, pin_mut};
+use k8s_openapi::api::apps::v1::Deployment;
 use kube::ResourceExt;
 use kube::api::Api;
 use kube::runtime::controller::{Action, Controller};
@@ -19,13 +29,16 @@ use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher;
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::http_server::{RuntimeMetrics, spawn_http_server};
 use crate::kube_port::{KubeClusterPort, KubeClusterPortConfig};
 use crate::leader::{LeaderConfig, LeaseElector};
 use crate::logging::{LogFormat, LogLevel};
-use crate::port::{ClusterPort, PortError};
+use crate::port::{
+    ClusterPort, ObjectPreconditions, PortError, ScrubTargetGuard, TargetExpectedRevision,
+    TargetWorkloadStatus,
+};
 use crate::reconciler::{ReconcileOutcome, reconcile_cupel};
 
 /// Configuration for running the live `cupeler` controller runtime.
@@ -66,7 +79,7 @@ impl Default for RuntimeConfig {
             leader_elect: true,
             leader: LeaderConfig::default(),
             metrics_bind_addr: "0.0.0.0:8080".parse().expect("valid default socket addr"),
-            concurrency: 4,
+            concurrency: 1,
             egress_canary: None,
             max_observation_frames: port_defaults.max_observation_frames,
             max_observation_scopes: port_defaults.max_observation_scopes,
@@ -144,6 +157,325 @@ pub struct RuntimePorts<C, S> {
     pub sandboxes: S,
 }
 
+/// Revocable per-epoch leadership token shared across queued and in-flight
+/// reconciliations. Once revoked on leadership loss, all queued reconciles and
+/// subsequent port/sandbox calls fail closed immediately.
+#[derive(Clone, Debug)]
+pub(crate) struct LeadershipEpoch {
+    active: Arc<AtomicBool>,
+}
+
+impl LeadershipEpoch {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+/// Wrapper around [`ClusterPort`] that fails closed with
+/// `PortError::Conflict("leadership lost")` once `epoch` is revoked.
+struct EpochGuardedClusterPort<'a, C> {
+    inner: &'a mut C,
+    epoch: &'a LeadershipEpoch,
+}
+
+impl<C: ClusterPort> EpochGuardedClusterPort<'_, C> {
+    fn check(&self) -> Result<(), PortError> {
+        if self.epoch.is_active() {
+            Ok(())
+        } else {
+            Err(PortError::Conflict("leadership lost".into()))
+        }
+    }
+}
+
+impl<C: ClusterPort> ClusterPort for EpochGuardedClusterPort<'_, C> {
+    fn now_secs(&self) -> u64 {
+        self.inner.now_secs()
+    }
+
+    fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+        self.check()?;
+        self.inner.get_cupel(ns, name)
+    }
+
+    fn patch_cupel_finalizers(
+        &mut self,
+        ns: &str,
+        name: &str,
+        resource_version: Option<&str>,
+        finalizers: Vec<String>,
+    ) -> Result<Cupel, PortError> {
+        self.check()?;
+        self.inner
+            .patch_cupel_finalizers(ns, name, resource_version, finalizers)
+    }
+
+    fn update_cupel_status(
+        &mut self,
+        ns: &str,
+        name: &str,
+        resource_version: Option<&str>,
+        status: CupelStatus,
+    ) -> Result<Cupel, PortError> {
+        self.check()?;
+        self.inner
+            .update_cupel_status(ns, name, resource_version, status)
+    }
+
+    fn inspect_target(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<ControllerTargetInfo, PortError> {
+        self.check()?;
+        self.inner.inspect_target(ns, target_ref)
+    }
+
+    fn target_workload_status(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<TargetWorkloadStatus, PortError> {
+        self.check()?;
+        self.inner.target_workload_status(ns, target_ref)
+    }
+
+    fn observation_frames(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        self.check()?;
+        self.inner
+            .observation_frames(ns, target_ref, footprint, since_ts)
+    }
+
+    fn snapshot_cluster(
+        &self,
+        footprint: &DiscoveredFootprint,
+        target_ns: &str,
+    ) -> Result<ClusterSnapshot, PortError> {
+        self.check()?;
+        self.inner.snapshot_cluster(footprint, target_ns)
+    }
+
+    fn apply_target_fence(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        fence_plan_json: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner.apply_target_fence(
+            ns,
+            target_ref,
+            expected,
+            pause_annotation,
+            fenced_by,
+            fence_plan_json,
+        )
+    }
+
+    fn mark_target_scrub_completed(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        fenced_by: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner
+            .mark_target_scrub_completed(ns, target_ref, fenced_by)
+    }
+
+    fn unfence_and_restart_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        fenced_by: Option<&str>,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner.unfence_and_restart_target(
+            ns,
+            target_ref,
+            pause_annotation,
+            fenced_by,
+            restart_token,
+        )
+    }
+
+    fn bounce_target_pods(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner
+            .bounce_target_pods(ns, target_ref, expected, restart_token)
+    }
+
+    fn circuit_break_target(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        expected: &TargetExpectedRevision,
+        pause_annotation: &str,
+        owner: &str,
+        generation: i64,
+        allow_scale_zero: bool,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner.circuit_break_target(
+            ns,
+            target_ref,
+            expected,
+            pause_annotation,
+            owner,
+            generation,
+            allow_scale_zero,
+        )
+    }
+
+    fn clear_circuit_breaker(
+        &mut self,
+        ns: &str,
+        target_ref: &TargetRef,
+        pause_annotation: &str,
+        expected_owner: &str,
+        restart_token: &str,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner.clear_circuit_breaker(
+            ns,
+            target_ref,
+            pause_annotation,
+            expected_owner,
+            restart_token,
+        )
+    }
+
+    fn delete_object(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
+        key: &ObjectKey,
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner
+            .delete_object(target_ns, target_ref, guard, key, preconditions)
+    }
+
+    fn strip_object_status(
+        &mut self,
+        target_ns: &str,
+        target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
+        key: &ObjectKey,
+        rules: &[StatusStripRule],
+        preconditions: &ObjectPreconditions,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        self.inner
+            .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
+    }
+
+    fn target_deployment(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+    ) -> Result<Option<Arc<Deployment>>, PortError> {
+        self.check()?;
+        self.inner.target_deployment(ns, target_ref)
+    }
+
+    fn crd_manifests_for_gvrs(
+        &self,
+        gvrs: &BTreeSet<GvrSelector>,
+    ) -> Result<Vec<serde_json::Value>, PortError> {
+        self.check()?;
+        self.inner.crd_manifests_for_gvrs(gvrs)
+    }
+}
+
+/// Wrapper around [`SandboxBackend`] that fails closed with
+/// `SandboxError::Api("leadership lost")` once `epoch` is revoked.
+struct EpochGuardedSandboxBackend<'a, S> {
+    inner: &'a mut S,
+    epoch: &'a LeadershipEpoch,
+}
+
+impl<S: SandboxBackend> EpochGuardedSandboxBackend<'_, S> {
+    fn check(&self) -> Result<(), SandboxError> {
+        if self.epoch.is_active() {
+            Ok(())
+        } else {
+            Err(SandboxError::Api("leadership lost".into()))
+        }
+    }
+}
+
+impl<S: SandboxBackend> SandboxBackend for EpochGuardedSandboxBackend<'_, S> {
+    fn ensure_sandbox(&mut self, req: SandboxRequest) -> Result<ActiveSandboxInfo, SandboxError> {
+        self.check()?;
+        self.inner.ensure_sandbox(req)
+    }
+
+    fn poll_sandbox(&self, assay_id: &str) -> Result<ShadowPollStatus, SandboxError> {
+        self.check()?;
+        self.inner.poll_sandbox(assay_id)
+    }
+
+    fn teardown_sandbox(&mut self, assay_id: &str) -> Result<(), SandboxError> {
+        self.check()?;
+        self.inner.teardown_sandbox(assay_id)
+    }
+
+    fn active_sandboxes(
+        &self,
+        cupel_ns: &str,
+        cupel_name: &str,
+    ) -> Result<Vec<ActiveSandboxInfo>, SandboxError> {
+        self.check()?;
+        self.inner.active_sandboxes(cupel_ns, cupel_name)
+    }
+
+    fn cleanup_unusable_sandboxes(
+        &mut self,
+        cupel_ns: &str,
+        cupel_name: &str,
+    ) -> Result<UnusableCleanupReport, SandboxError> {
+        self.check()?;
+        self.inner.cleanup_unusable_sandboxes(cupel_ns, cupel_name)
+    }
+
+    fn boot_seed(&self, assay_id: &str) -> Option<Arc<SanitizedSeed>> {
+        if !self.epoch.is_active() {
+            return None;
+        }
+        self.inner.boot_seed(assay_id)
+    }
+}
+
 #[derive(Debug)]
 struct ReconcileTaskError(String);
 
@@ -178,6 +510,7 @@ struct ControllerCtx<C, S> {
     ports: Arc<Mutex<RuntimePorts<C, S>>>,
     metrics: Arc<RuntimeMetrics>,
     error_requeue_secs: u64,
+    epoch: LeadershipEpoch,
 }
 
 async fn wait_for_true(mut rx: watch::Receiver<bool>) {
@@ -187,6 +520,98 @@ async fn wait_for_true(mut rx: watch::Receiver<bool>) {
         }
         if rx.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+async fn reconcile_one<C, S>(
+    obj: Arc<Cupel>,
+    ctx: Arc<ControllerCtx<C, S>>,
+) -> Result<Action, ReconcileTaskError>
+where
+    C: ClusterPort + Send + 'static,
+    S: SandboxBackend + Send + 'static,
+{
+    let ns = obj.namespace().unwrap_or_default();
+    let name = obj.name_any();
+
+    if !ctx.epoch.is_active() {
+        tracing::debug!(namespace = %ns, name = %name, "skipping reconcile after leadership loss");
+        return Err(ReconcileTaskError("leadership lost".into()));
+    }
+
+    let lock_wait_started = Instant::now();
+    let guard = Arc::clone(&ctx.ports).lock_owned().await;
+    let lock_wait_elapsed = lock_wait_started.elapsed();
+    ctx.metrics.record_lock_wait(lock_wait_elapsed);
+
+    if !ctx.epoch.is_active() {
+        tracing::debug!(namespace = %ns, name = %name, "aborting queued reconcile after leadership loss");
+        return Err(ReconcileTaskError("leadership lost".into()));
+    }
+
+    let ns_clone = ns.clone();
+    let name_clone = name.clone();
+    let epoch_for_blocking = ctx.epoch.clone();
+    let exec_started = Instant::now();
+    let join_res = tokio::task::spawn_blocking(move || {
+        if !epoch_for_blocking.is_active() {
+            return Err(PortError::Conflict("leadership lost".into()));
+        }
+        let mut guard = guard;
+        let ports = &mut *guard;
+        let mut guarded_cluster = EpochGuardedClusterPort {
+            inner: &mut ports.cluster,
+            epoch: &epoch_for_blocking,
+        };
+        let mut guarded_sandboxes = EpochGuardedSandboxBackend {
+            inner: &mut ports.sandboxes,
+            epoch: &epoch_for_blocking,
+        };
+        reconcile_cupel(
+            &ns_clone,
+            &name_clone,
+            &mut guarded_cluster,
+            &mut guarded_sandboxes,
+        )
+    })
+    .await;
+
+    let elapsed = exec_started.elapsed();
+    match join_res {
+        Ok(Ok(outcome)) => {
+            ctx.metrics.record_reconcile_success(outcome, elapsed);
+            tracing::info!(
+                namespace = %ns,
+                name = %name,
+                outcome = ?outcome,
+                lock_wait_ms = u64::try_from(lock_wait_elapsed.as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                "reconciled cupel"
+            );
+            Ok(map_outcome_to_action(outcome))
+        }
+        Ok(Err(err)) => {
+            ctx.metrics.record_reconcile_error(elapsed);
+            tracing::warn!(
+                namespace = %ns,
+                name = %name,
+                error = %err,
+                lock_wait_ms = u64::try_from(lock_wait_elapsed.as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                "cupel reconciliation failed"
+            );
+            Err(ReconcileTaskError::from(err))
+        }
+        Err(join_err) => {
+            ctx.metrics.record_reconcile_error(elapsed);
+            tracing::error!(
+                namespace = %ns,
+                name = %name,
+                error = %join_err,
+                "reconciliation blocking task failed"
+            );
+            Err(ReconcileTaskError(join_err.to_string()))
         }
     }
 }
@@ -207,66 +632,31 @@ async fn run_controller_epoch<C, S>(
     };
 
     let rt_config = kube::runtime::Config::default().concurrency(concurrency);
+    // `Controller::new` creates the reflector store + watcher + `StreamBackoff`
+    // without requiring the unstable `unstable-runtime-stream-control` feature.
+    // `store.wait_until_ready()` resolves strictly on `watcher::Event::InitDone`
+    // (including empty `items: []` lists).
     let controller = Controller::new(cupel_api, watcher::Config::default())
         .with_config(rt_config)
         .graceful_shutdown_on(wait_for_true(stop_rx));
+    let store = controller.store();
 
-    let stream = controller.run(
-        |obj: Arc<Cupel>, ctx: Arc<ControllerCtx<C, S>>| async move {
-            let ns = obj.namespace().unwrap_or_default();
-            let name = obj.name_any();
-            let started = Instant::now();
-            let guard = Arc::clone(&ctx.ports).lock_owned().await;
-            let ns_clone = ns.clone();
-            let name_clone = name.clone();
-            let join_res = tokio::task::spawn_blocking(move || {
-                let mut guard = guard;
-                let ports = &mut *guard;
-                reconcile_cupel(
-                    &ns_clone,
-                    &name_clone,
-                    &mut ports.cluster,
-                    &mut ports.sandboxes,
-                )
-            })
-            .await;
-
-            let elapsed = started.elapsed();
-            match join_res {
-                Ok(Ok(outcome)) => {
-                    ctx.metrics.record_reconcile_success(outcome, elapsed);
-                    tracing::info!(
-                        namespace = %ns,
-                        name = %name,
-                        outcome = ?outcome,
-                        duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        "reconciled cupel"
-                    );
-                    Ok(map_outcome_to_action(outcome))
-                }
-                Ok(Err(err)) => {
-                    ctx.metrics.record_reconcile_error(elapsed);
-                    tracing::warn!(
-                        namespace = %ns,
-                        name = %name,
-                        error = %err,
-                        duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        "cupel reconciliation failed"
-                    );
-                    Err(ReconcileTaskError::from(err))
-                }
-                Err(join_err) => {
-                    ctx.metrics.record_reconcile_error(elapsed);
-                    tracing::error!(
-                        namespace = %ns,
-                        name = %name,
-                        error = %join_err,
-                        "reconciliation blocking task failed"
-                    );
-                    Err(ReconcileTaskError(join_err.to_string()))
-                }
+    let ready_metrics = Arc::clone(&ctx.metrics);
+    let ready_epoch = ctx.epoch.clone();
+    let ready_task = tokio::spawn(async move {
+        if store.wait_until_ready().await.is_ok() && ready_epoch.is_active() {
+            ready_metrics.set_ready(true);
+            if !ready_epoch.is_active() {
+                ready_metrics.set_ready(false);
+            } else {
+                tracing::info!("initial Cupel store sync complete; controller ready");
             }
-        },
+        }
+    });
+
+    let metrics_on_exit = Arc::clone(&ctx.metrics);
+    let stream = controller.run(
+        reconcile_one,
         |_obj: Arc<Cupel>, _err: &ReconcileTaskError, ctx: Arc<ControllerCtx<C, S>>| {
             Action::requeue(Duration::from_secs(ctx.error_requeue_secs.max(1)))
         },
@@ -286,6 +676,10 @@ async fn run_controller_epoch<C, S>(
             }
         }
     }
+
+    ready_task.abort();
+    let _ = ready_task.await;
+    metrics_on_exit.set_ready(false);
 }
 
 fn obj_ref_label(obj_ref: &ObjectRef<kube::core::DynamicObject>) -> String {
@@ -307,15 +701,33 @@ where
     C: ClusterPort + Send + 'static,
     S: SandboxBackend + Send + 'static,
 {
+    run_controller_inner(config, client, ports, shutdown, None).await
+}
+
+async fn run_controller_inner<C, S>(
+    config: RuntimeConfig,
+    client: kube::Client,
+    ports: RuntimePorts<C, S>,
+    shutdown: impl Future<Output = ()> + Send + Sync + 'static,
+    bound_addr_tx: Option<oneshot::Sender<SocketAddr>>,
+) -> Result<(), RuntimeError>
+where
+    C: ClusterPort + Send + 'static,
+    S: SandboxBackend + Send + 'static,
+{
     config.validate()?;
 
     let metrics = Arc::new(RuntimeMetrics::new());
     let http_server = spawn_http_server(config.metrics_bind_addr, Arc::clone(&metrics))
         .await
         .map_err(RuntimeError::HttpBind)?;
+    let local_addr = http_server.local_addr();
+    if let Some(tx) = bound_addr_tx {
+        let _ = tx.send(local_addr);
+    }
     metrics.set_live(true);
     metrics.set_ready(false);
-    tracing::info!(addr = %http_server.local_addr(), "started HTTP probe and metrics server");
+    tracing::info!(addr = %local_addr, "started HTTP probe and metrics server");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shutdown_task = tokio::spawn(async move {
@@ -323,26 +735,52 @@ where
         let _ = shutdown_tx.send(true);
     });
 
-    let ctx = Arc::new(ControllerCtx {
-        ports: Arc::new(Mutex::new(ports)),
-        metrics: Arc::clone(&metrics),
-        error_requeue_secs: config.error_requeue_secs,
-    });
+    let shared_ports = Arc::new(Mutex::new(ports));
+    let mut exit_err: Option<RuntimeError> = None;
 
     if !config.leader_elect {
-        metrics.set_ready(true);
+        let epoch_ctx = Arc::new(ControllerCtx {
+            ports: shared_ports,
+            metrics: Arc::clone(&metrics),
+            error_requeue_secs: config.error_requeue_secs,
+            epoch: LeadershipEpoch::new(),
+        });
         let (stop_tx, stop_rx) = watch::channel(false);
-        let epoch = tokio::spawn(run_controller_epoch(
+        let mut epoch = tokio::spawn(run_controller_epoch(
             client,
             config.namespace,
             config.concurrency,
-            ctx,
+            epoch_ctx,
             stop_rx,
         ));
-        wait_for_true(shutdown_rx).await;
+        let epoch_exited = {
+            let shut_fut = wait_for_true(shutdown_rx);
+            pin_mut!(shut_fut);
+            match future::select(shut_fut, &mut epoch).await {
+                Either::Left(_) => false,
+                Either::Right((join_res, _)) => {
+                    metrics.set_ready(false);
+                    match join_res {
+                        Ok(()) => {
+                            tracing::error!("controller epoch exited unexpectedly");
+                            exit_err = Some(RuntimeError::Controller(
+                                "controller epoch exited unexpectedly".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "controller epoch task failed");
+                            exit_err = Some(RuntimeError::Controller(err.to_string()));
+                        }
+                    }
+                    true
+                }
+            }
+        };
         metrics.set_ready(false);
-        let _ = stop_tx.send(true);
-        let _ = epoch.await;
+        if !epoch_exited {
+            let _ = stop_tx.send(true);
+            let _ = epoch.await;
+        }
     } else {
         let elector = LeaseElector::new(client.clone(), config.leader);
         let mut leader_rx = elector.subscribe();
@@ -354,45 +792,87 @@ where
                 break;
             }
             if *leader_rx.borrow() {
+                let epoch_token = LeadershipEpoch::new();
+                let epoch_ctx = Arc::new(ControllerCtx {
+                    ports: Arc::clone(&shared_ports),
+                    metrics: Arc::clone(&metrics),
+                    error_requeue_secs: config.error_requeue_secs,
+                    epoch: epoch_token.clone(),
+                });
                 metrics.set_leader_elected(true);
-                metrics.set_ready(true);
+                metrics.set_ready(false);
                 let (epoch_stop_tx, epoch_stop_rx) = watch::channel(false);
-                let epoch = tokio::spawn(run_controller_epoch(
+                let mut epoch = tokio::spawn(run_controller_epoch(
                     client.clone(),
                     config.namespace.clone(),
                     config.concurrency,
-                    Arc::clone(&ctx),
+                    epoch_ctx,
                     epoch_stop_rx,
                 ));
 
-                // Wait until either process shutdown or loss of leadership.
+                // Wait until process shutdown, loss of leadership, or unexpected epoch exit.
                 let mut should_exit = false;
+                let mut epoch_already_done = false;
                 loop {
                     if *shutdown_rx.borrow() {
                         should_exit = true;
                         break;
                     }
                     if !*leader_rx.borrow() {
+                        epoch_token.revoke();
                         break;
                     }
                     let shut_fut = shutdown_rx.changed();
                     let lead_fut = leader_rx.changed();
                     pin_mut!(shut_fut, lead_fut);
-                    match future::select(shut_fut, lead_fut).await {
-                        Either::Left(_) => {
+                    let sig_fut = future::select(shut_fut, lead_fut);
+                    pin_mut!(sig_fut);
+                    match future::select(sig_fut, &mut epoch).await {
+                        Either::Left((Either::Left(_), _)) => {
                             should_exit = true;
                             break;
                         }
-                        Either::Right(_) => {}
+                        Either::Left((Either::Right((changed, _)), _)) => {
+                            if changed.is_err() {
+                                epoch_token.revoke();
+                                should_exit = true;
+                                break;
+                            }
+                        }
+                        Either::Right((join_res, _)) => {
+                            epoch_already_done = true;
+                            epoch_token.revoke();
+                            metrics.set_ready(false);
+                            metrics.set_leader_elected(false);
+                            match join_res {
+                                Ok(()) => {
+                                    tracing::error!("leader controller epoch exited unexpectedly");
+                                }
+                                Err(err) => {
+                                    tracing::error!(error = %err, "leader controller epoch task failed");
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
 
                 metrics.set_ready(false);
                 metrics.set_leader_elected(false);
-                let _ = epoch_stop_tx.send(true);
-                let _ = epoch.await;
+                if !epoch_already_done {
+                    let _ = epoch_stop_tx.send(true);
+                    let _ = epoch.await;
+                }
                 if should_exit {
                     break;
+                }
+                if epoch_already_done {
+                    let shut_fut = shutdown_rx.changed();
+                    let delay_fut = tokio::time::sleep(Duration::from_secs(1));
+                    pin_mut!(shut_fut, delay_fut);
+                    if matches!(future::select(shut_fut, delay_fut).await, Either::Left(_)) {
+                        break;
+                    }
                 }
             } else {
                 metrics.set_ready(false);
@@ -414,7 +894,10 @@ where
     metrics.set_live(false);
     http_server.shutdown().await;
     shutdown_task.abort();
-    Ok(())
+    match exit_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Runs the live `cupeler` controller backed by [`KubeClusterPort`] and
@@ -532,6 +1015,7 @@ mod tests {
         );
 
         let cfg = RuntimeConfig::default();
+        assert_eq!(cfg.concurrency, 1);
         assert!(cfg.validate().is_ok());
 
         let mut bad = cfg.clone();
@@ -817,6 +1301,713 @@ mod tests {
                     .is_none(),
                 "lease holderIdentity should be cleared on shutdown"
             );
+        });
+    }
+
+    struct BlockingClusterPort {
+        inner: InMemoryCluster,
+        a_entered: Arc<std::sync::mpsc::Sender<()>>,
+        release_a: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        b_entered: Arc<AtomicBool>,
+        mutations_after_revoke: Arc<AtomicUsize>,
+        revoked_flag: Arc<AtomicBool>,
+    }
+
+    impl BlockingClusterPort {
+        fn record_mutation(&self) {
+            if self.revoked_flag.load(Ordering::Acquire) {
+                self.mutations_after_revoke.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl ClusterPort for BlockingClusterPort {
+        fn now_secs(&self) -> u64 {
+            self.inner.now_secs()
+        }
+
+        fn get_cupel(&self, ns: &str, name: &str) -> Result<Option<Cupel>, PortError> {
+            if name == "cupel-a" {
+                let _ = self.a_entered.send(());
+                if let Some(rx) = self.release_a.lock().expect("lock").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            } else if name == "cupel-b" {
+                self.b_entered.store(true, Ordering::SeqCst);
+            }
+            self.inner.get_cupel(ns, name)
+        }
+
+        fn patch_cupel_finalizers(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            finalizers: Vec<String>,
+        ) -> Result<Cupel, PortError> {
+            self.record_mutation();
+            self.inner.patch_cupel_finalizers(ns, name, rv, finalizers)
+        }
+
+        fn update_cupel_status(
+            &mut self,
+            ns: &str,
+            name: &str,
+            rv: Option<&str>,
+            status: CupelStatus,
+        ) -> Result<Cupel, PortError> {
+            self.record_mutation();
+            self.inner.update_cupel_status(ns, name, rv, status)
+        }
+
+        fn inspect_target(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<ControllerTargetInfo, PortError> {
+            self.inner.inspect_target(ns, target_ref)
+        }
+
+        fn target_workload_status(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+        ) -> Result<TargetWorkloadStatus, PortError> {
+            self.inner.target_workload_status(ns, target_ref)
+        }
+
+        fn observation_frames(
+            &self,
+            ns: &str,
+            target_ref: &TargetRef,
+            footprint: &DiscoveredFootprint,
+            since_ts: Option<u64>,
+        ) -> Result<Vec<ObservationFrame>, PortError> {
+            self.inner
+                .observation_frames(ns, target_ref, footprint, since_ts)
+        }
+
+        fn snapshot_cluster(
+            &self,
+            footprint: &DiscoveredFootprint,
+            target_ns: &str,
+        ) -> Result<ClusterSnapshot, PortError> {
+            self.inner.snapshot_cluster(footprint, target_ns)
+        }
+
+        fn apply_target_fence(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause_annotation: &str,
+            fenced_by: Option<&str>,
+            fence_plan_json: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner.apply_target_fence(
+                ns,
+                target_ref,
+                expected,
+                pause_annotation,
+                fenced_by,
+                fence_plan_json,
+            )
+        }
+
+        fn mark_target_scrub_completed(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            fenced_by: Option<&str>,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner
+                .mark_target_scrub_completed(ns, target_ref, fenced_by)
+        }
+
+        fn unfence_and_restart_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause_annotation: &str,
+            fenced_by: Option<&str>,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner.unfence_and_restart_target(
+                ns,
+                target_ref,
+                pause_annotation,
+                fenced_by,
+                restart_token,
+            )
+        }
+
+        fn bounce_target_pods(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner
+                .bounce_target_pods(ns, target_ref, expected, restart_token)
+        }
+
+        fn circuit_break_target(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            expected: &TargetExpectedRevision,
+            pause_annotation: &str,
+            owner: &str,
+            generation: i64,
+            allow_scale_zero: bool,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner.circuit_break_target(
+                ns,
+                target_ref,
+                expected,
+                pause_annotation,
+                owner,
+                generation,
+                allow_scale_zero,
+            )
+        }
+
+        fn clear_circuit_breaker(
+            &mut self,
+            ns: &str,
+            target_ref: &TargetRef,
+            pause_annotation: &str,
+            expected_owner: &str,
+            restart_token: &str,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner.clear_circuit_breaker(
+                ns,
+                target_ref,
+                pause_annotation,
+                expected_owner,
+                restart_token,
+            )
+        }
+
+        fn delete_object(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            guard: &ScrubTargetGuard,
+            key: &ObjectKey,
+            preconditions: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner
+                .delete_object(target_ns, target_ref, guard, key, preconditions)
+        }
+
+        fn strip_object_status(
+            &mut self,
+            target_ns: &str,
+            target_ref: &TargetRef,
+            guard: &ScrubTargetGuard,
+            key: &ObjectKey,
+            rules: &[StatusStripRule],
+            preconditions: &ObjectPreconditions,
+        ) -> Result<(), PortError> {
+            self.record_mutation();
+            self.inner
+                .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
+        }
+    }
+
+    fn make_cupel(name: &str) -> Cupel {
+        serde_json::from_value(json!({
+            "apiVersion": "cupeler.org/v1alpha1",
+            "kind": "Cupel",
+            "metadata": {
+                "name": name,
+                "namespace": "default",
+                "resourceVersion": "1",
+                "generation": 1
+            },
+            "spec": {
+                "targetRef": {
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "name": "missing-op",
+                    "namespace": "default"
+                }
+            }
+        }))
+        .expect("cupel")
+    }
+
+    #[test]
+    fn leadership_epoch_revoke_stops_queued_and_in_flight_mutating_work() {
+        run_async(async {
+            let cupel_a = make_cupel("cupel-a");
+            let cupel_b = make_cupel("cupel-b");
+            let mut inner = InMemoryCluster::default();
+            inner.upsert_cupel(cupel_a.clone());
+            inner.upsert_cupel(cupel_b.clone());
+
+            let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+            let (release_a_tx, release_a_rx) = std::sync::mpsc::channel();
+            let b_entered = Arc::new(AtomicBool::new(false));
+            let mutations_after_revoke = Arc::new(AtomicUsize::new(0));
+            let revoked_flag = Arc::new(AtomicBool::new(false));
+
+            let cluster = BlockingClusterPort {
+                inner,
+                a_entered: Arc::new(a_entered_tx),
+                release_a: Arc::new(std::sync::Mutex::new(Some(release_a_rx))),
+                b_entered: Arc::clone(&b_entered),
+                mutations_after_revoke: Arc::clone(&mutations_after_revoke),
+                revoked_flag: Arc::clone(&revoked_flag),
+            };
+            let sandboxes = InMemorySandboxBackend::default();
+            let epoch = LeadershipEpoch::new();
+            let metrics = Arc::new(RuntimeMetrics::new());
+
+            let ctx = Arc::new(ControllerCtx {
+                ports: Arc::new(Mutex::new(RuntimePorts { cluster, sandboxes })),
+                metrics: Arc::clone(&metrics),
+                error_requeue_secs: 1,
+                epoch: epoch.clone(),
+            });
+
+            // Start reconcile A (blocks inside get_cupel holding the ports mutex).
+            let task_a = tokio::spawn(reconcile_one(Arc::new(cupel_a), Arc::clone(&ctx)));
+            tokio::task::spawn_blocking(move || {
+                a_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("A should enter ClusterPort");
+            })
+            .await
+            .expect("wait A");
+
+            // Queue reconcile B waiting on the mutex (simulating concurrency = 2).
+            let task_b = tokio::spawn(reconcile_one(Arc::new(cupel_b), Arc::clone(&ctx)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Simulate leadership loss: revoke epoch BEFORE unblocking A.
+            revoked_flag.store(true, Ordering::Release);
+            epoch.revoke();
+            let _ = release_a_tx.send(());
+
+            let res_a = task_a.await.expect("join A");
+            let res_b = task_b.await.expect("join B");
+            assert!(
+                res_a
+                    .expect_err("A should fail after revoke")
+                    .to_string()
+                    .contains("leadership lost")
+            );
+            assert!(
+                res_b
+                    .expect_err("B should fail after revoke")
+                    .to_string()
+                    .contains("leadership lost")
+            );
+            assert!(
+                !b_entered.load(Ordering::SeqCst),
+                "queued reconcile B must NEVER enter ClusterPort after epoch revoke"
+            );
+            assert_eq!(
+                mutations_after_revoke.load(Ordering::SeqCst),
+                0,
+                "in-flight reconcile A must issue ZERO mutating writes after epoch revoke"
+            );
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("cupeler_last_lock_wait_ms "),
+                "metrics must expose cupeler_last_lock_wait_ms"
+            );
+        });
+    }
+
+    #[test]
+    fn epoch_guards_fail_closed_on_revoked_methods() {
+        let mut inner_cluster = InMemoryCluster::default();
+        let mut inner_sandboxes = InMemorySandboxBackend::default();
+        let epoch = LeadershipEpoch::new();
+        epoch.revoke();
+
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            name: "op".into(),
+            namespace: Some("default".into()),
+        };
+        let rev = TargetExpectedRevision::new("uid-1", 1);
+        let guard = ScrubTargetGuard {
+            expected: rev.clone(),
+            fenced_by: "default/c".into(),
+            assay_id: None,
+        };
+        let key = ObjectKey {
+            gvr: GvrSelector {
+                group: "".into(),
+                version: "v1".into(),
+                resource: "configmaps".into(),
+            },
+            namespace: Some("default".into()),
+            name: "cm".into(),
+        };
+        let fp = DiscoveredFootprint::default();
+
+        let mut c = EpochGuardedClusterPort {
+            inner: &mut inner_cluster,
+            epoch: &epoch,
+        };
+        assert!(matches!(
+            c.get_cupel("default", "c"),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.patch_cupel_finalizers("default", "c", None, vec![]),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.update_cupel_status("default", "c", None, CupelStatus::default()),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.inspect_target("default", &target_ref),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.target_workload_status("default", &target_ref),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.observation_frames("default", &target_ref, &fp, None),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.snapshot_cluster(&fp, "default"),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.apply_target_fence("default", &target_ref, &rev, "p", None, None),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.mark_target_scrub_completed("default", &target_ref, None),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.unfence_and_restart_target("default", &target_ref, "p", None, "r"),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.bounce_target_pods("default", &target_ref, &rev, "r"),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.circuit_break_target("default", &target_ref, &rev, "p", "o", 1, false),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.clear_circuit_breaker("default", &target_ref, "p", "o", "r"),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.delete_object(
+                "default",
+                &target_ref,
+                &guard,
+                &key,
+                &ObjectPreconditions::default()
+            ),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.strip_object_status(
+                "default",
+                &target_ref,
+                &guard,
+                &key,
+                &[],
+                &ObjectPreconditions::default()
+            ),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.target_deployment("default", &target_ref),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            c.crd_manifests_for_gvrs(&BTreeSet::new()),
+            Err(PortError::Conflict(_))
+        ));
+
+        let mut s = EpochGuardedSandboxBackend {
+            inner: &mut inner_sandboxes,
+            epoch: &epoch,
+        };
+        let req = SandboxRequest {
+            assay_id: "a".into(),
+            run_seq: 1,
+            sandbox_namespace: "cupeler-assay-a".into(),
+            cupel_ns: "default".into(),
+            cupel_name: "c".into(),
+            started_generation: 1,
+            target_uid: "uid-1".into(),
+            target_generation: 1,
+            snapshot_digest: "d".into(),
+            seed: Arc::new(SanitizedSeed::default()),
+            observable_gvrs: BTreeSet::new(),
+            images: cupeler_types::SandboxImages::default(),
+            pod_overrides: cupeler_types::PodOverrides::default(),
+            target_deployment: None,
+            crds: Vec::new(),
+            oracle_quiet_period_secs: 1,
+            max_settle_timeout_secs: 5,
+        };
+        assert!(matches!(s.ensure_sandbox(req), Err(SandboxError::Api(_))));
+        assert!(matches!(s.poll_sandbox("a"), Err(SandboxError::Api(_))));
+        assert!(matches!(s.teardown_sandbox("a"), Err(SandboxError::Api(_))));
+        assert!(matches!(
+            s.active_sandboxes("default", "c"),
+            Err(SandboxError::Api(_))
+        ));
+        assert!(matches!(
+            s.cleanup_unusable_sandboxes("default", "c"),
+            Err(SandboxError::Api(_))
+        ));
+        assert!(s.boot_seed("a").is_none());
+    }
+
+    async fn http_get(addr: SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).await.expect("read");
+        out
+    }
+
+    #[test]
+    fn readyz_gated_on_initial_cupel_store_sync_including_empty_list() {
+        run_async(async {
+            use http_body_util::BodyExt;
+            use std::sync::Mutex as StdMutex;
+
+            #[derive(Default)]
+            struct Shared {
+                lease: Option<serde_json::Value>,
+                next_rv: u64,
+                allow_cupels: bool,
+                cupel_list_attempts: usize,
+            }
+
+            let shared = Arc::new(StdMutex::new(Shared {
+                lease: None,
+                next_rv: 1,
+                allow_cupels: false,
+                cupel_list_attempts: 0,
+            }));
+
+            let svc = service_fn({
+                let shared = Arc::clone(&shared);
+                move |req: Request<Body>| {
+                    let shared = Arc::clone(&shared);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let query = req.uri().query().unwrap_or("").to_string();
+                        let body_bytes = req.into_body().collect().await.expect("body").to_bytes();
+
+                        if path.contains("/leases") {
+                            let mut st = shared.lock().expect("lock");
+                            return match method.as_str() {
+                                "GET" => match st.lease.clone() {
+                                    Some(l) => Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Body::from(Bytes::from(l.to_string())))
+                                            .expect("resp"),
+                                    ),
+                                    None => Ok(Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(
+                                            json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "reason": "NotFound",
+                                                "message": "NotFound",
+                                                "code": 404
+                                            })
+                                            .to_string(),
+                                        )))
+                                        .expect("resp")),
+                                },
+                                "POST" => {
+                                    let mut doc: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).expect("json");
+                                    let rv = st.next_rv.to_string();
+                                    st.next_rv += 1;
+                                    doc["metadata"]["resourceVersion"] = json!(rv);
+                                    st.lease = Some(doc.clone());
+                                    Ok(Response::builder()
+                                        .status(StatusCode::CREATED)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(doc.to_string())))
+                                        .expect("resp"))
+                                }
+                                "PUT" => {
+                                    let mut doc: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).expect("json");
+                                    let rv = st.next_rv.to_string();
+                                    st.next_rv += 1;
+                                    doc["metadata"]["resourceVersion"] = json!(rv);
+                                    st.lease = Some(doc.clone());
+                                    Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(doc.to_string())))
+                                        .expect("resp"))
+                                }
+                                _ => Ok(Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Body::from(Bytes::new()))
+                                    .expect("resp")),
+                            };
+                        }
+
+                        if query.contains("watch=true") {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(Bytes::new()))
+                                .expect("resp"));
+                        }
+
+                        let allow = {
+                            let mut st = shared.lock().expect("lock");
+                            st.cupel_list_attempts += 1;
+                            st.allow_cupels
+                        };
+                        if !allow {
+                            return Ok(Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .header("content-type", "application/json")
+                                .body(Body::from(Bytes::from(
+                                    json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Forbidden",
+                                        "message": "cupels.cupeler.org is forbidden",
+                                        "code": 403
+                                    })
+                                    .to_string(),
+                                )))
+                                .expect("resp"));
+                        }
+
+                        let body = json!({
+                            "apiVersion": "cupeler.org/v1alpha1",
+                            "kind": "CupelList",
+                            "metadata": { "resourceVersion": "2" },
+                            "items": []
+                        });
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(Bytes::from(body.to_string())))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let client = kube::Client::new(svc, "default");
+            let cfg = RuntimeConfig {
+                namespace: Some("default".into()),
+                leader_elect: true,
+                leader: LeaderConfig {
+                    lease_name: "cupeler-leader".into(),
+                    lease_namespace: "cupeler-system".into(),
+                    identity: "test-pod-ready".into(),
+                    lease_duration_secs: 15,
+                    renew_deadline_secs: 10,
+                    retry_period_secs: 1,
+                },
+                metrics_bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                concurrency: 1,
+                error_requeue_secs: 1,
+                ..RuntimeConfig::default()
+            };
+
+            let (addr_tx, addr_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(run_controller_inner(
+                cfg,
+                client,
+                RuntimePorts {
+                    cluster: InMemoryCluster::default(),
+                    sandboxes: InMemorySandboxBackend::default(),
+                },
+                async move {
+                    let _ = stop_rx.await;
+                },
+                Some(addr_tx),
+            ));
+
+            let addr = addr_rx.await.expect("http addr");
+
+            // Wait until lease is held AND initial 403 GET .../cupels has been attempted.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let ready_to_check = {
+                        let st = shared.lock().expect("lock");
+                        st.lease.is_some() && st.cupel_list_attempts >= 1
+                    };
+                    if ready_to_check {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("lease acquired and initial cupel list attempted");
+
+            // /healthz MUST be 200 while /readyz MUST stay 503 after 403 Forbidden.
+            let health = http_get(addr, "/healthz").await;
+            assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "got: {health}");
+            let ready_before = http_get(addr, "/readyz").await;
+            assert!(
+                ready_before.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "readyz must stay 503 while initial Cupel list returns 403, got: {ready_before}"
+            );
+
+            // Flip mock to return 200 OK with empty items: []; /readyz MUST flip to 200.
+            shared.lock().expect("lock").allow_cupels = true;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = http_get(addr, "/readyz").await;
+                    if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("readyz should flip to 200 after empty InitDone list");
+
+            let _ = stop_tx.send(());
+            assert!(task.await.expect("join").is_ok());
         });
     }
 }
