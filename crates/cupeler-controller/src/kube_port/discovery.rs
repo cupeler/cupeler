@@ -1049,6 +1049,7 @@ impl KubeClusterPort {
             scan_ts,
             self.config.max_observation_scopes,
             protect_secs,
+            quiet_period_secs,
         ) else {
             let frame = ObservationFrame {
                 timestamp_secs: scan_ts,
@@ -1061,10 +1062,8 @@ impl KubeClusterPort {
             });
         };
         entry.sample_count = entry.sample_count.saturating_add(1);
-        let history = &mut entry.frames;
-
-        let (timestamp_secs, changed) = match history.back() {
-            None => (scan_ts, true),
+        let (timestamp_secs, changed, prev_ts_opt) = match entry.frames.back() {
+            None => (scan_ts, true, None),
             Some(prev) => {
                 let differs = version_maps_differ(&prev.versions, &versions);
                 let ts = if differs {
@@ -1072,9 +1071,31 @@ impl KubeClusterPort {
                 } else {
                     scan_started_at.max(prev.timestamp_secs)
                 };
-                (ts, differs)
+                (ts, differs, Some(prev.timestamp_secs))
             }
         };
+        match prev_ts_opt {
+            None => {
+                entry.stable_since_ts = scan_ts;
+                entry.observed_quiet_secs = 0;
+            }
+            Some(_) if changed => {
+                entry.change_count = entry.change_count.saturating_add(1);
+                entry.stable_since_ts = scan_ts;
+                entry.observed_quiet_secs = 0;
+            }
+            Some(prev_ts) => {
+                if since_ts.is_some_and(|s| prev_ts < s) {
+                    entry.stable_since_ts = timestamp_secs;
+                    entry.observed_quiet_secs = 0;
+                } else {
+                    let effective_since =
+                        since_ts.map_or(entry.stable_since_ts, |s| entry.stable_since_ts.max(s));
+                    entry.observed_quiet_secs = timestamp_secs.saturating_sub(effective_since);
+                }
+            }
+        }
+        let history = &mut entry.frames;
 
         // Collapse redundant middle identical frames while preserving both the
         // long-idle baseline and any `since_ts` post-remediation boundary.

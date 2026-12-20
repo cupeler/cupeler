@@ -4346,6 +4346,227 @@ fn observation_frames_two_cap_oscillating_round_robin_all_hot_loop() {
 }
 
 #[test]
+fn observation_frames_duplicate_polls_respect_quiet_period_before_rotation() {
+    use cupeler_core::quiescence::{
+        QuiescenceAttribution, QuiescenceVerdict, evaluate_quiescence_with_attribution,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    let clock: ClockFn = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let cap = 4usize;
+    let total_scopes = 2 * cap;
+    let quiet_period = 30u64;
+    let port = KubeClusterPort::with_clock(
+        make_client(state, rt.handle()),
+        rt.handle().clone(),
+        KubeClusterPortConfig {
+            max_observation_scopes: cap,
+            ..Default::default()
+        },
+        clock,
+    );
+
+    let cm_gvr = GvrSelector::core("v1", "configmaps");
+    let footprints: Vec<DiscoveredFootprint> = (0..total_scopes)
+        .map(|i| {
+            let mut fp = DiscoveredFootprint::default();
+            fp.input_gvrs.insert(cm_gvr.clone());
+            fp.input_scopes.insert(
+                cm_gvr.clone(),
+                ResourceScope::from_namespace(Some(&format!("dup-{i}"))),
+            );
+            fp
+        })
+        .collect();
+
+    let attr = QuiescenceAttribution::default();
+    let mut reached_quiescent = vec![false; total_scopes];
+    let mut initial_keys = BTreeSet::new();
+    for pass in 0..8u64 {
+        let pass_ts = 1_000 + pass * 15;
+        now.store(pass_ts, Ordering::SeqCst);
+        for (idx, fp) in footprints.iter().enumerate() {
+            for _dup in 0..2 {
+                let frames = port
+                    .observation_frames_with_quiet_period(
+                        "apps",
+                        &target_ref(),
+                        fp,
+                        None,
+                        quiet_period,
+                    )
+                    .expect("dup frames");
+                if let QuiescenceVerdict::Quiescent { quiet_secs } =
+                    evaluate_quiescence_with_attribution(&frames, quiet_period, 3, &attr, None)
+                {
+                    assert!(
+                        quiet_secs >= quiet_period,
+                        "scope dup-{idx} settled early with quiet_secs={quiet_secs}"
+                    );
+                    reached_quiescent[idx] = true;
+                }
+                let guard = port.observation_history.lock().expect("lock");
+                assert!(guard.len() <= cap);
+                assert!(guard.waiting.len() <= cap);
+            }
+        }
+        if pass == 0 {
+            let guard = port.observation_history.lock().expect("lock");
+            assert_eq!(guard.len(), cap);
+            initial_keys = guard.entries.keys().cloned().collect();
+        } else if pass == 1 {
+            // At t=1015 (only 15s elapsed), scopes 0..4 already have 4 duplicate
+            // samples each, yet MUST remain resident until 30s quiet time elapses.
+            let guard = port.observation_history.lock().expect("lock");
+            let current_keys: BTreeSet<_> = guard.entries.keys().cloned().collect();
+            assert_eq!(
+                current_keys, initial_keys,
+                "resident scopes rotated early at t={pass_ts} on duplicate poll count"
+            );
+            for (k, entry) in &guard.entries {
+                assert_eq!(entry.sample_count, 4, "key={k:?}");
+                assert!(
+                    entry.observed_quiet_secs < quiet_period,
+                    "key={k:?} observed_quiet_secs={}",
+                    entry.observed_quiet_secs
+                );
+            }
+        }
+        if reached_quiescent.iter().all(|&ok| ok) {
+            break;
+        }
+    }
+
+    for (idx, ok) in reached_quiescent.iter().enumerate() {
+        assert!(
+            *ok,
+            "scope dup-{idx} failed to reach Quiescent under duplicate-poll 15s round-robin"
+        );
+    }
+}
+
+#[test]
+fn observation_history_rotates_on_max_residency_and_churn_threshold() {
+    let key = |s: &str| ("apps".into(), "op".into(), s.into());
+
+    // 1. Stalled/continuously-resetting scope rotates at max_residency_secs (120s for q=30).
+    let mut cache = super::ObservationHistoryCache::default();
+    let cap = 1;
+    let entry = cache
+        .get_or_admit_with_protect(key("stalled"), 1_000, cap, 120, 30)
+        .expect("admitted");
+    entry.sample_count = 4;
+    entry.change_count = 0;
+    entry.observed_quiet_secs = 0;
+    assert!(
+        cache
+            .get_or_admit_with_protect(key("waiter"), 1_010, cap, 120, 30)
+            .is_none()
+    );
+    assert!(
+        cache
+            .get_or_admit_with_protect(key("waiter"), 1_119, cap, 120, 30)
+            .is_none(),
+        "stalled entry must remain until max_residency_secs (120s)"
+    );
+    let evicted = cache
+        .get_or_admit_with_protect(key("waiter"), 1_120, cap, 120, 30)
+        .expect("waiter must rotate out stalled entry at max_residency_secs=120");
+    assert_eq!(evicted.admitted_ts, 1_120);
+    assert!(cache.entries.contains_key(&key("waiter")));
+    assert!(!cache.entries.contains_key(&key("stalled")));
+
+    // 2. Long quiet period (q=1800) caps max_residency_secs at 1800s (even while actively polled).
+    let mut long_cache = super::ObservationHistoryCache::default();
+    let long_entry = long_cache
+        .get_or_admit_with_protect(key("long-stalled"), 1_000, cap, 900, 1_800)
+        .expect("admitted");
+    long_entry.sample_count = 3;
+    long_entry.change_count = 0;
+    long_entry.observed_quiet_secs = 0;
+    assert!(
+        long_cache
+            .get_or_admit_with_protect(key("waiter"), 1_010, cap, 900, 30)
+            .is_none()
+    );
+    // Keep long-stalled actively polled (so stale_secs never triggers) while waiter stays fresh.
+    for ts in [1_600, 2_200, 2_700] {
+        let e = long_cache
+            .get_or_admit_with_protect(key("long-stalled"), ts, cap, 900, 1_800)
+            .expect("long-stalled still resident");
+        e.observed_quiet_secs = 0;
+        assert!(
+            long_cache
+                .get_or_admit_with_protect(key("waiter"), ts + 10, cap, 900, 30)
+                .is_none()
+        );
+    }
+    assert!(
+        long_cache
+            .get_or_admit_with_protect(key("waiter"), 2_799, cap, 900, 30)
+            .is_none(),
+        "long-stalled must remain resident before max_residency_secs=1800"
+    );
+    let evicted_long = long_cache
+        .get_or_admit_with_protect(key("waiter"), 2_800, cap, 900, 30)
+        .expect("long-stalled must rotate at bounded max_residency_secs=1800");
+    assert_eq!(evicted_long.admitted_ts, 2_800);
+
+    // 3. Faster Cupel sharing the same key cannot shorten required_quiet_secs or max_residency_secs.
+    let mut shared_cache = super::ObservationHistoryCache::default();
+    let slow = shared_cache
+        .get_or_admit_with_protect(key("shared"), 1_000, cap, 900, 600)
+        .expect("admitted slow");
+    slow.sample_count = 3;
+    slow.observed_quiet_secs = 60;
+    let same = shared_cache
+        .get_or_admit_with_protect(key("shared"), 1_060, cap, 120, 30)
+        .expect("hit fast");
+    assert_eq!(same.required_quiet_secs, 600);
+    assert_eq!(same.max_residency_secs, 1_200);
+    assert!(
+        shared_cache
+            .get_or_admit_with_protect(key("other"), 1_061, cap, 120, 30)
+            .is_none()
+    );
+    assert!(
+        shared_cache
+            .get_or_admit_with_protect(key("other"), 1_062, cap, 120, 30)
+            .is_none(),
+        "faster Cupel sharing key must not shorten slower Cupel's quiet requirement"
+    );
+
+    // 4. Oscillating scope (change_count >= 3) rotates immediately before quiet window.
+    let mut osc_cache = super::ObservationHistoryCache::default();
+    let osc = osc_cache
+        .get_or_admit_with_protect(key("osc"), 1_000, cap, 900, 600)
+        .expect("admitted");
+    osc.sample_count = 4;
+    osc.change_count = crate::reconciler::PROD_OSCILLATION_CHURN_THRESHOLD;
+    osc.observed_quiet_secs = 0;
+    assert!(
+        osc_cache
+            .get_or_admit_with_protect(key("next"), 1_005, cap, 120, 30)
+            .is_none()
+    );
+    assert!(
+        osc_cache
+            .get_or_admit_with_protect(key("next"), 1_010, cap, 120, 30)
+            .is_some(),
+        "oscillating scope with change_count >= 3 must rotate immediately"
+    );
+}
+
+#[test]
 fn observation_history_protects_one_sample_entries_by_wall_clock() {
     let mut cache = super::ObservationHistoryCache::default();
     let cap = 2usize;
@@ -5277,12 +5498,47 @@ fn observation_frames_long_quiet_period_cap_plus_one_progresses() {
     let poll_step_for = |q: u64| {
         crate::reconciler::prod_quiescence_poll_secs(q, &QuiescenceVerdict::InsufficientSamples)
     };
+    assert_eq!(
+        poll_step_for(1_800),
+        crate::reconciler::MAX_PROD_QUIESCENCE_POLL_SECS
+    );
+    assert_eq!(
+        crate::reconciler::prod_quiescence_poll_secs(
+            1_800,
+            &QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 600,
+            },
+        ),
+        crate::reconciler::MAX_PROD_QUIESCENCE_POLL_SECS
+    );
+    assert_eq!(
+        crate::reconciler::prod_quiescence_poll_secs(
+            1_800,
+            &QuiescenceVerdict::Settling {
+                elapsed_quiet_secs: 1_700,
+            },
+        ),
+        100
+    );
     let scenarios: &[(usize, u64, u64, &str)] = &[
         (4, 120, poll_step_for(120), "cap4-q120-poll"),
         (4, 120, 125, "cap4-q120-full-plus-jitter"),
         (4, 180, poll_step_for(180), "cap4-q180-poll"),
         (4, 180, 190, "cap4-q180-full-plus-jitter"),
         (256, 180, 190, "cap256-q180-full-plus-jitter"),
+        (4, 1_800, poll_step_for(1_800), "cap4-q1800-poll"),
+        (
+            4,
+            1_800,
+            poll_step_for(1_800) + 30,
+            "cap4-q1800-poll-plus-jitter",
+        ),
+        (
+            256,
+            1_800,
+            poll_step_for(1_800) + 30,
+            "cap256-q1800-poll-plus-jitter",
+        ),
     ];
 
     for &(cap, quiet_period, step_secs, label) in scenarios {
@@ -5327,10 +5583,13 @@ fn observation_frames_long_quiet_period_cap_plus_one_progresses() {
                         quiet_period,
                     )
                     .expect("long quiet frames");
-                if matches!(
-                    evaluate_quiescence_with_attribution(&frames, quiet_period, 3, &attr, None),
-                    QuiescenceVerdict::Quiescent { .. }
-                ) {
+                if let QuiescenceVerdict::Quiescent { quiet_secs } =
+                    evaluate_quiescence_with_attribution(&frames, quiet_period, 3, &attr, None)
+                {
+                    assert!(
+                        quiet_secs >= quiet_period,
+                        "{label}: scope {idx} settled early with quiet_secs={quiet_secs}"
+                    );
                     reached_quiescent[idx] = true;
                 }
                 let guard = port.observation_history.lock().expect("lock");
@@ -5835,17 +6094,17 @@ fn observation_scope_protect_and_stale_windows_are_clamped() {
 
     // Admit a 1-sample resident and a waiting contender with huge protect_secs.
     let e1 = cache
-        .get_or_admit_with_protect(key("slow-1"), 1_000, cap, huge_quiet)
+        .get_or_admit_with_protect(key("slow-1"), 1_000, cap, huge_quiet, huge_quiet)
         .expect("slow-1 admitted");
     e1.sample_count = 1;
     let e2 = cache
-        .get_or_admit_with_protect(key("slow-2"), 1_000, cap, huge_quiet)
+        .get_or_admit_with_protect(key("slow-2"), 1_000, cap, huge_quiet, huge_quiet)
         .expect("slow-2 admitted");
     e2.sample_count = 1;
     // Third scope enters waiting with huge_quiet (clamped to 900s).
     assert!(
         cache
-            .get_or_admit_with_protect(key("waiter"), 1_000, cap, huge_quiet)
+            .get_or_admit_with_protect(key("waiter"), 1_000, cap, huge_quiet, huge_quiet)
             .is_none()
     );
     assert_eq!(cache.waiting.len(), 1);
@@ -5853,7 +6112,7 @@ fn observation_scope_protect_and_stale_windows_are_clamped() {
     // At t = 1899 (899s elapsed), neither resident nor waiter has expired yet.
     assert!(
         cache
-            .get_or_admit_with_protect(key("probe-before"), 1_899, cap, 120)
+            .get_or_admit_with_protect(key("probe-before"), 1_899, cap, 120, 60)
             .is_none()
     );
     assert!(cache.waiting.contains_key(&key("waiter")));
@@ -5862,7 +6121,7 @@ fn observation_scope_protect_and_stale_windows_are_clamped() {
     // a normal scope can claim the slot without being permanently pinned.
     assert!(
         cache
-            .get_or_admit_with_protect(key("normal"), 1_900, cap, 120)
+            .get_or_admit_with_protect(key("normal"), 1_900, cap, 120, 60)
             .is_some(),
         "1-sample resident must expire at clamped 900s bound"
     );

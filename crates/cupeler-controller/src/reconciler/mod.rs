@@ -81,16 +81,22 @@ fn has_ready_reason(st: &CupelStatus, reasons: &[&str]) -> bool {
         .any(|c| c.type_ == "Ready" && reasons.contains(&c.reason.as_str()))
 }
 
+/// Upper bound on sampling requeue delay during `WaitingProdQuiescent` so
+/// long `prodQuietPeriodSeconds` values stay comfortably below
+/// `MAX_OBSERVATION_SCOPE_PROTECT_SECS` (900s), leaving >= 300s margin for
+/// LIST latency and jitter.
+pub(crate) const MAX_PROD_QUIESCENCE_POLL_SECS: u64 = 600;
+
 pub(crate) fn prod_quiescence_poll_secs(
     quiet_period_secs: u64,
     verdict: &QuiescenceVerdict,
 ) -> u64 {
     let q = quiet_period_secs.max(1);
-    let half_q = (q / 2).max(1);
+    let max_poll = (q / 2).clamp(1, MAX_PROD_QUIESCENCE_POLL_SECS);
     match verdict {
-        QuiescenceVerdict::InsufficientSamples => half_q,
+        QuiescenceVerdict::InsufficientSamples => max_poll,
         QuiescenceVerdict::Settling { elapsed_quiet_secs } => {
-            q.saturating_sub(*elapsed_quiet_secs).max(1).min(half_q)
+            q.saturating_sub(*elapsed_quiet_secs).max(1).min(max_poll)
         }
         _ => q,
     }

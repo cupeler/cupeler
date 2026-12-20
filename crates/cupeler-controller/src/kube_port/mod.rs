@@ -83,11 +83,9 @@ const MAX_OBSERVATION_SCOPE_PROTECT_SECS: u64 = 900;
 /// Upper bound on resident observation scope wall-clock staleness eviction.
 const MAX_OBSERVATION_SCOPE_STALE_SECS: u64 = 1_800;
 
-/// Minimum poll count a resident scope must observe before a recurring
-/// contender may rotate it out (`PROD_OSCILLATION_CHURN_THRESHOLD + 1` = 4
-/// samples, enough for both quiet-window settlement and 3-transition
-/// oscillation detection).
-const OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION: usize = PROD_OSCILLATION_CHURN_THRESHOLD + 1;
+/// Default quiet duration required before rotating a stable resident scope
+/// when the caller did not specify a non-zero `prodQuietPeriodSeconds`.
+const DEFAULT_ROTATION_QUIET_SECS: u64 = 30;
 
 /// Computes the wall-clock protection window for single-sample residents and
 /// deferred contenders so a scope polling at `quiet_period_secs` is never
@@ -110,12 +108,33 @@ pub(super) fn stale_secs_for_protect(protect_secs: u64) -> u64 {
 #[derive(Debug)]
 pub(super) struct ObservationHistoryEntry {
     admitted_seq: u64,
+    admitted_ts: u64,
     last_access: u64,
     last_seen_ts: u64,
     protect_secs: u64,
     stale_secs: u64,
+    required_quiet_secs: u64,
+    max_residency_secs: u64,
     pub(super) sample_count: usize,
+    pub(super) change_count: usize,
+    pub(super) stable_since_ts: u64,
+    pub(super) observed_quiet_secs: u64,
     pub(super) frames: VecDeque<ObservationFrame>,
+}
+
+impl ObservationHistoryEntry {
+    fn is_rotatable(&self, now_ts: u64) -> bool {
+        // 1. Actual churn criterion (3+ real transitions observed for hot-loop/write-war).
+        if self.change_count >= PROD_OSCILLATION_CHURN_THRESHOLD {
+            return true;
+        }
+        // 2. Stable quiet-time criterion (spanned required quiet duration with >= 2 samples).
+        if self.sample_count >= 2 && self.observed_quiet_secs >= self.required_quiet_secs {
+            return true;
+        }
+        // 3. Bounded fallback for stalled / continuously-resetting scopes (<= 1800s).
+        self.sample_count >= 2 && now_ts.saturating_sub(self.admitted_ts) >= self.max_residency_secs
+    }
 }
 
 #[derive(Debug)]
@@ -133,7 +152,7 @@ pub(super) struct ObservationHistoryCache {
     /// resident entries on one-off scans. Entries expire only by wall clock
     /// (`w.protect_secs`) and are never evicted by arrival overflow; a
     /// recurring miss (`hits >= 2`) rotates out the oldest admitted resident
-    /// with at least `OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION` samples.
+    /// that satisfies [`ObservationHistoryEntry::is_rotatable`].
     waiting: BTreeMap<(String, String, String), WaitingScope>,
 }
 
@@ -150,6 +169,7 @@ impl ObservationHistoryCache {
             now_ts,
             max_scopes,
             OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
+            0,
         )
     }
 
@@ -159,6 +179,7 @@ impl ObservationHistoryCache {
         now_ts: u64,
         max_scopes: usize,
         protect_secs: u64,
+        quiet_period_secs: u64,
     ) -> Option<&mut ObservationHistoryEntry> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -168,6 +189,15 @@ impl ObservationHistoryCache {
             MAX_OBSERVATION_SCOPE_PROTECT_SECS,
         );
         let stale_secs = stale_secs_for_protect(protect_secs);
+        let required_quiet_secs = if quiet_period_secs == 0 {
+            DEFAULT_ROTATION_QUIET_SECS
+        } else {
+            quiet_period_secs.min(MAX_OBSERVATION_SCOPE_STALE_SECS)
+        };
+        let max_residency_secs = required_quiet_secs.saturating_mul(2).clamp(
+            OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
+            MAX_OBSERVATION_SCOPE_STALE_SECS,
+        );
 
         if !self.entries.contains_key(&key) && self.entries.len() >= limit {
             self.waiting
@@ -197,9 +227,7 @@ impl ObservationHistoryCache {
                         return self
                             .entries
                             .iter()
-                            .filter(|(_, e)| {
-                                e.sample_count >= OBSERVATION_SCOPE_MIN_SAMPLES_BEFORE_ROTATION
-                            })
+                            .filter(|(_, e)| e.is_rotatable(now_ts))
                             .min_by_key(|(_, e)| e.admitted_seq)
                             .map(|(k, _)| k.clone());
                     }
@@ -227,17 +255,25 @@ impl ObservationHistoryCache {
             .entry(key)
             .or_insert_with(|| ObservationHistoryEntry {
                 admitted_seq: seq,
+                admitted_ts: now_ts,
                 last_access: seq,
                 last_seen_ts: now_ts,
                 protect_secs,
                 stale_secs,
+                required_quiet_secs,
+                max_residency_secs,
                 sample_count: 0,
+                change_count: 0,
+                stable_since_ts: now_ts,
+                observed_quiet_secs: 0,
                 frames: VecDeque::new(),
             });
         entry.last_access = seq;
         entry.last_seen_ts = entry.last_seen_ts.max(now_ts);
         entry.protect_secs = protect_secs;
         entry.stale_secs = stale_secs;
+        entry.required_quiet_secs = entry.required_quiet_secs.max(required_quiet_secs);
+        entry.max_residency_secs = entry.max_residency_secs.max(max_residency_secs);
         Some(entry)
     }
 
