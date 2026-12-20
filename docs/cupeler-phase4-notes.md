@@ -4,11 +4,11 @@
 
 - **Phase:** 4 — Production Kubernetes manifests, least-privilege RBAC, hardened `Deployment`, example `Cupel` resources, multi-arch `Dockerfile`, and manifest/E2E verification suite
 - **Branch:** `antigravity/add-deploy-and-e2e`
-- **Stacked base:** `antigravity/add-controller-runtime` (`0a1dfee`, PR #6 with round-1/2/3 Gemini and Astra fixes)
+- **Stacked base:** `antigravity/add-controller-runtime` (`0c938d8`, PR #6 with round-1/2/3/4 Gemini and Astra fixes)
 - **Prior PR references:**
-  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`13130c7`)
-  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `0a1dfee`)
-  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `0a1dfee`; commits `a14e372`, `4aa6524`, plus round-2 polish)
+  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`f13b918`)
+  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `0c938d8`)
+  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `0c938d8`; commits `8655c0e`, `95db5b5`, `00aa085`, plus round-3 fixes)
 
 ## Deliverables & Key Invariants
 
@@ -24,11 +24,11 @@
      - `app.kubernetes.io/name: cupeler`
    - Deliberately omits `cupeler.org/managed-by: cupeler`, which is reserved for ephemeral `cupeler-assay-*` sandbox namespaces.
 
-3. **`deploy/rbac.yaml` & `deploy/rbac-custom-crds-example.yaml`**
+3. **`deploy/rbac.yaml`, `deploy/rbac-custom-crds-example.yaml` & `deploy/rbac-secret-snapshots-example.yaml`**
    - `ServiceAccount` `cupeler-controller` in `cupeler-system`.
    - `ClusterRole` + `ClusterRoleBinding` `cupeler-controller` — **zero `*` wildcards** in `apiGroups`, `resources`, or `verbs`:
      - `cupeler.org`: `cupels` (`get`, `list`, `watch`, `patch`), `cupels/status` (`get`, `update` — required for `replace_status` HTTP `PUT`), `cupels/finalizers` (`update`).
-     - `""`: `namespaces` (`get`, `list`, `create`, `patch`, `delete`), `pods` (`get`, `list`, `create`), `services` (`get`, `list`, `create`), `secrets` (`get`, `create`), `configmaps`, `endpoints`, `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (`get`, `list`).
+     - `""`: `namespaces` (`get`, `list`, `create`, `patch`, `delete`), `pods` (`get`, `list`, `create`), `services` (`get`, `list`, `create`), `secrets` (`get`, `create` — intentionally omits cluster-wide `list`; see `deploy/rbac-secret-snapshots-example.yaml`), `configmaps`, `endpoints`, `persistentvolumeclaims`, `persistentvolumes`, `serviceaccounts` (`get`, `list`).
      - `""` impersonation rule: `serviceaccounts` (`impersonate` only — no `users` or `groups`). `KubeClusterPort::attach_sa_impersonation` sends only `Impersonate-User: system:serviceaccount:<ns>:<sa>` so Kubernetes apiserver derives SA groups and `system:authenticated` automatically. Because adding `resourceNames` directly on a `ClusterRole` matches that SA name in every namespace, multi-tenant clusters should move this rule into a namespaced `Role`/`RoleBinding` (with `resourceNames`) in each approved target namespace.
      - `apps`: `deployments` (`get`, `list`, `patch`), `daemonsets`, `replicasets`, `statefulsets` (`get`, `list`).
      - `batch`: `cronjobs`, `jobs` (`get`, `list`).
@@ -43,6 +43,7 @@
      - `nonResourceURLs`: `["/api", "/api/*", "/apis", "/apis/*"]` (`get`).
      - Denied (verified with wildcard- and subresource-aware matcher): `pods/log` (`get`), `services/proxy` (`get`), `pods/exec` (`create`, `get`), `pods/attach` (`create`, `get`), `pods/portforward` (`create`, `get`), `nodes/proxy` (`get`), `users` (`impersonate`), `groups` (`impersonate`).
    - Separately documented opt-in `deploy/rbac-custom-crds-example.yaml` (not part of the default install) showing scoped read-only `get`/`list` grants for operator-specific custom CRDs without `*/*`.
+   - Separately documented opt-in `deploy/rbac-secret-snapshots-example.yaml` (not part of the default install) defining a namespaced `Role`/`RoleBinding` (`cupeler-controller-secret-snapshots` in `apps-system`) granting read-only `get`/`list` on `""/secrets` only inside approved input namespaces.
    - Namespaced `Role` + `RoleBinding` `cupeler-leader-election` in `cupeler-system` (narrowed to exact `LeaseElector` verbs):
      - `coordination.k8s.io`: `leases` (`create`, no `resourceNames`).
      - `coordination.k8s.io`: `leases` (`resourceNames: ["cupeler-controller-leader"]`, `get`, `update` — no `patch`/`delete`).
@@ -86,15 +87,21 @@
 2. **Gemini P3 (`4992173284`, `crates/cupeler/tests/live_e2e.rs:1085`) — TOCTOU-free ephemeral port binding:** Removed `pick_ephemeral_addr()` and switched both `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` and `ha_two_replica_readiness_and_rolling_restart_failover` to bind `127.0.0.1:0` directly via `cupeler_controller::runtime::run_controller_with_ports_and_bound_addr`, awaiting the `oneshot::Receiver<SocketAddr>` for each bound probe/metrics address. (Verified no stale `log_format`/`log_level` fields remained in `RuntimeConfig` literals in `live_e2e.rs`.)
 3. **Rebase test alignment (`crates/cupeler-controller/src/kube_port/tests.rs`):** Updated `impersonated_delete_and_strip_status_enforce_headers_idempotency_and_fallbacks` (introduced in `13130c7`) to assert `del_req.impersonate_groups.is_empty()` so it matches the `Impersonate-Group` header removal from `4aa6524`.
 
+### Round-3 Astra P2 Fixes
+
+1. **Astra P2 (`4993146617`, `deploy/rbac.yaml:39`) — Scoped opt-in namespaced `Secret` snapshot RBAC & footprint test:** Added `deploy/rbac-secret-snapshots-example.yaml` (not part of the default install) defining a namespaced `Role`/`RoleBinding` (`cupeler-controller-secret-snapshots` in `apps-system`) granting read-only `get`/`list` on `""/secrets` only inside approved input namespaces, referenced it from `deploy/rbac.yaml`, documented both opt-in manifests (`deploy/rbac-custom-crds-example.yaml` and `deploy/rbac-secret-snapshots-example.yaml`) in `README.md`, `docs/architecture.md`, and this note, and added `namespaced_secret_and_custom_crd_opt_in_rbac_matches_footprint` in `crates/cupeler/tests/live_e2e.rs` verifying default, opt-in, and combined RBAC scopes.
+2. **Astra P2 (`4993146618`, `crates/cupeler/tests/live_e2e.rs:1424`) — Synchronized mock watch subscriber & zero-error assertions:** Updated `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` to wait until `watch_tx.receiver_count() > 0` before emitting `ADDED`, assert `delivered >= 1`, and assert `cupeler_reconcile_errors_total == Some(0)` after `cupeler_reconciles_total >= 1`. Also asserted `cupeler_reconcile_errors_total == Some(0)` on both replicas and the surviving replica after failover in `ha_two_replica_readiness_and_rolling_restart_failover`.
+
 ## E2E & Manifest Verification Suite (`crates/cupeler/tests/live_e2e.rs`)
 
 Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `cupeler::cli::run_cli`, `cupeler_controller` public APIs including `run_controller_with_ports_and_bound_addr`, `InMemoryCluster`, `InMemorySandboxBackend`, `futures`, `serde_yaml_ng`, `serde_json`, and `tokio::net::{TcpListener, TcpStream}`).
 
-- **Manifest & RBAC matcher tests (4):**
+- **Manifest & RBAC matcher tests (5):**
   - `deploy_crd_matches_generated_cupel_crd_exactly`
   - `deploy_examples_pass_cupeler_validate`
   - `deploy_manifests_satisfy_security_rbac_and_network_policy_invariants`
   - `rbac_matcher_evaluates_wildcards_and_subresources`
+  - `namespaced_secret_and_custom_crd_opt_in_rbac_matches_footprint`
 - **Deterministic state-machine E2E tests (5):**
   - `e2e_audit_clean_converges`
   - `e2e_remediate_missing_child_bounces_and_reassays_to_converged`
@@ -111,13 +118,13 @@ All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warni
 
 - `cargo fmt --all -- --check`: passed
 - `cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings`: passed
-- `cargo test --offline --workspace --all-targets --all-features --locked`: **298 passed, 0 failed**
+- `cargo test --offline --workspace --all-targets --all-features --locked`: **302 passed, 0 failed**
   - `cupeler` (lib): 9 passed (`bin`: 0)
-  - `cupeler` (`tests/live_e2e.rs`): 11 passed (4 manifest/RBAC + 5 state-machine E2E + 2 runtime/HA E2E)
-  - `cupeler-controller`: 162 passed (149 unit + 13 ESR model tests)
+  - `cupeler` (`tests/live_e2e.rs`): 12 passed (5 manifest/RBAC + 5 state-machine E2E + 2 runtime/HA E2E)
+  - `cupeler-controller`: 165 passed (152 unit + 13 ESR model tests)
   - `cupeler-core`: 72 passed
   - `cupeler-sandbox`: 36 passed
   - `cupeler-types`: 8 passed
 - `cargo test --offline --workspace --doc --all-features --locked`: 0 passed, 0 failed
 - `RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features --locked`: passed
-- `cargo coverage --offline --locked`: **92.57% line coverage** (30,155 lines, 2,240 missed; gate `>= 85%`), 92.46% region coverage, 89.19% function coverage
+- `cargo coverage --offline --locked`: **92.65% line coverage** (30,328 lines, 2,229 missed; gate `>= 85%`), 92.53% region coverage, 89.23% function coverage

@@ -1035,6 +1035,275 @@ fn rbac_matcher_evaluates_wildcards_and_subresources() {
     assert!(!rbac_allows(&sub_wildcard, "", "services/proxy", "get"));
 }
 
+fn binds_controller_sa(binding: &YamlValue) -> bool {
+    binding["subjects"].as_sequence().is_some_and(|subjects| {
+        subjects.iter().any(|s| {
+            yaml_str(s, "kind") == Some("ServiceAccount")
+                && yaml_str(s, "name") == Some("cupeler-controller")
+                && yaml_str(s, "namespace") == Some("cupeler-system")
+        })
+    })
+}
+
+fn effective_rbac_allows(
+    docs: &[YamlValue],
+    namespace: Option<&str>,
+    group: &str,
+    resource: &str,
+    verb: &str,
+) -> bool {
+    for doc in docs {
+        match yaml_str(doc, "kind") {
+            Some("ClusterRoleBinding") if binds_controller_sa(doc) => {
+                if yaml_str(&doc["roleRef"], "kind") != Some("ClusterRole") {
+                    continue;
+                }
+                let Some(role_name) = yaml_str(&doc["roleRef"], "name") else {
+                    continue;
+                };
+                if let Some(cr) = docs.iter().find(|d| {
+                    yaml_str(d, "kind") == Some("ClusterRole")
+                        && yaml_str(&d["metadata"], "name") == Some(role_name)
+                }) && let Some(rules) = cr["rules"].as_sequence()
+                    && rbac_allows(rules, group, resource, verb)
+                {
+                    return true;
+                }
+            }
+            Some("RoleBinding") if binds_controller_sa(doc) => {
+                let Some(req_ns) = namespace else {
+                    continue;
+                };
+                if yaml_str(&doc["metadata"], "namespace") != Some(req_ns) {
+                    continue;
+                }
+                if yaml_str(&doc["roleRef"], "kind") != Some("Role") {
+                    continue;
+                }
+                let Some(role_name) = yaml_str(&doc["roleRef"], "name") else {
+                    continue;
+                };
+                if let Some(role) = docs.iter().find(|d| {
+                    yaml_str(d, "kind") == Some("Role")
+                        && yaml_str(&d["metadata"], "namespace") == Some(req_ns)
+                        && yaml_str(&d["metadata"], "name") == Some(role_name)
+                }) && let Some(rules) = role["rules"].as_sequence()
+                    && rbac_allows(rules, group, resource, verb)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn namespaced_secret_and_custom_crd_opt_in_rbac_matches_footprint() {
+    // Mirrors the `namespaced_rbac_scopes_inputs_and_flags_unversioned_custom_resources`
+    // footprint in cupeler-core: `apps-system` v1/secrets + `custom.example.io/widgets`.
+    let default_docs = load_yaml_docs("deploy/rbac.yaml");
+    let secret_docs = load_yaml_docs("deploy/rbac-secret-snapshots-example.yaml");
+    let custom_crd_docs = load_yaml_docs("deploy/rbac-custom-crds-example.yaml");
+
+    // 1. Default RBAC alone: zero wildcards, denies cluster-wide and namespaced secrets `list`.
+    let default_cr = find_doc(&default_docs, "ClusterRole", "cupeler-controller");
+    assert_no_rbac_wildcards(
+        default_cr["rules"].as_sequence().expect("default rules"),
+        "ClusterRole/cupeler-controller",
+    );
+    for ns in [
+        None,
+        Some("apps-system"),
+        Some("kube-system"),
+        Some("default"),
+    ] {
+        assert!(
+            !effective_rbac_allows(&default_docs, ns, "", "secrets", "list"),
+            "default deploy/rbac.yaml must deny secrets list in scope {ns:?}"
+        );
+    }
+    assert!(!effective_rbac_allows(
+        &default_docs,
+        None,
+        "custom.example.io",
+        "widgets",
+        "list"
+    ));
+
+    // 2. Opt-in Secret snapshots Role/RoleBinding: zero wildcards, bound to controller SA,
+    // read-only get/list ONLY inside `apps-system`.
+    let secret_role = find_doc(&secret_docs, "Role", "cupeler-controller-secret-snapshots");
+    assert_eq!(
+        yaml_str(&secret_role["metadata"], "namespace"),
+        Some("apps-system")
+    );
+    let secret_rules = secret_role["rules"]
+        .as_sequence()
+        .expect("secret role rules");
+    assert_no_rbac_wildcards(secret_rules, "Role/cupeler-controller-secret-snapshots");
+    for rule in secret_rules {
+        for verb in yaml_str_seq(rule, "verbs") {
+            assert!(
+                verb == "get" || verb == "list",
+                "secret snapshots Role must be read-only (got verb {verb:?})"
+            );
+        }
+    }
+    let secret_rb = find_doc(
+        &secret_docs,
+        "RoleBinding",
+        "cupeler-controller-secret-snapshots",
+    );
+    assert_eq!(
+        yaml_str(&secret_rb["metadata"], "namespace"),
+        Some("apps-system")
+    );
+    assert_eq!(yaml_str(&secret_rb["roleRef"], "kind"), Some("Role"));
+    assert_eq!(
+        yaml_str(&secret_rb["roleRef"], "name"),
+        Some("cupeler-controller-secret-snapshots")
+    );
+    assert!(
+        binds_controller_sa(secret_rb),
+        "secret snapshots RoleBinding must bind ServiceAccount/cupeler-controller in cupeler-system"
+    );
+
+    assert!(effective_rbac_allows(
+        &secret_docs,
+        Some("apps-system"),
+        "",
+        "secrets",
+        "get"
+    ));
+    assert!(effective_rbac_allows(
+        &secret_docs,
+        Some("apps-system"),
+        "",
+        "secrets",
+        "list"
+    ));
+    for forbidden_ns in [None, Some("kube-system"), Some("default")] {
+        for verb in ["get", "list"] {
+            assert!(
+                !effective_rbac_allows(&secret_docs, forbidden_ns, "", "secrets", verb),
+                "secret snapshots manifest must deny secrets {verb} outside apps-system (got {forbidden_ns:?})"
+            );
+        }
+    }
+
+    // 3. Opt-in custom CRD template: zero wildcards, bound to controller SA, read-only.
+    let custom_cr = find_doc(
+        &custom_crd_docs,
+        "ClusterRole",
+        "cupeler-controller-custom-crds",
+    );
+    assert_no_rbac_wildcards(
+        custom_cr["rules"].as_sequence().expect("custom CRD rules"),
+        "ClusterRole/cupeler-controller-custom-crds",
+    );
+    let custom_crb = find_doc(
+        &custom_crd_docs,
+        "ClusterRoleBinding",
+        "cupeler-controller-custom-crds",
+    );
+    assert!(
+        binds_controller_sa(custom_crb),
+        "custom CRD ClusterRoleBinding must bind ServiceAccount/cupeler-controller in cupeler-system"
+    );
+    assert!(effective_rbac_allows(
+        &custom_crd_docs,
+        None,
+        "example.org",
+        "widgets",
+        "get"
+    ));
+    assert!(effective_rbac_allows(
+        &custom_crd_docs,
+        None,
+        "example.org",
+        "widgets",
+        "list"
+    ));
+    assert!(!effective_rbac_allows(
+        &custom_crd_docs,
+        None,
+        "custom.example.io",
+        "widgets",
+        "list"
+    ));
+
+    // 4. Combined manifests (with custom CRD template customized from `example.org` to
+    // `custom.example.io`) satisfy the full footprint without leaking secrets `list` outside
+    // `apps-system` or granting mutating verbs on inputs.
+    let customized_custom_crd_docs: Vec<YamlValue> = custom_crd_docs
+        .into_iter()
+        .map(|mut doc| {
+            if let Some(rules) = doc.get_mut("rules").and_then(YamlValue::as_sequence_mut) {
+                for rule in rules {
+                    if let Some(groups) = rule
+                        .get_mut("apiGroups")
+                        .and_then(YamlValue::as_sequence_mut)
+                    {
+                        for g in groups {
+                            if g.as_str() == Some("example.org") {
+                                *g = YamlValue::String("custom.example.io".into());
+                            }
+                        }
+                    }
+                }
+            }
+            doc
+        })
+        .collect();
+
+    let mut combined = default_docs;
+    combined.extend(secret_docs);
+    combined.extend(customized_custom_crd_docs);
+
+    assert!(effective_rbac_allows(
+        &combined,
+        Some("apps-system"),
+        "",
+        "secrets",
+        "get"
+    ));
+    assert!(effective_rbac_allows(
+        &combined,
+        Some("apps-system"),
+        "",
+        "secrets",
+        "list"
+    ));
+    for forbidden_ns in [None, Some("kube-system"), Some("default")] {
+        assert!(
+            !effective_rbac_allows(&combined, forbidden_ns, "", "secrets", "list"),
+            "combined RBAC must deny secrets list outside apps-system (got {forbidden_ns:?})"
+        );
+    }
+    for verb in ["get", "list"] {
+        assert!(effective_rbac_allows(
+            &combined,
+            None,
+            "custom.example.io",
+            "widgets",
+            verb
+        ));
+    }
+    for mutating in ["create", "patch", "update", "delete", "watch"] {
+        assert!(
+            !effective_rbac_allows(&combined, None, "custom.example.io", "widgets", mutating),
+            "combined RBAC must not grant {mutating} on custom.example.io/widgets"
+        );
+        assert!(
+            !effective_rbac_allows(&combined, Some("apps-system"), "", "secrets", mutating)
+                || mutating == "create",
+            "combined RBAC must not grant {mutating} on secrets in apps-system"
+        );
+    }
+}
+
 async fn try_http_get(addr: SocketAddr, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect(addr).await.ok()?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -1411,6 +1680,17 @@ fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
         })
         .await;
 
+        // Wait until the controller's live watch stream is subscribed before emitting ADDED.
+        wait_for_condition(
+            Duration::from_secs(10),
+            "mock watch subscriber connected",
+            || {
+                let state = Arc::clone(&state);
+                async move { state.lock().expect("lock").watch_tx.receiver_count() > 0 }
+            },
+        )
+        .await;
+
         // Feed an actual Cupel ADDED event over the live watch stream (no manual metric setters).
         {
             let mut st = state.lock().expect("lock");
@@ -1421,7 +1701,11 @@ fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
             })
             .to_string()
                 + "\n";
-            let _ = st.watch_tx.send(evt);
+            let delivered = st
+                .watch_tx
+                .send(evt)
+                .expect("watch subscriber must receive ADDED event");
+            assert!(delivered >= 1);
         }
 
         wait_for_condition(
@@ -1436,6 +1720,13 @@ fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
             },
         )
         .await;
+        let metrics_resp = try_http_get(metrics_addr, "/metrics")
+            .await
+            .expect("metrics after reconcile");
+        assert_eq!(
+            parse_prom_metric(&metrics_resp, "cupeler_reconcile_errors_total"),
+            Some(0)
+        );
 
         // Simulate peer taking over the Lease (bumps resourceVersion + replaces holderIdentity).
         {
@@ -1556,6 +1847,15 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
         .await;
 
         let ma = try_http_get(addr_a, "/metrics").await.expect("metrics a");
+        let mb = try_http_get(addr_b, "/metrics").await.expect("metrics b");
+        assert_eq!(
+            parse_prom_metric(&ma, "cupeler_reconcile_errors_total"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_prom_metric(&mb, "cupeler_reconcile_errors_total"),
+            Some(0)
+        );
         let a_is_leader = parse_prom_metric(&ma, "cupeler_leader_elected") == Some(1);
 
         // Gracefully shut down whichever replica currently holds leadership (rolling restart).
@@ -1585,6 +1885,13 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
             },
         )
         .await;
+        let survivor_metrics = try_http_get(survivor_addr, "/metrics")
+            .await
+            .expect("survivor metrics after failover");
+        assert_eq!(
+            parse_prom_metric(&survivor_metrics, "cupeler_reconcile_errors_total"),
+            Some(0)
+        );
 
         let _ = survivor_stop.send(());
         survivor_task

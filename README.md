@@ -42,6 +42,13 @@ kubectl apply -f deploy/rbac.yaml
 kubectl apply -f deploy/deployment.yaml
 ```
 
+If an assayed operator watches custom CRDs or namespaced `Secret` inputs, also
+apply customized copies of the opt-in read-only templates (not part of the
+default install):
+
+- [`deploy/rbac-custom-crds-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-custom-crds-example.yaml) — scoped `get`/`list` `ClusterRole` for additional CRDs
+- [`deploy/rbac-secret-snapshots-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-secret-snapshots-example.yaml) — namespaced `get`/`list` `Role`/`RoleBinding` per approved `Secret` input namespace
+
 Then apply a `Cupel` resource from [`deploy/examples/`](https://github.com/cupeler/cupeler/tree/main/deploy/examples):
 
 ```bash
@@ -68,19 +75,22 @@ server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
   `cupeler-assay-*` sandbox namespaces).
 - `deploy/rbac.yaml` avoids `*/*` wildcards completely: it grants explicit
   read-only (`get`, `list`) snapshot rules across built-in Kubernetes and
-  Gateway API resources (with an opt-in
+  Gateway API resources (omitting cluster-wide `secrets` `list`), with opt-in
+  read-only templates in
   [`deploy/rbac-custom-crds-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-custom-crds-example.yaml)
-  template for additional custom CRDs), `cupels/status` `update` for status
-  replacement, `impersonate` on `serviceaccounts` only (never `users` or
-  `groups` — Kubernetes apiserver derives SA groups automatically when no
-  `Impersonate-Group` headers are sent; because `resourceNames` on a
-  `ClusterRole` matches that SA name in every namespace, multi-tenant clusters
-  should move this rule into a namespaced `Role`/`RoleBinding` with
-  `resourceNames` in each approved target namespace), and a namespaced `Role`
-  scoped to `create` plus
-  named `get`/`update` on `cupeler-controller-leader`. No `pods/exec`,
-  `pods/log`, `pods/attach`, `pods/portforward`, `services/proxy`, or
-  `nodes/proxy` permissions are requested.
+  (for additional custom CRDs) and
+  [`deploy/rbac-secret-snapshots-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-secret-snapshots-example.yaml)
+  (for namespaced `Secret` input snapshots). It also grants `cupels/status`
+  `update` for status replacement, `impersonate` on `serviceaccounts` only
+  (never `users` or `groups` — Kubernetes apiserver derives SA groups
+  automatically when no `Impersonate-Group` headers are sent; because
+  `resourceNames` on a `ClusterRole` matches that SA name in every namespace,
+  multi-tenant clusters should move this rule into a namespaced
+  `Role`/`RoleBinding` with `resourceNames` in each approved target namespace),
+  and a namespaced `Role` scoped to `create` plus named `get`/`update` on
+  `cupeler-controller-leader`. No `pods/exec`, `pods/log`, `pods/attach`,
+  `pods/portforward`, `services/proxy`, or `nodes/proxy` permissions are
+  requested.
 - `deploy/deployment.yaml` runs `replicas: 2` with soft `podAntiAffinity`
   across `kubernetes.io/hostname`, a headless `cupeler-metrics` `Service`
   (`clusterIP: None`) so Prometheus scrapes each pod IP independently, non-root

@@ -383,8 +383,10 @@ paired with production manifests in `deploy/`:
   `Role`/`RoleBinding` with `resourceNames` in each approved target namespace),
   explicit read-only
   (`get`, `list`) snapshot rules across built-in Kubernetes and Gateway API
-  resources (with opt-in `deploy/rbac-custom-crds-example.yaml` for custom
-  CRDs), and a namespaced `Role` scoped to `create` plus named `get`/`update`
+  resources (omitting cluster-wide `secrets` `list`), with opt-in read-only
+  templates `deploy/rbac-custom-crds-example.yaml` (for custom CRDs) and
+  `deploy/rbac-secret-snapshots-example.yaml` (for namespaced `Secret` input
+  snapshots), and a namespaced `Role` scoped to `create` plus named `get`/`update`
   on `cupeler-controller-leader`. Target object mutations always execute under
   target-SA impersonation. No `pods/exec`, `pods/log`, `pods/attach`,
   `pods/portforward`, `services/proxy`, or `nodes/proxy` permissions are

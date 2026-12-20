@@ -34,6 +34,9 @@ rules:
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "create"]
+  # Cluster-wide `secrets` intentionally omits `list`; for operators that watch
+  # Secrets as inputs, grant namespaced `get`/`list` via
+  # `deploy/rbac-secret-snapshots-example.yaml`.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "create"]
