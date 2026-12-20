@@ -29,18 +29,12 @@ fn attach_sa_impersonation(
     let user_val = HeaderValue::from_str(&user)
         .map_err(|err| PortError::Invalid(format!("invalid impersonate-user header: {err}")))?;
     let headers = req.headers_mut();
+    // Send only `Impersonate-User`: Kubernetes apiserver automatically derives
+    // the ServiceAccount's groups (`system:serviceaccounts`,
+    // `system:serviceaccounts:<ns>`) and `system:authenticated` when no
+    // `Impersonate-Group` headers are provided, avoiding unrestricted `groups`
+    // impersonation RBAC.
     headers.insert(HeaderName::from_static("impersonate-user"), user_val);
-    let group_header = HeaderName::from_static("impersonate-group");
-    for group in [
-        "system:serviceaccounts".to_string(),
-        format!("system:serviceaccounts:{target_ns}"),
-        "system:authenticated".to_string(),
-    ] {
-        let group_val = HeaderValue::from_str(&group).map_err(|err| {
-            PortError::Invalid(format!("invalid impersonate-group header: {err}"))
-        })?;
-        headers.append(group_header.clone(), group_val);
-    }
     Ok(())
 }
 

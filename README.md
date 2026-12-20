@@ -58,7 +58,7 @@ JSON/text logging (`--log-format`, `--log-level` / `RUST_LOG`), and an HTTP/1.1
 server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
 
 - `/healthz` — liveness probe (`200 ok` while alive, `503` during shutdown)
-- `/readyz` — readiness probe (`200 ready` only while leader-elected and serving)
+- `/readyz` — readiness probe (`200 ready` on the leader after initial `Cupel` store sync `InitDone` and on healthy standbys monitoring the `Lease`)
 - `/metrics` — Prometheus exposition format counters and gauges
 
 ### Least-Privilege RBAC & Pod Security
@@ -66,23 +66,34 @@ server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
 - `deploy/namespace.yaml` enforces Pod Security Admission `restricted` and
   deliberately omits `cupeler.org/managed-by: cupeler` (reserved for ephemeral
   `cupeler-assay-*` sandbox namespaces).
-- `deploy/rbac.yaml` grants read-only `*/*` (`get`, `list`) for discovery and
-  snapshotting, `cupels/status` `update` for status replacement, `impersonate`
-  on `serviceaccounts` and `groups` (never `users`) so target mutations execute
-  strictly under the target operator's RBAC, and a namespaced `Role` for
-  leader-election `Lease` management. No `pods/exec`, `pods/log`,
-  `pods/portforward`, or `services/proxy` permissions are requested.
-- `deploy/deployment.yaml` runs as non-root `65532:65532` with
-  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
-  `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`, pod
-  label `app.kubernetes.io/name: cupeler` (required by the
+- `deploy/rbac.yaml` avoids `*/*` wildcards completely: it grants explicit
+  read-only (`get`, `list`) snapshot rules across built-in Kubernetes and
+  Gateway API resources (with an opt-in
+  [`deploy/rbac-custom-crds-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-custom-crds-example.yaml)
+  template for additional custom CRDs), `cupels/status` `update` for status
+  replacement, `impersonate` on `serviceaccounts` only (never `users` or
+  `groups` — Kubernetes apiserver derives SA groups automatically when no
+  `Impersonate-Group` headers are sent, and operators may further narrow the
+  rule via `resourceNames`), and a namespaced `Role` scoped to `create` plus
+  named `get`/`update` on `cupeler-controller-leader`. No `pods/exec`,
+  `pods/log`, `pods/attach`, `pods/portforward`, `services/proxy`, or
+  `nodes/proxy` permissions are requested.
+- `deploy/deployment.yaml` runs `replicas: 2` with soft `podAntiAffinity`
+  across `kubernetes.io/hostname`, a headless `cupeler-metrics` `Service`
+  (`clusterIP: None`) so Prometheus scrapes each pod IP independently, non-root
+  `65532:65532` with `readOnlyRootFilesystem: true`,
+  `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`,
+  `seccompProfile.type: RuntimeDefault`, pod label
+  `app.kubernetes.io/name: cupeler` (required by the
   `scratch-apiserver-lockdown` `NetworkPolicy`), and a bounded `256Mi`
   `emptyDir` mounted at `/tmp` for `kine` SQLite seeding.
 
 ### Container Image
 
-Build a multi-arch (`linux/amd64`, `linux/arm64`) distroless image using the
-root [`Dockerfile`](https://github.com/cupeler/cupeler/blob/main/Dockerfile):
+Build a multi-arch (`linux/amd64`, `linux/arm64`) stripped distroless image
+using the root
+[`Dockerfile`](https://github.com/cupeler/cupeler/blob/main/Dockerfile) and
+`.dockerignore`:
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \

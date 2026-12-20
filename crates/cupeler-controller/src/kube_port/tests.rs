@@ -6538,3 +6538,177 @@ fn observation_frames_since_ts_aligns_quiet_span_with_earliest_retained_frame() 
         assert!(entry.is_rotatable(250));
     }
 }
+
+#[test]
+fn group_granted_sa_passes_discovery_and_remediates_without_impersonate_group_headers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let state = Arc::new(Mutex::new(MockClusterState::new()));
+    {
+        let mut st = state.lock().expect("lock");
+        seed_demo_deployment(&mut st);
+        let dep = st
+            .deployments
+            .get_mut(&("apps".into(), "demo-op".into()))
+            .expect("dep");
+        dep["spec"]["template"]["spec"]["serviceAccountName"] = json!("group-sa");
+        dep["spec"]["replicas"] = json!(0);
+        dep["metadata"]["annotations"] = json!({
+            FENCED_BY_ANNOTATION: "apps/demo",
+            FENCE_PLAN_ANNOTATION: r#"{"assayId":"assay-grp","actions":[],"scrubCompleted":false,"targetUid":"uid-dep-1","targetGeneration":2}"#,
+        });
+
+        st.cluster_roles.insert(
+            "ns-sa-group-cr".into(),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRole",
+                "metadata": {"name": "ns-sa-group-cr"},
+                "rules": [
+                    {"apiGroups": [""], "resources": ["services"], "verbs": ["get", "list", "watch", "delete"]},
+                    {"apiGroups": ["example.org"], "resources": ["widgets"], "verbs": ["get", "list", "watch"]},
+                    {"apiGroups": ["example.org"], "resources": ["widgets/status"], "verbs": ["get", "update", "patch"]}
+                ]
+            }),
+        );
+        // Permissions granted strictly via Group `system:serviceaccounts:apps` (no direct SA subject).
+        st.cluster_role_bindings.insert(
+            "ns-sa-group-crb".into(),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRoleBinding",
+                "metadata": {"name": "ns-sa-group-crb"},
+                "subjects": [{"kind": "Group", "name": "system:serviceaccounts:apps"}],
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "ns-sa-group-cr"}
+            }),
+        );
+        st.crds.insert(
+            "widgets.example.org".into(),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {"name": "widgets.example.org"},
+                "spec": {
+                    "group": "example.org",
+                    "names": {"kind": "Widget", "plural": "widgets", "singular": "widget"},
+                    "scope": "Namespaced",
+                    "versions": [{"name": "v1", "served": true, "storage": true}]
+                }
+            }),
+        );
+        st.services.insert(
+            ("apps".into(), "group-svc".into()),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "group-svc", "namespace": "apps", "uid": "gsvc-1", "resourceVersion": "5"}
+            }),
+        );
+        st.widgets.insert(
+            ("apps".into(), "gw1".into()),
+            json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Widget",
+                "metadata": {"name": "gw1", "namespace": "apps", "uid": "gw1-uid", "resourceVersion": "6"},
+                "status": {"phase": "Stale"}
+            }),
+        );
+    }
+
+    let port_client = make_client(Arc::clone(&state), rt.handle());
+    let mut port = KubeClusterPort::new(
+        port_client,
+        rt.handle().clone(),
+        KubeClusterPortConfig::default(),
+    );
+
+    // 1. Discovery sees permissions granted via `Group: system:serviceaccounts:apps`.
+    let info = port
+        .inspect_target("apps", &target_ref())
+        .expect("inspect target");
+    assert_eq!(info.service_account, "group-sa");
+    assert!(
+        info.rbac_rules.iter().any(|r| {
+            r.resources.iter().any(|res| res == "services") && r.verbs.iter().any(|v| v == "delete")
+        }),
+        "expected delete permission inherited via system:serviceaccounts:apps"
+    );
+    assert!(
+        info.rbac_rules.iter().any(|r| {
+            r.resources.iter().any(|res| res == "widgets/status")
+                && r.verbs.iter().any(|v| v == "update")
+        }),
+        "expected widgets/status update permission inherited via system:serviceaccounts:apps"
+    );
+
+    // 2. Remediation executes delete + status strip sending ONLY Impersonate-User.
+    let guard = ScrubTargetGuard {
+        expected: TargetExpectedRevision::new("uid-dep-1", 2),
+        fenced_by: "apps/demo".into(),
+        assay_id: Some("assay-grp".into()),
+    };
+    let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "apps", "group-svc");
+    port.delete_object(
+        "apps",
+        &target_ref(),
+        &guard,
+        &svc_key,
+        &ObjectPreconditions {
+            uid: Some("gsvc-1".into()),
+            resource_version: Some("5".into()),
+        },
+    )
+    .expect("group-authorized delete");
+
+    let w_key = ObjectKey::namespaced(
+        GvrSelector::new("example.org", "v1", "widgets"),
+        "apps",
+        "gw1",
+    );
+    let rule = StatusStripRule::whole_status(GvrSelector::new("example.org", "v1", "widgets"));
+    port.strip_object_status(
+        "apps",
+        &target_ref(),
+        &guard,
+        &w_key,
+        std::slice::from_ref(&rule),
+        &ObjectPreconditions {
+            uid: Some("gw1-uid".into()),
+            resource_version: Some("6".into()),
+        },
+    )
+    .expect("group-authorized status strip");
+
+    let st = state.lock().expect("lock");
+    assert!(
+        !st.services
+            .contains_key(&("apps".into(), "group-svc".into()))
+    );
+    assert!(
+        st.widgets[&("apps".into(), "gw1".into())]
+            .get("status")
+            .is_none()
+    );
+
+    let impersonated: Vec<&RecordedRequest> = st
+        .requests
+        .iter()
+        .filter(|r| r.impersonate_user.is_some())
+        .collect();
+    assert!(!impersonated.is_empty(), "expected impersonated requests");
+    for req in impersonated {
+        assert_eq!(
+            req.impersonate_user.as_deref(),
+            Some("system:serviceaccount:apps:group-sa")
+        );
+        assert!(
+            req.impersonate_groups.is_empty(),
+            "request {} {} must not send Impersonate-Group headers",
+            req.method,
+            req.path
+        );
+    }
+}

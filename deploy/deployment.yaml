@@ -20,6 +20,15 @@ spec:
       serviceAccountName: cupeler-controller
       automountServiceAccountToken: true
       terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: cupeler
+                topologyKey: kubernetes.io/hostname
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -93,6 +102,7 @@ metadata:
   labels:
     app.kubernetes.io/name: cupeler
 spec:
+  clusterIP: None
   selector:
     app.kubernetes.io/name: cupeler
   ports:

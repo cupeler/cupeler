@@ -16,6 +16,8 @@ WORKDIR /usr/src/cupeler
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+
 RUN cargo build --release --locked --bin cupeler
 
 FROM gcr.io/distroless/cc-debian12:nonroot

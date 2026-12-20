@@ -33,44 +33,63 @@ rules:
     verbs: ["get", "list", "create"]
   - apiGroups: [""]
     resources: ["services"]
-    verbs: ["create"]
+    verbs: ["get", "list", "create"]
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "create"]
+  # Target-SA impersonation only; Kubernetes apiserver automatically derives SA groups
+  # and `system:authenticated` when no `Impersonate-Group` headers are sent.
+  # Operators may further restrict this rule via `resourceNames` to approved target SAs.
   - apiGroups: [""]
-    resources: ["serviceaccounts", "groups"]
+    resources: ["serviceaccounts"]
     verbs: ["impersonate"]
-  # Target Deployment discovery/fencing/restart and ReplicaSet drain checks.
+  # Target Deployment discovery/fencing/restart and snapshot observation.
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get", "patch"]
+    verbs: ["get", "list", "patch"]
   - apiGroups: ["apps"]
-    resources: ["replicasets"]
-    verbs: ["list"]
-  # Default-deny NetworkPolicies created inside ephemeral `cupeler-assay-*` namespaces.
+    resources: ["daemonsets", "replicasets", "statefulsets"]
+    verbs: ["get", "list"]
+  # Default-deny NetworkPolicies created inside ephemeral `cupeler-assay-*` namespaces
+  # plus read-only snapshot observation of networking resources.
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["create"]
+    verbs: ["get", "list", "create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingressclasses", "ingresses"]
+    verbs: ["get", "list"]
   # Snapshot observation of target-namespace Leases during quiescence checks.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["list"]
+    verbs: ["get", "list"]
   # CRD schema lookup when pre-seeding scratch control planes.
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get"]
-  # Target ServiceAccount RBAC auto-discovery.
+  # Target ServiceAccount RBAC auto-discovery and snapshot observation.
   - apiGroups: ["rbac.authorization.k8s.io"]
-    resources: ["clusterroles", "roles"]
-    verbs: ["get"]
-  - apiGroups: ["rbac.authorization.k8s.io"]
-    resources: ["clusterrolebindings", "rolebindings"]
-    verbs: ["list"]
-  # Read-only discovery/snapshotting across discovered GVRs and conflict verification.
-  # Target object mutations (delete/update/patch) always run under target-SA impersonation,
-  # so the controller itself does not hold write verbs on `*/*`.
-  - apiGroups: ["*"]
-    resources: ["*"]
+    resources: ["clusterroles", "roles", "clusterrolebindings", "rolebindings"]
+    verbs: ["get", "list"]
+  # Explicit read-only snapshot/verification resources (zero `*/*` wildcards).
+  # Target object mutations (delete/update/patch) always run under target-SA impersonation.
+  # For additional operator-specific CRDs, see `deploy/rbac-custom-crds-example.yaml`.
+  - apiGroups: [""]
+    resources: ["configmaps", "endpoints", "persistentvolumeclaims", "persistentvolumes", "serviceaccounts"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses", "gateways", "httproutes", "tcproutes", "tlsroutes", "udproutes", "grpcroutes", "referencegrants"]
     verbs: ["get", "list"]
   # API discovery endpoints.
   - nonResourceURLs: ["/api", "/api/*", "/apis", "/apis/*"]
@@ -100,9 +119,14 @@ metadata:
     app.kubernetes.io/name: cupeler
 rules:
   # Manages the leader-election Lease (default name: `cupeler-controller-leader`).
+  # `LeaseElector` uses only `create`, `get`, and `replace` (`update`).
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "patch", "delete"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["cupeler-controller-leader"]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

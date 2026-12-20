@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cupeler::cli::run_cli;
-use cupeler_controller::http_server::{RuntimeMetrics, spawn_http_server};
+use cupeler_controller::leader::LeaderConfig;
 use cupeler_controller::port::{
     CIRCUIT_BROKEN_ANNOTATION, CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION,
     ClusterPort, InMemoryCluster, RESTARTED_GEN_ANNOTATION, TargetWorkloadState,
 };
 use cupeler_controller::reconciler::{ReconcileOutcome, reconcile_cupel};
+use cupeler_controller::runtime::{RuntimeConfig, RuntimePorts, run_controller_with_ports};
 use cupeler_core::discovery::{ControllerTargetInfo, RbacRule};
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_sandbox::backend::{InMemorySandboxBackend, SandboxBackend, ShadowPollStatus};
@@ -18,11 +20,14 @@ use cupeler_types::{
     AssayMode, Cupel, CupelPhase, CupelSpec, DiffPolicy, GvrSelector, ObjectKey, StatusStripRule,
     TargetRef,
 };
+use futures::future::{Either, select};
+use futures::pin_mut;
 use kube::core::ObjectMeta;
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use serde_yaml_ng::Value as YamlValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, oneshot};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -72,15 +77,75 @@ fn find_doc<'a>(docs: &'a [YamlValue], kind: &str, name: &str) -> &'a YamlValue 
         .unwrap_or_else(|| panic!("missing manifest {kind}/{name}"))
 }
 
-fn rule_allows(rules: &[YamlValue], group: &str, resource: &str, verb: &str) -> bool {
+fn rbac_resource_matches(pattern: &str, resource: &str) -> bool {
+    if pattern == "*" || pattern == resource {
+        return true;
+    }
+    if let (Some((pat_res, pat_sub)), Some((req_res, req_sub))) =
+        (pattern.split_once('/'), resource.split_once('/'))
+    {
+        let res_match = pat_res == "*" || pat_res == req_res;
+        let sub_match = pat_sub == "*" || pat_sub == req_sub;
+        return res_match && sub_match;
+    }
+    false
+}
+
+fn rbac_allows_inner(
+    rules: &[YamlValue],
+    group: &str,
+    resource: &str,
+    name: Option<&str>,
+    verb: &str,
+) -> bool {
     rules.iter().any(|r| {
         let groups = yaml_str_seq(r, "apiGroups");
         let resources = yaml_str_seq(r, "resources");
+        let resource_names = yaml_str_seq(r, "resourceNames");
         let verbs = yaml_str_seq(r, "verbs");
-        groups.iter().any(|g| g == group)
-            && resources.iter().any(|res| res == resource)
-            && verbs.iter().any(|v| v == verb)
+
+        let group_ok = groups.iter().any(|g| g == "*" || g == group);
+        let res_ok = resources
+            .iter()
+            .any(|res| rbac_resource_matches(res, resource));
+        let verb_ok = verbs.iter().any(|v| v == "*" || v == verb);
+        let name_ok = if resource_names.is_empty() {
+            true
+        } else {
+            match name {
+                Some(n) => resource_names.iter().any(|rn| rn == n),
+                None => false,
+            }
+        };
+        group_ok && res_ok && name_ok && verb_ok
     })
+}
+
+fn rbac_allows(rules: &[YamlValue], group: &str, resource: &str, verb: &str) -> bool {
+    rbac_allows_inner(rules, group, resource, None, verb)
+}
+
+fn rbac_allows_named(
+    rules: &[YamlValue],
+    group: &str,
+    resource: &str,
+    name: &str,
+    verb: &str,
+) -> bool {
+    rbac_allows_inner(rules, group, resource, Some(name), verb)
+}
+
+fn assert_no_rbac_wildcards(rules: &[YamlValue], label: &str) {
+    for (idx, r) in rules.iter().enumerate() {
+        for field in ["apiGroups", "resources", "verbs"] {
+            for val in yaml_str_seq(r, field) {
+                assert!(
+                    !val.contains('*'),
+                    "{label} rule[{idx}].{field} must not contain wildcard entry {val:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -175,111 +240,155 @@ fn deploy_manifests_satisfy_security_rbac_and_network_policy_invariants() {
 
     let cr = find_doc(&rbac_docs, "ClusterRole", "cupeler-controller");
     let cr_rules = cr["rules"].as_sequence().expect("ClusterRole rules");
+    assert_no_rbac_wildcards(cr_rules, "ClusterRole/cupeler-controller");
+
+    // Controller core permissions.
     for verb in ["get", "list", "watch", "patch"] {
         assert!(
-            rule_allows(cr_rules, "cupeler.org", "cupels", verb),
+            rbac_allows(cr_rules, "cupeler.org", "cupels", verb),
             "missing cupels {verb}"
         );
     }
-    assert!(rule_allows(cr_rules, "cupeler.org", "cupels/status", "get"));
-    assert!(rule_allows(
+    assert!(rbac_allows(cr_rules, "cupeler.org", "cupels/status", "get"));
+    assert!(rbac_allows(
         cr_rules,
         "cupeler.org",
         "cupels/status",
         "update"
     ));
-    assert!(rule_allows(
+    assert!(rbac_allows(
         cr_rules,
         "cupeler.org",
         "cupels/finalizers",
         "update"
     ));
     for verb in ["get", "list", "create", "patch", "delete"] {
-        assert!(rule_allows(cr_rules, "", "namespaces", verb));
+        assert!(rbac_allows(cr_rules, "", "namespaces", verb));
     }
     for verb in ["get", "list", "create"] {
-        assert!(rule_allows(cr_rules, "", "pods", verb));
+        assert!(rbac_allows(cr_rules, "", "pods", verb));
     }
-    assert!(rule_allows(cr_rules, "", "services", "create"));
-    assert!(rule_allows(cr_rules, "", "secrets", "get"));
-    assert!(rule_allows(cr_rules, "", "secrets", "create"));
-    assert!(rule_allows(cr_rules, "", "serviceaccounts", "impersonate"));
-    assert!(rule_allows(cr_rules, "", "groups", "impersonate"));
-    assert!(!rule_allows(cr_rules, "", "users", "impersonate"));
-    assert!(rule_allows(cr_rules, "apps", "deployments", "get"));
-    assert!(rule_allows(cr_rules, "apps", "deployments", "patch"));
-    assert!(rule_allows(cr_rules, "apps", "replicasets", "list"));
-    assert!(rule_allows(
-        cr_rules,
-        "networking.k8s.io",
-        "networkpolicies",
-        "create"
-    ));
-    assert!(rule_allows(
-        cr_rules,
-        "coordination.k8s.io",
-        "leases",
-        "list"
-    ));
-    assert!(rule_allows(
+    for verb in ["get", "list", "create"] {
+        assert!(rbac_allows(cr_rules, "", "services", verb));
+    }
+    assert!(rbac_allows(cr_rules, "", "secrets", "get"));
+    assert!(rbac_allows(cr_rules, "", "secrets", "create"));
+    assert!(rbac_allows(cr_rules, "", "serviceaccounts", "impersonate"));
+    assert!(rbac_allows(cr_rules, "apps", "deployments", "get"));
+    assert!(rbac_allows(cr_rules, "apps", "deployments", "list"));
+    assert!(rbac_allows(cr_rules, "apps", "deployments", "patch"));
+    for verb in ["get", "list", "create"] {
+        assert!(rbac_allows(
+            cr_rules,
+            "networking.k8s.io",
+            "networkpolicies",
+            verb
+        ));
+    }
+    assert!(rbac_allows(
         cr_rules,
         "apiextensions.k8s.io",
         "customresourcedefinitions",
         "get"
     ));
-    assert!(rule_allows(
-        cr_rules,
-        "rbac.authorization.k8s.io",
-        "clusterroles",
-        "get"
-    ));
-    assert!(rule_allows(
-        cr_rules,
-        "rbac.authorization.k8s.io",
-        "roles",
-        "get"
-    ));
-    assert!(rule_allows(
-        cr_rules,
-        "rbac.authorization.k8s.io",
-        "clusterrolebindings",
-        "list"
-    ));
-    assert!(rule_allows(
-        cr_rules,
-        "rbac.authorization.k8s.io",
-        "rolebindings",
-        "list"
-    ));
 
-    // Wildcard read-only rule must not grant mutating verbs.
-    assert!(rule_allows(cr_rules, "*", "*", "get"));
-    assert!(rule_allows(cr_rules, "*", "*", "list"));
-    for forbidden_verb in [
-        "create",
-        "update",
-        "patch",
-        "delete",
-        "deletecollection",
-        "watch",
+    // Explicit read-only snapshot resources (zero `*/*` wildcards).
+    for (group, resources) in [
+        (
+            "",
+            vec![
+                "configmaps",
+                "endpoints",
+                "persistentvolumeclaims",
+                "persistentvolumes",
+                "serviceaccounts",
+                "services",
+            ],
+        ),
+        (
+            "apps",
+            vec!["daemonsets", "deployments", "replicasets", "statefulsets"],
+        ),
+        ("batch", vec!["cronjobs", "jobs"]),
+        ("coordination.k8s.io", vec!["leases"]),
+        ("discovery.k8s.io", vec!["endpointslices"]),
+        (
+            "networking.k8s.io",
+            vec!["ingressclasses", "ingresses", "networkpolicies"],
+        ),
+        ("policy", vec!["poddisruptionbudgets"]),
+        ("autoscaling", vec!["horizontalpodautoscalers"]),
+        (
+            "rbac.authorization.k8s.io",
+            vec![
+                "clusterroles",
+                "roles",
+                "clusterrolebindings",
+                "rolebindings",
+            ],
+        ),
+        (
+            "gateway.networking.k8s.io",
+            vec![
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "tcproutes",
+                "tlsroutes",
+                "udproutes",
+                "grpcroutes",
+                "referencegrants",
+            ],
+        ),
+    ] {
+        for res in resources {
+            for verb in ["get", "list"] {
+                assert!(
+                    rbac_allows(cr_rules, group, res, verb),
+                    "missing snapshot read permission {group}/{res} {verb}"
+                );
+            }
+        }
+    }
+
+    // Effective negative RBAC invariants (evaluated with wildcard & subresource matching).
+    for (group, res, verb) in [
+        ("", "pods/log", "get"),
+        ("", "services/proxy", "get"),
+        ("", "pods/exec", "create"),
+        ("", "pods/exec", "get"),
+        ("", "pods/attach", "create"),
+        ("", "pods/attach", "get"),
+        ("", "pods/portforward", "create"),
+        ("", "pods/portforward", "get"),
+        ("", "nodes/proxy", "get"),
+        ("", "users", "impersonate"),
+        ("", "groups", "impersonate"),
     ] {
         assert!(
-            !rule_allows(cr_rules, "*", "*", forbidden_verb),
-            "ClusterRole must not grant {forbidden_verb} on */*"
+            !rbac_allows(cr_rules, group, res, verb),
+            "ClusterRole must NOT grant {verb} on {group}/{res}"
         );
     }
-    for forbidden_sub in [
-        "pods/exec",
-        "pods/log",
-        "pods/portforward",
-        "services/proxy",
-    ] {
-        assert!(
-            !cr_rules.iter().any(|r| yaml_str_seq(r, "resources")
-                .iter()
-                .any(|res| res == forbidden_sub)),
-            "ClusterRole must not reference {forbidden_sub}"
-        );
+
+    // Opt-in custom CRD example must also avoid wildcards and mutating verbs.
+    let custom_crd_docs = load_yaml_docs("deploy/rbac-custom-crds-example.yaml");
+    let custom_cr = find_doc(
+        &custom_crd_docs,
+        "ClusterRole",
+        "cupeler-controller-custom-crds",
+    );
+    let custom_rules = custom_cr["rules"]
+        .as_sequence()
+        .expect("custom CRD ClusterRole rules");
+    assert_no_rbac_wildcards(custom_rules, "ClusterRole/cupeler-controller-custom-crds");
+    for rule in custom_rules {
+        for verb in yaml_str_seq(rule, "verbs") {
+            assert!(
+                verb == "get" || verb == "list",
+                "custom CRD example must be read-only (got verb {verb:?})"
+            );
+        }
     }
 
     let crb = find_doc(&rbac_docs, "ClusterRoleBinding", "cupeler-controller");
@@ -295,13 +404,52 @@ fn deploy_manifests_satisfy_security_rbac_and_network_policy_invariants() {
         Some("cupeler-system")
     );
     let role_rules = role["rules"].as_sequence().expect("Role rules");
-    for verb in ["get", "create", "update", "patch", "delete"] {
-        assert!(rule_allows(
-            role_rules,
-            "coordination.k8s.io",
-            "leases",
-            verb
-        ));
+    assert_no_rbac_wildcards(role_rules, "Role/cupeler-leader-election");
+    assert!(rbac_allows(
+        role_rules,
+        "coordination.k8s.io",
+        "leases",
+        "create"
+    ));
+    assert!(rbac_allows_named(
+        role_rules,
+        "coordination.k8s.io",
+        "leases",
+        "cupeler-controller-leader",
+        "get"
+    ));
+    assert!(rbac_allows_named(
+        role_rules,
+        "coordination.k8s.io",
+        "leases",
+        "cupeler-controller-leader",
+        "update"
+    ));
+    assert!(!rbac_allows_named(
+        role_rules,
+        "coordination.k8s.io",
+        "leases",
+        "other-lease",
+        "get"
+    ));
+    assert!(!rbac_allows_named(
+        role_rules,
+        "coordination.k8s.io",
+        "leases",
+        "other-lease",
+        "update"
+    ));
+    for forbidden in ["patch", "delete", "list", "watch"] {
+        assert!(
+            !rbac_allows_named(
+                role_rules,
+                "coordination.k8s.io",
+                "leases",
+                "cupeler-controller-leader",
+                forbidden
+            ),
+            "leader-election Role must not grant {forbidden}"
+        );
     }
 
     let rb = find_doc(&rbac_docs, "RoleBinding", "cupeler-leader-election");
@@ -337,6 +485,20 @@ fn deploy_manifests_satisfy_security_rbac_and_network_policy_invariants() {
     assert_eq!(
         pod_spec["automountServiceAccountToken"].as_bool(),
         Some(true)
+    );
+    let anti_affinity = &pod_spec["affinity"]["podAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+        [0];
+    assert_eq!(anti_affinity["weight"].as_i64(), Some(100));
+    assert_eq!(
+        yaml_str(&anti_affinity["podAffinityTerm"], "topologyKey"),
+        Some("kubernetes.io/hostname")
+    );
+    assert_eq!(
+        yaml_str(
+            &anti_affinity["podAffinityTerm"]["labelSelector"]["matchLabels"],
+            "app.kubernetes.io/name"
+        ),
+        Some("cupeler")
     );
     let pod_sc = &pod_spec["securityContext"];
     assert_eq!(pod_sc["runAsNonRoot"].as_bool(), Some(true));
@@ -402,6 +564,11 @@ fn deploy_manifests_satisfy_security_rbac_and_network_policy_invariants() {
     assert_eq!(
         yaml_str(&svc["metadata"], "namespace"),
         Some("cupeler-system")
+    );
+    assert_eq!(
+        yaml_str(&svc["spec"], "clusterIP"),
+        Some("None"),
+        "cupeler-metrics must be headless so Prometheus scrapes each replica IP independently"
     );
     assert_eq!(
         yaml_str(&svc["spec"]["selector"], "app.kubernetes.io/name"),
@@ -835,51 +1002,587 @@ fn e2e_cupel_deletion_finalizes_orphan_sandbox_cleanup() {
     );
 }
 
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
+#[test]
+fn rbac_matcher_evaluates_wildcards_and_subresources() {
+    let wildcard_all: Vec<YamlValue> = serde_yaml_ng::from_str(
+        r#"
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["get", "list"]
+"#,
+    )
+    .expect("yaml");
+    assert!(rbac_allows(&wildcard_all, "", "pods/log", "get"));
+    assert!(rbac_allows(&wildcard_all, "", "services/proxy", "get"));
+    assert!(rbac_allows(&wildcard_all, "", "nodes/proxy", "get"));
+    assert!(rbac_allows(&wildcard_all, "", "pods/exec", "get"));
+    assert!(!rbac_allows(&wildcard_all, "", "pods/exec", "create"));
+
+    let sub_wildcard: Vec<YamlValue> = serde_yaml_ng::from_str(
+        r#"
+- apiGroups: [""]
+  resources: ["*/log", "pods/*"]
+  verbs: ["*"]
+"#,
+    )
+    .expect("yaml");
+    assert!(rbac_allows(&sub_wildcard, "", "pods/log", "get"));
+    assert!(rbac_allows(&sub_wildcard, "", "pods/exec", "create"));
+    assert!(rbac_allows(&sub_wildcard, "", "pods/attach", "create"));
+    assert!(rbac_allows(&sub_wildcard, "", "pods/portforward", "create"));
+    assert!(!rbac_allows(&sub_wildcard, "", "services/proxy", "get"));
+}
+
+async fn try_http_get(addr: SocketAddr, path: &str) -> Option<String> {
+    let mut stream = TcpStream::connect(addr).await.ok()?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.expect("write");
+    stream.write_all(req.as_bytes()).await.ok()?;
     let mut buf = String::new();
-    stream.read_to_string(&mut buf).await.expect("read");
-    buf
+    stream.read_to_string(&mut buf).await.ok()?;
+    Some(buf)
+}
+
+fn parse_http_status(resp: &str) -> Option<u16> {
+    resp.lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()
+}
+
+fn parse_prom_metric(resp: &str, metric_name: &str) -> Option<u64> {
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or(resp);
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(metric_name)
+            && let Some(val) = rest.strip_prefix(' ')
+        {
+            return val.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+async fn wait_for_condition<F, Fut>(timeout: Duration, desc: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {desc}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn pick_ephemeral_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr")
+}
+
+struct MockK8sState {
+    lease: Option<JsonValue>,
+    next_rv: u64,
+    cupels: Vec<JsonValue>,
+    watch_tx: broadcast::Sender<String>,
+}
+
+impl MockK8sState {
+    fn new() -> Self {
+        let (watch_tx, _) = broadcast::channel(32);
+        Self {
+            lease: None,
+            next_rv: 1,
+            cupels: Vec::new(),
+            watch_tx,
+        }
+    }
+}
+
+async fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &JsonValue) {
+    let payload = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(payload.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        let mut chunk = [0u8; 2048];
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let mut chunk = [0u8; 2048];
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    Some((method, target, body))
+}
+
+fn spawn_mock_k8s_server(
+    state: Arc<Mutex<MockK8sState>>,
+) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock k8s");
+    std_listener.set_nonblocking(true).expect("nonblocking");
+    let addr = std_listener.local_addr().expect("mock addr");
+    let listener = TcpListener::from_std(std_listener).expect("tokio listener");
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_fut = listener.accept();
+            pin_mut!(accept_fut);
+            let accepted = match select(&mut shutdown_rx, accept_fut).await {
+                Either::Left(_) => break,
+                Either::Right((res, _)) => res,
+            };
+            let Ok((mut stream, _)) = accepted else { break };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                while let Some((method, target, body)) = read_http_request(&mut stream).await {
+                    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                    if path.contains("/leases") {
+                        let (status, reason, resp) = {
+                            let mut st = state.lock().expect("lock");
+                            match method.as_str() {
+                                "GET" => match st.lease.clone() {
+                                    Some(l) => (200, "OK", l),
+                                    None => (
+                                        404,
+                                        "Not Found",
+                                        json!({
+                                            "kind": "Status",
+                                            "apiVersion": "v1",
+                                            "status": "Failure",
+                                            "reason": "NotFound",
+                                            "message": "lease not found",
+                                            "code": 404
+                                        }),
+                                    ),
+                                },
+                                "POST" => {
+                                    if st.lease.is_some() {
+                                        (
+                                            409,
+                                            "Conflict",
+                                            json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "reason": "AlreadyExists",
+                                                "message": "lease already exists",
+                                                "code": 409
+                                            }),
+                                        )
+                                    } else {
+                                        let mut doc: JsonValue =
+                                            serde_json::from_slice(&body).expect("lease json");
+                                        let rv = st.next_rv.to_string();
+                                        st.next_rv += 1;
+                                        doc["metadata"]["resourceVersion"] = json!(rv);
+                                        st.lease = Some(doc.clone());
+                                        (201, "Created", doc)
+                                    }
+                                }
+                                "PUT" => match st.lease.clone() {
+                                    None => (
+                                        404,
+                                        "Not Found",
+                                        json!({
+                                            "kind": "Status",
+                                            "apiVersion": "v1",
+                                            "status": "Failure",
+                                            "reason": "NotFound",
+                                            "message": "lease not found",
+                                            "code": 404
+                                        }),
+                                    ),
+                                    Some(existing) => {
+                                        let mut doc: JsonValue =
+                                            serde_json::from_slice(&body).expect("lease json");
+                                        let cur_rv =
+                                            existing["metadata"]["resourceVersion"].as_str();
+                                        let req_rv = doc["metadata"]["resourceVersion"].as_str();
+                                        if cur_rv != req_rv {
+                                            (
+                                                409,
+                                                "Conflict",
+                                                json!({
+                                                    "kind": "Status",
+                                                    "apiVersion": "v1",
+                                                    "status": "Failure",
+                                                    "reason": "Conflict",
+                                                    "message": "resourceVersion mismatch",
+                                                    "code": 409
+                                                }),
+                                            )
+                                        } else {
+                                            let rv = st.next_rv.to_string();
+                                            st.next_rv += 1;
+                                            doc["metadata"]["resourceVersion"] = json!(rv);
+                                            st.lease = Some(doc.clone());
+                                            (200, "OK", doc)
+                                        }
+                                    }
+                                },
+                                _ => (
+                                    405,
+                                    "Method Not Allowed",
+                                    json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "code": 405
+                                    }),
+                                ),
+                            }
+                        };
+                        write_http_json(&mut stream, status, reason, &resp).await;
+                        continue;
+                    }
+
+                    if path.contains("/cupels") && query.contains("watch=true") {
+                        let mut rx = state.lock().expect("lock").watch_tx.subscribe();
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                        if stream.write_all(head.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                        while let Ok(evt_line) = rx.recv().await {
+                            let chunk = format!("{:x}\r\n{evt_line}\r\n", evt_line.len());
+                            if stream.write_all(chunk.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            if stream.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        break;
+                    }
+
+                    if path.contains("/cupels") {
+                        let (rv, items) = {
+                            let st = state.lock().expect("lock");
+                            (st.next_rv.to_string(), st.cupels.clone())
+                        };
+                        let list = json!({
+                            "apiVersion": "cupeler.org/v1alpha1",
+                            "kind": "CupelList",
+                            "metadata": { "resourceVersion": rv },
+                            "items": items
+                        });
+                        write_http_json(&mut stream, 200, "OK", &list).await;
+                        continue;
+                    }
+
+                    write_http_json(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        &json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "reason": "NotFound",
+                            "code": 404
+                        }),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    (addr, shutdown_tx, handle)
+}
+
+fn mock_kube_client(api_addr: SocketAddr) -> kube::Client {
+    let cfg = kube::Config::new(format!("http://{api_addr}").parse().expect("api uri"));
+    kube::Client::try_from(cfg).expect("kube client")
 }
 
 #[test]
-fn e2e_http_probes_and_metrics_reflect_reconcile_lifecycle() {
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn runtime_drives_watch_reconcile_http_metrics_and_leadership_loss() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
 
     rt.block_on(async {
-        let metrics = Arc::new(RuntimeMetrics::new());
-        metrics.set_live(true);
-        let server = spawn_http_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&metrics))
-            .await
-            .expect("spawn http server");
-        let addr = server.local_addr();
+        let state = Arc::new(Mutex::new(MockK8sState::new()));
+        let (api_addr, api_stop, api_task) = spawn_mock_k8s_server(Arc::clone(&state));
+        let metrics_addr = pick_ephemeral_addr();
 
-        assert!(http_get(addr, "/healthz").await.starts_with("HTTP/1.1 200"));
-        assert!(http_get(addr, "/readyz").await.starts_with("HTTP/1.1 503"));
-
-        metrics.set_leader_elected(true);
-        metrics.set_ready(true);
-        let mut cluster = setup_cluster(AssayMode::Audit);
-        let mut sandboxes = InMemorySandboxBackend {
+        let cluster = setup_cluster(AssayMode::Audit);
+        let mut cupel = cluster
+            .get_cupel("minkgw-system", "cpl")
+            .expect("get")
+            .expect("cupel");
+        cupel.metadata.resource_version = Some("2".into());
+        cupel.metadata.generation = Some(1);
+        let cupel_json = serde_json::to_value(&cupel).expect("cupel json");
+        let sandboxes = InMemorySandboxBackend {
             start_settling: true,
             ..Default::default()
         };
-        let outcome =
-            reconcile_cupel("minkgw-system", "cpl", &mut cluster, &mut sandboxes).expect("fin");
-        metrics.record_reconcile_success(outcome, Duration::from_millis(4));
 
-        assert!(http_get(addr, "/readyz").await.starts_with("HTTP/1.1 200"));
-        let body = http_get(addr, "/metrics").await;
-        assert!(body.starts_with("HTTP/1.1 200"));
-        assert!(body.contains("cupeler_reconciles_total 1"));
-        assert!(body.contains("cupeler_ready 1"));
-        assert!(body.contains("cupeler_leader_elected 1"));
+        let cfg = RuntimeConfig {
+            namespace: Some("minkgw-system".into()),
+            leader_elect: true,
+            leader: LeaderConfig {
+                lease_name: "cupeler-controller-leader".into(),
+                lease_namespace: "cupeler-system".into(),
+                identity: "pod-alpha".into(),
+                lease_duration_secs: 5,
+                renew_deadline_secs: 3,
+                retry_period_secs: 1,
+            },
+            metrics_bind_addr: metrics_addr,
+            concurrency: 1,
+            error_requeue_secs: 1,
+            ..RuntimeConfig::default()
+        };
 
-        server.shutdown().await;
+        let (shut_tx, shut_rx) = oneshot::channel::<()>();
+        let controller_task = tokio::spawn(run_controller_with_ports(
+            cfg,
+            mock_kube_client(api_addr),
+            RuntimePorts { cluster, sandboxes },
+            async move {
+                let _ = shut_rx.await;
+            },
+        ));
+
+        // Wait until runtime acquires leadership and completes initial watch sync (empty list).
+        wait_for_condition(Duration::from_secs(10), "leader ready", || async {
+            let Some(ready_resp) = try_http_get(metrics_addr, "/readyz").await else {
+                return false;
+            };
+            let Some(metrics_resp) = try_http_get(metrics_addr, "/metrics").await else {
+                return false;
+            };
+            parse_http_status(&ready_resp) == Some(200)
+                && parse_prom_metric(&metrics_resp, "cupeler_leader_elected") == Some(1)
+        })
+        .await;
+
+        // Feed an actual Cupel ADDED event over the live watch stream (no manual metric setters).
+        {
+            let mut st = state.lock().expect("lock");
+            st.cupels.push(cupel_json.clone());
+            let evt = json!({
+                "type": "ADDED",
+                "object": cupel_json
+            })
+            .to_string()
+                + "\n";
+            let _ = st.watch_tx.send(evt);
+        }
+
+        wait_for_condition(
+            Duration::from_secs(10),
+            "watch-driven reconcile metric >= 1",
+            || async {
+                let Some(metrics_resp) = try_http_get(metrics_addr, "/metrics").await else {
+                    return false;
+                };
+                parse_prom_metric(&metrics_resp, "cupeler_reconciles_total").is_some_and(|n| n >= 1)
+                    && parse_prom_metric(&metrics_resp, "cupeler_leader_elected") == Some(1)
+            },
+        )
+        .await;
+
+        // Simulate peer taking over the Lease (bumps resourceVersion + replaces holderIdentity).
+        {
+            let mut st = state.lock().expect("lock");
+            let mut lease = st.lease.clone().expect("active lease");
+            let rv = st.next_rv.to_string();
+            st.next_rv += 1;
+            lease["metadata"]["resourceVersion"] = json!(rv);
+            lease["spec"]["holderIdentity"] = json!("peer-pod");
+            lease["spec"]["leaseDurationSeconds"] = json!(60);
+            st.lease = Some(lease);
+        }
+
+        wait_for_condition(
+            Duration::from_secs(10),
+            "leadership loss reflected in /metrics",
+            || async {
+                let Some(metrics_resp) = try_http_get(metrics_addr, "/metrics").await else {
+                    return false;
+                };
+                parse_prom_metric(&metrics_resp, "cupeler_leader_elected") == Some(0)
+            },
+        )
+        .await;
+
+        let _ = shut_tx.send(());
+        controller_task.await.expect("join").expect("clean exit");
+        let _ = api_stop.send(());
+        let _ = api_task.await;
+    });
+}
+
+#[test]
+fn ha_two_replica_readiness_and_rolling_restart_failover() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let state = Arc::new(Mutex::new(MockK8sState::new()));
+        let (api_addr, api_stop, api_task) = spawn_mock_k8s_server(Arc::clone(&state));
+        let addr_a = pick_ephemeral_addr();
+        let addr_b = pick_ephemeral_addr();
+
+        let make_cfg = |identity: &str, metrics_addr: SocketAddr| RuntimeConfig {
+            namespace: Some("minkgw-system".into()),
+            leader_elect: true,
+            leader: LeaderConfig {
+                lease_name: "cupeler-controller-leader".into(),
+                lease_namespace: "cupeler-system".into(),
+                identity: identity.into(),
+                lease_duration_secs: 5,
+                renew_deadline_secs: 3,
+                retry_period_secs: 1,
+            },
+            metrics_bind_addr: metrics_addr,
+            concurrency: 1,
+            error_requeue_secs: 1,
+            ..RuntimeConfig::default()
+        };
+
+        let (shut_a_tx, shut_a_rx) = oneshot::channel::<()>();
+        let task_a = tokio::spawn(run_controller_with_ports(
+            make_cfg("pod-a", addr_a),
+            mock_kube_client(api_addr),
+            RuntimePorts {
+                cluster: setup_cluster(AssayMode::Audit),
+                sandboxes: InMemorySandboxBackend::default(),
+            },
+            async move {
+                let _ = shut_a_rx.await;
+            },
+        ));
+
+        let (shut_b_tx, shut_b_rx) = oneshot::channel::<()>();
+        let task_b = tokio::spawn(run_controller_with_ports(
+            make_cfg("pod-b", addr_b),
+            mock_kube_client(api_addr),
+            RuntimePorts {
+                cluster: setup_cluster(AssayMode::Audit),
+                sandboxes: InMemorySandboxBackend::default(),
+            },
+            async move {
+                let _ = shut_b_rx.await;
+            },
+        ));
+
+        // Wait until BOTH replicas report 200 on /readyz simultaneously, with exact leader count == 1.
+        wait_for_condition(
+            Duration::from_secs(10),
+            "2/2 replicas ready with exactly one leader",
+            || async {
+                let (Some(ra), Some(rb), Some(ma), Some(mb)) = (
+                    try_http_get(addr_a, "/readyz").await,
+                    try_http_get(addr_b, "/readyz").await,
+                    try_http_get(addr_a, "/metrics").await,
+                    try_http_get(addr_b, "/metrics").await,
+                ) else {
+                    return false;
+                };
+                let ready_ok =
+                    parse_http_status(&ra) == Some(200) && parse_http_status(&rb) == Some(200);
+                let la = parse_prom_metric(&ma, "cupeler_leader_elected");
+                let lb = parse_prom_metric(&mb, "cupeler_leader_elected");
+                ready_ok && matches!((la, lb), (Some(1), Some(0)) | (Some(0), Some(1)))
+            },
+        )
+        .await;
+
+        let ma = try_http_get(addr_a, "/metrics").await.expect("metrics a");
+        let a_is_leader = parse_prom_metric(&ma, "cupeler_leader_elected") == Some(1);
+
+        // Gracefully shut down whichever replica currently holds leadership (rolling restart).
+        let (survivor_addr, survivor_stop, survivor_task) = if a_is_leader {
+            let _ = shut_a_tx.send(());
+            task_a.await.expect("join a").expect("a clean exit");
+            (addr_b, shut_b_tx, task_b)
+        } else {
+            let _ = shut_b_tx.send(());
+            task_b.await.expect("join b").expect("b clean exit");
+            (addr_a, shut_a_tx, task_a)
+        };
+
+        // Standby must acquire leadership while staying /readyz == 200.
+        wait_for_condition(
+            Duration::from_secs(10),
+            "standby failover to leader while staying ready",
+            || async {
+                let (Some(ready), Some(metrics)) = (
+                    try_http_get(survivor_addr, "/readyz").await,
+                    try_http_get(survivor_addr, "/metrics").await,
+                ) else {
+                    return false;
+                };
+                parse_http_status(&ready) == Some(200)
+                    && parse_prom_metric(&metrics, "cupeler_leader_elected") == Some(1)
+            },
+        )
+        .await;
+
+        let _ = survivor_stop.send(());
+        survivor_task
+            .await
+            .expect("join survivor")
+            .expect("survivor clean exit");
+        let _ = api_stop.send(());
+        let _ = api_task.await;
     });
 }
