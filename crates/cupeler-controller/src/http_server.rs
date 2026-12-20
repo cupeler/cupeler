@@ -385,15 +385,17 @@ async fn handle_connection(mut stream: TcpStream, metrics: &RuntimeMetrics) -> i
     let request_text = String::from_utf8_lossy(&buf);
     let first_line = request_text.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
-    let (Some(method), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        let resp = HttpResponse {
-            status: "400 Bad Request",
-            content_type: "text/plain; charset=utf-8",
-            allow: None,
-            body: "bad request\n".into(),
-        };
-        return write_response(&mut stream, &resp, false).await;
+    let (method, target) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) => (method, target),
+        _ => {
+            let resp = HttpResponse {
+                status: "400 Bad Request",
+                content_type: "text/plain; charset=utf-8",
+                allow: None,
+                body: "bad request\n".into(),
+            };
+            return write_response(&mut stream, &resp, false).await;
+        }
     };
 
     let (resp, head_only) = route_request(method, target, metrics);
@@ -505,9 +507,21 @@ mod tests {
             assert!(mna.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
             assert!(mna.contains("Allow: GET, HEAD\r\n"));
 
-            // 400 for malformed request line
+            // 400 for malformed request line (too few tokens, extra token, bad version)
             let bad = send_raw(addr, "GARBAGE\r\n\r\n").await;
             assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            let extra = send_raw(
+                addr,
+                "GET /healthz EXTRA HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(extra.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            let bad_ver = send_raw(addr, "GET /healthz BOGUS\r\nHost: localhost\r\n\r\n").await;
+            assert!(bad_ver.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+            // HTTP/1.0 request line is accepted
+            let http10 = send_raw(addr, "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n").await;
+            assert!(http10.starts_with("HTTP/1.1 200 OK\r\n"));
 
             // 431 for oversized headers
             let huge = format!(

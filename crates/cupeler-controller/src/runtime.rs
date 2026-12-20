@@ -93,6 +93,13 @@ impl Default for RuntimeConfig {
 impl RuntimeConfig {
     /// Validates runtime configuration invariants before starting listeners or watches.
     pub fn validate(&self) -> Result<(), RuntimeError> {
+        if let Some(ns) = &self.namespace
+            && ns.trim().is_empty()
+        {
+            return Err(RuntimeError::Config(
+                "namespace must not be empty when specified".into(),
+            ));
+        }
         if self.controller_namespace.trim().is_empty() {
             return Err(RuntimeError::Config(
                 "controller namespace must not be empty".into(),
@@ -626,7 +633,7 @@ async fn run_controller_epoch<C, S>(
     C: ClusterPort + Send + 'static,
     S: SandboxBackend + Send + 'static,
 {
-    let cupel_api: Api<Cupel> = match namespace.as_deref() {
+    let cupel_api: Api<Cupel> = match namespace.as_deref().map(str::trim) {
         Some(ns) => Api::namespaced(client, ns),
         None => Api::all(client),
     };
@@ -784,6 +791,7 @@ where
     } else {
         let elector = LeaseElector::new(client.clone(), config.leader);
         let mut leader_rx = elector.subscribe();
+        let mut lease_healthy_rx = elector.subscribe_lease_healthy();
         let (elector_stop_tx, elector_stop_rx) = watch::channel(false);
         let elector_task = tokio::spawn(elector.run(elector_stop_rx));
 
@@ -875,13 +883,27 @@ where
                     }
                 }
             } else {
-                metrics.set_ready(false);
                 metrics.set_leader_elected(false);
+                metrics.set_ready(*lease_healthy_rx.borrow_and_update());
                 let shut_fut = shutdown_rx.changed();
                 let lead_fut = leader_rx.changed();
-                pin_mut!(shut_fut, lead_fut);
-                if matches!(future::select(shut_fut, lead_fut).await, Either::Left(_)) {
-                    break;
+                let health_fut = lease_healthy_rx.changed();
+                pin_mut!(shut_fut, lead_fut, health_fut);
+                let sig_fut = future::select(shut_fut, lead_fut);
+                pin_mut!(sig_fut);
+                match future::select(sig_fut, health_fut).await {
+                    Either::Left((Either::Left(_), _)) => break,
+                    Either::Left((Either::Right((changed, _)), _)) => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    Either::Right((changed, _)) => {
+                        if changed.is_err() {
+                            metrics.set_ready(false);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1019,6 +1041,14 @@ mod tests {
         assert!(cfg.validate().is_ok());
 
         let mut bad = cfg.clone();
+        bad.namespace = Some("".into());
+        assert!(bad.validate().is_err());
+
+        bad = cfg.clone();
+        bad.namespace = Some("   ".into());
+        assert!(bad.validate().is_err());
+
+        bad = cfg.clone();
         bad.controller_namespace = " ".into();
         assert!(bad.validate().is_err());
 
@@ -2005,6 +2035,182 @@ mod tests {
             })
             .await
             .expect("readyz should flip to 200 after empty InitDone list");
+
+            let _ = stop_tx.send(());
+            assert!(task.await.expect("join").is_ok());
+        });
+    }
+
+    #[test]
+    fn standby_readyz_reflects_lease_api_health_with_leader_elected_zero() {
+        run_async(async {
+            use k8s_openapi::jiff::Timestamp;
+            use std::sync::Mutex as StdMutex;
+
+            struct Shared {
+                fail_lease_get: bool,
+                get_attempts: usize,
+            }
+
+            let shared = Arc::new(StdMutex::new(Shared {
+                fail_lease_get: true,
+                get_attempts: 0,
+            }));
+            let now_rfc3339 = Timestamp::now().to_string();
+            let peer_lease = json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {
+                    "name": "cupeler-leader",
+                    "namespace": "cupeler-system",
+                    "resourceVersion": "42"
+                },
+                "spec": {
+                    "holderIdentity": "active-leader-pod",
+                    "leaseDurationSeconds": 15,
+                    "acquireTime": now_rfc3339,
+                    "renewTime": now_rfc3339,
+                    "leaseTransitions": 1
+                }
+            });
+
+            let svc = service_fn({
+                let shared = Arc::clone(&shared);
+                move |req: Request<Body>| {
+                    let shared = Arc::clone(&shared);
+                    let peer_lease = peer_lease.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if path.contains("/leases") {
+                            let fail = {
+                                let mut st = shared.lock().expect("lock");
+                                st.get_attempts += 1;
+                                st.fail_lease_get
+                            };
+                            if fail {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(Bytes::from(
+                                            json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "reason": "InternalError",
+                                                "message": "apiserver unavailable",
+                                                "code": 500
+                                            })
+                                            .to_string(),
+                                        )))
+                                        .expect("resp"),
+                                );
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(Bytes::from(peer_lease.to_string())))
+                                .expect("resp"));
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::from(Bytes::new()))
+                            .expect("resp"))
+                    }
+                }
+            });
+
+            let client = kube::Client::new(svc, "default");
+            let cfg = RuntimeConfig {
+                namespace: Some("default".into()),
+                leader_elect: true,
+                leader: LeaderConfig {
+                    lease_name: "cupeler-leader".into(),
+                    lease_namespace: "cupeler-system".into(),
+                    identity: "standby-pod".into(),
+                    lease_duration_secs: 15,
+                    renew_deadline_secs: 10,
+                    retry_period_secs: 1,
+                },
+                metrics_bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                concurrency: 1,
+                error_requeue_secs: 1,
+                ..RuntimeConfig::default()
+            };
+
+            let (addr_tx, addr_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(run_controller_inner(
+                cfg,
+                client,
+                RuntimePorts {
+                    cluster: InMemoryCluster::default(),
+                    sandboxes: InMemorySandboxBackend::default(),
+                },
+                async move {
+                    let _ = stop_rx.await;
+                },
+                Some(addr_tx),
+            ));
+
+            let addr = addr_rx.await.expect("http addr");
+
+            // Wait for at least one failing Lease GET.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if shared.lock().expect("lock").get_attempts >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("standby should poll lease");
+
+            // While Lease GET fails, standby /readyz MUST stay 503.
+            let ready_err = http_get(addr, "/readyz").await;
+            assert!(
+                ready_err.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "standby /readyz must stay 503 on Lease GET error, got: {ready_err}"
+            );
+
+            // Allow Lease GET to succeed (active peer holds Lease).
+            shared.lock().expect("lock").fail_lease_get = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = http_get(addr, "/readyz").await;
+                    if resp.starts_with("HTTP/1.1 200 OK\r\n") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("standby /readyz should flip to 200 once Lease GET succeeds");
+
+            let metrics = http_get(addr, "/metrics").await;
+            assert!(
+                metrics.contains("cupeler_leader_elected 0"),
+                "standby must report cupeler_leader_elected 0, got: {metrics}"
+            );
+            assert!(
+                metrics.contains("cupeler_ready 1"),
+                "healthy standby must report cupeler_ready 1, got: {metrics}"
+            );
+
+            // Injecting Lease GET failure flips standby /readyz back to 503.
+            shared.lock().expect("lock").fail_lease_get = true;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = http_get(addr, "/readyz").await;
+                    if resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("standby /readyz should flip back to 503 on Lease GET error");
 
             let _ = stop_tx.send(());
             assert!(task.await.expect("join").is_ok());

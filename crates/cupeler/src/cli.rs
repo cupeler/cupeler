@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use cupeler_controller::leader::{LeaderConfig, default_lease_identity};
-use cupeler_controller::logging::{LogFormat, LogLevel};
+use cupeler_controller::logging::{LogFilter, LogFormat, LogLevel};
 use cupeler_controller::runtime::RuntimeConfig;
 use cupeler_sandbox::kube_backend::EgressCanaryConfig;
 use cupeler_types::Cupel;
@@ -392,8 +392,10 @@ pub struct RunArgs {
     pub concurrency: u16,
     /// Structured log format (`json` or `text`).
     pub log_format: LogFormat,
-    /// Minimum structured log severity.
+    /// Minimum structured log severity (effective level for `cupeler*` targets).
     pub log_level: LogLevel,
+    /// Target-aware log filter derived from `RUST_LOG` or `--log-level`.
+    pub log_filter: LogFilter,
     /// Optional paired egress canary verification target.
     pub egress_canary: Option<EgressCanaryConfig>,
     /// Maximum retained observation frames per scope.
@@ -559,9 +561,10 @@ where
     let mut metrics_bind_addr: SocketAddr = "0.0.0.0:8080".parse().expect("valid default addr");
     let mut concurrency: u16 = 1;
     let mut log_format: LogFormat = LogFormat::Json;
-    let mut log_level: LogLevel = non_empty_env("RUST_LOG")
-        .map(|s| LogLevel::from_rust_log(&s))
-        .unwrap_or(LogLevel::Info);
+    let mut log_filter: LogFilter = non_empty_env("RUST_LOG")
+        .map(|s| LogFilter::from_rust_log(&s))
+        .unwrap_or_default();
+    let mut log_level: LogLevel = log_filter.cupeler_level.unwrap_or(log_filter.default_level);
     let mut egress_canary_host: Option<String> = None;
     let mut egress_canary_port: Option<u16> = None;
     let mut max_observation_frames: usize = 64;
@@ -641,7 +644,9 @@ where
             }
             "--log-level" => {
                 let raw = take_value(flag, inline, &mut iter)?;
-                log_level = raw.parse::<LogLevel>().map_err(CliError::Usage)?;
+                let parsed = raw.parse::<LogLevel>().map_err(CliError::Usage)?;
+                log_level = parsed;
+                log_filter = LogFilter::uniform(parsed);
             }
             "--egress-canary-host" => {
                 egress_canary_host = Some(take_value(flag, inline, &mut iter)?.to_string());
@@ -709,6 +714,7 @@ where
         concurrency,
         log_format,
         log_level,
+        log_filter,
         egress_canary,
         max_observation_frames,
         max_observation_scopes,
@@ -734,7 +740,9 @@ where
     match items.as_slice() {
         [] => Ok(Command::Help),
         [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => Ok(Command::Help),
-        [cmd, sub] if cmd == "run" && (sub == "--help" || sub == "-h") => Ok(Command::Help),
+        [cmd, rest @ ..] if cmd == "run" && rest.iter().any(|a| a == "--help" || a == "-h") => {
+            Ok(Command::Help)
+        }
         [cmd, rest @ ..] if cmd == "run" => {
             parse_run_args(rest, env).map(|args| Command::Run(Box::new(args)))
         }
@@ -1305,6 +1313,14 @@ status:
             parse_args_with_env(["run", "--help"], no_env),
             Ok(Command::Help)
         );
+        assert_eq!(
+            parse_args_with_env(["run", "--namespace", "team-a", "--help"], no_env),
+            Ok(Command::Help)
+        );
+        assert_eq!(
+            parse_args_with_env(["run", "--concurrency", "2", "-h"], no_env),
+            Ok(Command::Help)
+        );
 
         let cmd = parse_args_with_env(["run"], no_env).expect("default run");
         let Command::Run(args) = cmd else {
@@ -1326,6 +1342,7 @@ status:
         assert_eq!(args.concurrency, 1);
         assert_eq!(args.log_format, LogFormat::Json);
         assert_eq!(args.log_level, LogLevel::Info);
+        assert_eq!(args.log_filter, LogFilter::uniform(LogLevel::Info));
         assert_eq!(args.egress_canary, None);
         assert_eq!(args.max_observation_frames, 64);
         assert_eq!(args.max_observation_scopes, 256);
@@ -1358,6 +1375,25 @@ status:
         assert!(!args.leader_elect);
         assert_eq!(args.lease_identity, "cupeler-0");
         assert_eq!(args.log_level, LogLevel::Debug);
+        assert_eq!(
+            args.log_filter,
+            LogFilter {
+                default_level: LogLevel::Warn,
+                cupeler_level: Some(LogLevel::Debug),
+            }
+        );
+
+        // Explicit --log-level overrides RUST_LOG uniformly
+        let cmd = parse_args_with_env(["run", "--log-level", "error"], |key| match key {
+            "RUST_LOG" => Some("warn,cupeler=debug".into()),
+            _ => None,
+        })
+        .expect("override log-level");
+        let Command::Run(args) = cmd else {
+            panic!("expected Command::Run");
+        };
+        assert_eq!(args.log_level, LogLevel::Error);
+        assert_eq!(args.log_filter, LogFilter::uniform(LogLevel::Error));
 
         // HOSTNAME fallback when POD_NAME unset
         let cmd = parse_args_with_env(["run"], |key| match key {

@@ -141,6 +141,7 @@ pub struct LeaseElector {
     api: Api<Lease>,
     clock: TimestampClockFn,
     leader_tx: watch::Sender<bool>,
+    lease_healthy_tx: watch::Sender<bool>,
     renew_deadline: Duration,
     retry_period: Duration,
     renew_deadline_at: Option<tokio::time::Instant>,
@@ -162,11 +163,13 @@ impl LeaseElector {
         let retry_period = Duration::from_secs(config.retry_period_secs.max(1));
         let api = Api::namespaced(client, &config.lease_namespace);
         let (leader_tx, _rx) = watch::channel(false);
+        let (lease_healthy_tx, _health_rx) = watch::channel(false);
         Self {
             config,
             api,
             clock,
             leader_tx,
+            lease_healthy_tx,
             renew_deadline,
             retry_period,
             renew_deadline_at: None,
@@ -195,10 +198,28 @@ impl LeaseElector {
         self.leader_tx.subscribe()
     }
 
+    /// Subscribes to `Lease` API polling health (`true` after a successful
+    /// apiserver `Lease` poll, `false` on error, timeout, or shutdown).
+    #[must_use]
+    pub fn subscribe_lease_healthy(&self) -> watch::Receiver<bool> {
+        self.lease_healthy_tx.subscribe()
+    }
+
     /// Returns whether this elector currently holds the lease.
     #[must_use]
     pub fn is_leader(&self) -> bool {
         self.currently_leader
+    }
+
+    fn set_lease_healthy(&self, healthy: bool) {
+        self.lease_healthy_tx.send_if_modified(|cur| {
+            if *cur == healthy {
+                false
+            } else {
+                *cur = healthy;
+                true
+            }
+        });
     }
 
     fn set_leader(&mut self, leader: bool) {
@@ -378,6 +399,7 @@ impl LeaseElector {
         let io_deadline = if was_leader {
             let deadline = self.renew_deadline_at.unwrap_or(attempt_start);
             if attempt_start >= deadline {
+                self.set_lease_healthy(false);
                 self.drop_leadership(true);
                 return false;
             }
@@ -404,6 +426,7 @@ impl LeaseElector {
 
         let completed_at = tokio::time::Instant::now();
         let Ok(outcome) = io_res else {
+            self.set_lease_healthy(false);
             if was_leader {
                 tracing::warn!(lease = %self.config.lease_name, "leader lease renewal timed out at renew deadline");
                 self.drop_leadership(true);
@@ -416,6 +439,7 @@ impl LeaseElector {
         // Enforce absolute monotonic deadline even on a late Ok(_) response.
         if was_leader && completed_at >= io_deadline {
             tracing::warn!(lease = %self.config.lease_name, "leader lease renewal completed past renew deadline; stepping down");
+            self.set_lease_healthy(false);
             self.drop_leadership(true);
             return false;
         }
@@ -423,31 +447,37 @@ impl LeaseElector {
             && completed_at.saturating_duration_since(attempt_start) >= self.renew_deadline
         {
             tracing::debug!(lease = %self.config.lease_name, "rejecting stale standby acquire completed past renew deadline");
+            self.set_lease_healthy(false);
             self.observed = None;
             return false;
         }
 
         match outcome {
             StepOutcome::AcquiredOrRenewed => {
+                self.set_lease_healthy(true);
                 self.renew_deadline_at = Some(attempt_start + self.renew_deadline);
                 self.observed = None;
                 self.set_leader(true);
             }
             StepOutcome::ConflictOrReleased => {
+                self.set_lease_healthy(true);
                 self.drop_leadership(true);
             }
             StepOutcome::EmptyHolder => {
+                self.set_lease_healthy(true);
                 self.drop_leadership(true);
             }
             StepOutcome::PeerObserved {
                 record,
                 observed_at,
             } => {
+                self.set_lease_healthy(true);
                 self.observed = Some((record, observed_at));
                 self.renew_deadline_at = None;
                 self.set_leader(false);
             }
             StepOutcome::TransientError => {
+                self.set_lease_healthy(false);
                 if !was_leader {
                     self.renew_deadline_at = None;
                 }
@@ -466,24 +496,34 @@ impl LeaseElector {
         if !had_leader {
             return;
         }
-        let Ok(Some(mut lease)) = self.api.get_opt(&self.config.lease_name).await else {
-            return;
-        };
-        let spec = lease.spec.clone().unwrap_or_default();
-        if spec.holder_identity.as_deref() != Some(self.config.identity.as_str()) {
-            return;
-        }
-        lease.spec = Some(LeaseSpec {
-            holder_identity: None,
-            renew_time: None,
-            ..spec
-        });
-        if let Err(err) = self
-            .api
-            .replace(&self.config.lease_name, &PostParams::default(), &lease)
-            .await
-        {
-            tracing::warn!(error = %err, lease = %self.config.lease_name, "best-effort leader lease release failed");
+        let release_timeout = Duration::from_secs(self.config.retry_period_secs.clamp(1, 5));
+        let api = self.api.clone();
+        let lease_name = self.config.lease_name.clone();
+        let identity = self.config.identity.clone();
+        let res = tokio::time::timeout(release_timeout, async move {
+            let Ok(Some(mut lease)) = api.get_opt(&lease_name).await else {
+                return;
+            };
+            let spec = lease.spec.clone().unwrap_or_default();
+            if spec.holder_identity.as_deref() != Some(identity.as_str()) {
+                return;
+            }
+            lease.spec = Some(LeaseSpec {
+                holder_identity: None,
+                renew_time: None,
+                ..spec
+            });
+            if let Err(err) = api.replace(&lease_name, &PostParams::default(), &lease).await {
+                tracing::warn!(error = %err, lease = %lease_name, "best-effort leader lease release failed");
+            }
+        })
+        .await;
+        if res.is_err() {
+            tracing::warn!(
+                lease = %self.config.lease_name,
+                timeout_secs = release_timeout.as_secs(),
+                "best-effort leader lease release timed out"
+            );
         }
     }
 
@@ -523,6 +563,7 @@ impl LeaseElector {
             }
         }
         self.release().await;
+        self.set_lease_healthy(false);
     }
 }
 
@@ -978,6 +1019,112 @@ mod tests {
 
             let _ = stop_tx.send(true);
             task.await.expect("join");
+        });
+    }
+
+    #[test]
+    fn release_times_out_on_hung_apiserver_and_clears_leadership() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(3_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+
+            let mut elector = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-hung"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            let mut leader_rx = elector.subscribe();
+
+            assert!(elector.step().await);
+            assert!(elector.is_leader());
+            assert!(*leader_rx.borrow_and_update());
+
+            // Simulate a hung apiserver on release()'s GET call.
+            state.lock().expect("lock").get_delay = Some(Duration::from_secs(30));
+            let t0 = tokio::time::Instant::now();
+            elector.release().await;
+            let elapsed = t0.elapsed();
+
+            assert!(!elector.is_leader());
+            assert!(!*leader_rx.borrow_and_update());
+            // retry_period_secs == 1 -> timeout clamped to 1s.
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "release() should time out promptly, took {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn lease_healthy_tracks_polls_errors_and_shutdown() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(4_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+            let mut leader = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("leader"),
+                Arc::clone(&clock),
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            assert!(leader.step().await);
+
+            let standby = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("standby"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            let mut healthy_rx = standby.subscribe_lease_healthy();
+            assert!(!*healthy_rx.borrow());
+
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(standby.run(stop_rx));
+
+            // Standby observes peer lease -> lease_healthy becomes true.
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while !*healthy_rx.borrow_and_update() {
+                    healthy_rx.changed().await.expect("rx");
+                }
+            })
+            .await
+            .expect("standby lease_healthy should flip true after PeerObserved");
+
+            // Transient API error -> lease_healthy becomes false.
+            state.lock().expect("lock").inject_error =
+                Some((StatusCode::INTERNAL_SERVER_ERROR, "boom"));
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while *healthy_rx.borrow_and_update() {
+                    healthy_rx.changed().await.expect("rx");
+                }
+            })
+            .await
+            .expect("lease_healthy should flip false on transient error");
+
+            // Next successful poll recovers lease_healthy -> true.
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while !*healthy_rx.borrow_and_update() {
+                    healthy_rx.changed().await.expect("rx");
+                }
+            })
+            .await
+            .expect("lease_healthy should recover on next successful poll");
+
+            // Shutdown clears lease_healthy -> false.
+            let _ = stop_tx.send(true);
+            task.await.expect("join");
+            assert!(!*healthy_rx.borrow_and_update());
         });
     }
 }

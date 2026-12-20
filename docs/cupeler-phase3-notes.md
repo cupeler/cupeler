@@ -22,9 +22,10 @@ Phase 3 therefore uses only cached, minimal dependencies:
 ## Module Architecture
 
 1. **`crates/cupeler-controller/src/logging.rs`**
-   - `LogFormat::{Json, Text}` and `LogLevel::{Error, Warn, Info, Debug, Trace}` with `FromStr`, `Display`, and `LogLevel::from_rust_log`.
-   - `StructuredSubscriber<W>` implementing `tracing::Subscriber` with ISO-8601 timestamps via `k8s_openapi::jiff::Timestamp::now()`, JSON string escaping, compact text output, field visitor (`i64`, `u64`, `bool`, `str`, `debug`), and injectable writer for deterministic tests.
-   - `init_logging(format, level)` installs the global default subscriber writing to `stderr`.
+   - `LogFormat::{Json, Text}` and `LogLevel::{Error, Warn, Info, Debug, Trace}` with `FromStr`, `Display`, and backwards-compatible `LogLevel::from_rust_log`.
+   - `LogFilter { default_level, cupeler_level }` parsed via `LogFilter::from_rust_log` matches `cupeler`, `cupeler::*`, and sibling `cupeler_*` workspace crates (`cupeler_controller`, `cupeler_sandbox`, `cupeler_core`, `cupeler_types`) while keeping external dependency targets (`hyper`, `rustls`, `kube_client`) at `default_level` and ignoring unrelated crate targets (`kube=debug`) without elevating global or `cupeler` severity.
+   - `StructuredSubscriber<W>` implementing `tracing::Subscriber` with target-aware `LogFilter` (`new` for uniform level, `with_filter` for `LogFilter`), ISO-8601 timestamps via `k8s_openapi::jiff::Timestamp::now()`, JSON string escaping, compact text output, field visitor (`i64`, `u64`, `bool`, `str`, `debug`), and injectable writer for deterministic tests.
+   - `init_logging(format, level)` and `init_logging_with_filter(format, filter)` install the global default subscriber writing to `stderr`.
 
 2. **`crates/cupeler-controller/src/http_server.rs`**
    - `RuntimeMetrics` exposes lock-free atomic counters/gauges (`reconciles_total`, `reconcile_errors_total`, `outcome_await_change_total`, `outcome_requeue_immediate_total`, `outcome_requeue_after_total`, `last_reconcile_duration_ms`, `last_lock_wait_ms`, `live`, `ready`, `leader_elected`) and `render_prometheus()` (including `cupeler_last_lock_wait_ms` measured separately from reconcile execution duration).
@@ -32,7 +33,7 @@ Phase 3 therefore uses only cached, minimal dependencies:
      - `/healthz`: `200 ok` when `live`, else `503`
      - `/readyz`: `200 ready` when `ready`, else `503`
      - `/metrics`: `200` `text/plain; version=0.0.4; charset=utf-8`
-     - Other paths -> `404`, non-`GET`/`HEAD` -> `405` (`Allow: GET, HEAD`), malformed request line -> `400`.
+     - Other paths -> `404`, non-`GET`/`HEAD` -> `405` (`Allow: GET, HEAD`), malformed request line (not exactly 3 tokens or version not `HTTP/1.1`/`HTTP/1.0`) -> `400`.
    - Calls `stream.shutdown().await` after flushing and performs a bounded drain on `431` rejections so clients reliably receive the HTTP response instead of TCP `RST`.
 
 3. **`crates/cupeler-controller/src/leader.rs`**
@@ -43,20 +44,24 @@ Phase 3 therefore uses only cached, minimal dependencies:
      - **Local monotonic observation timer:** peer-held leases are tracked via `ObservedLeaseRecord` (`holder`, `acquire_time`, `renew_time`, `lease_duration_secs`, `lease_transitions`) paired with a local `tokio::time::Instant`. Wall-clock timestamps are only stamped on our own writes and are never compared against a peer's timestamps across replicas. An explicit empty `holderIdentity` (`""`) is immediately acquirable without waiting.
      - **Absolute monotonic renewal deadline:** `renew_deadline_at: Option<tokio::time::Instant>` is set to `attempt_start + renew_deadline` on successful acquire/renew. If `attempt_start >= deadline`, `step()` drops leadership locally without issuing network I/O. The full `GET` + `PUT`/`POST` I/O sequence is wrapped in `tokio::time::timeout_at`, stepping down on timeout or late `Ok(_)` completion past `deadline` (and rejecting stale standby acquires completing past `renew_deadline`). `run()` bounds its sleep to `min(now + retry_period, renew_deadline_at)`.
      - Immediate step-down on `409`/`404` during renewal; fail-closed step-down if transient errors persist past `renew_deadline_at`.
-     - Best-effort shutdown release clearing `holderIdentity` and `renewTime` via RV CAS so standbys take over immediately without resetting `leaseTransitions`.
-     - Broadcasts leadership transitions on `tokio::sync::watch::Receiver<bool>`; supports injectable `TimestampClockFn` for deterministic tests.
+     - **Bounded shutdown release:** best-effort release clearing `holderIdentity` and `renewTime` via RV CAS is wrapped in `tokio::time::timeout(retry_period_secs.clamp(1, 5))` so standbys take over immediately without resetting `leaseTransitions` and a hung apiserver never stalls shutdown.
+     - Broadcasts leadership transitions on `subscribe()` and `Lease` API polling health on `subscribe_lease_healthy()` (`true` after a successful poll, `false` on error, timeout, late deadline completion, or shutdown); supports injectable `TimestampClockFn` for deterministic tests.
 
 4. **`crates/cupeler-controller/src/runtime.rs`**
-   - `RuntimeConfig` with `Default` (`concurrency: 1`) and `validate()` covering watch scope, controller namespace, leader election, HTTP bind address, concurrency, optional paired egress canary, observation buffer bounds, error requeue backoff, and logging options.
+   - `RuntimeConfig` with `Default` (`concurrency: 1`) and `validate()` covering non-empty/non-whitespace `namespace` (when `Some`, trimmed before `Api::namespaced`), controller namespace, leader election, HTTP bind address, concurrency, optional paired egress canary, observation buffer bounds, error requeue backoff, and logging options.
    - **Revocable `LeadershipEpoch`:** each leader epoch creates a fresh `LeadershipEpoch` (`Arc<AtomicBool>`); non-leader-elect mode keeps one active epoch for the process lifetime. On leadership loss (never during graceful shutdown while still holding the lease), `epoch.revoke()` is called immediately. Reconciles check `epoch.is_active()` before acquiring `ports.lock_owned().await`, right after acquiring the lock, inside `tokio::task::spawn_blocking`, and on every `EpochGuardedClusterPort` (`PortError::Conflict("leadership lost")`) and `EpochGuardedSandboxBackend` (`SandboxError::Api("leadership lost")`) call.
    - `RuntimePorts<C, S>` wrapped in `Arc<tokio::sync::Mutex<_>>`; lock wait duration is recorded separately in `cupeler_last_lock_wait_ms` before running synchronous `reconcile_cupel` inside `tokio::task::spawn_blocking`.
    - `map_outcome_to_action` maps `AwaitChange` -> `Action::await_change()`, `RequeueImmediate` -> `Action::requeue(Duration::ZERO)`, and `RequeueAfterSecs(n)` -> `Action::requeue(Duration::from_secs(n.max(1)))`.
-   - **`InitDone`-gated `/readyz` and supervised epochs:** `run_controller_epoch` uses `Controller::new(...).store()` + `Store::wait_until_ready()` (resolving strictly on `watcher::Event::InitDone`, including empty `items: []` lists, without enabling the unstable `unstable-runtime-stream-control` feature required by `Controller::for_stream`) and only flips `ready` to `true` while `epoch.is_active()`. Both leader-elected and non-leader-elected loops race the epoch `JoinHandle` via `futures::future::select` alongside shutdown (and `leader_rx` when leader-elected), immediately clearing `ready` and logging at `error!` on unexpected exit.
+   - **`InitDone`-gated leader `/readyz` & health-gated standby `/readyz`:**
+     - **Standby (`leader_elect == true`, `is_leader == false`):** `/readyz` starts `503` and flips to `200 OK` once `LeaseElector` completes a successful apiserver `Lease` poll (`lease_healthy == true`), with `cupeler_leader_elected == 0`; flips back to `503` on poll error/timeout/shutdown.
+     - **Leader (`leader_elect == true`, `is_leader == true`):** `/readyz` resets to `503` on acquisition and only flips to `200` after `Store::wait_until_ready()` resolves on `watcher::Event::InitDone` (including empty `items: []` lists) while `epoch.is_active()`, with `cupeler_leader_elected == 1`.
+     - **Non-leader-elected (`leader_elect == false`):** `/readyz` stays `503` until `Store::wait_until_ready()` succeeds.
+     - Both loops race the epoch `JoinHandle` via `futures::future::select` alongside shutdown (and `leader_rx`/`lease_healthy_rx` when leader-elected), immediately clearing `ready` on unexpected exit or shutdown.
    - `run_controller` constructs live `KubeClusterPort` and `KubeSandboxBackend` and delegates to `run_controller_with_ports`.
 
 5. **`crates/cupeler/src/cli.rs` & `crates/cupeler/src/main.rs`**
-   - Added `Command::Run(Box<RunArgs>)` (`Box` satisfies `clippy::large_enum_variant`), `parse_args_with_env` for env-isolated testing, and updated `HELP_TEXT`.
-   - Sync `fn main()` builds a multi-thread Tokio runtime, initializes structured logging, creates `kube::Client::try_default().await`, wires `ctrl_c()` + Unix `SIGTERM` via `futures::future::select`, invokes `run_controller`, and exits `0` on clean shutdown, `1` on runtime error, or `2` on CLI error.
+   - Added `Command::Run(Box<RunArgs>)` (`Box` satisfies `clippy::large_enum_variant`), `parse_args_with_env` for env-isolated testing, `--help`/`-h` recognized anywhere in `cupeler run` arguments, `RunArgs.log_filter` preserving separate `RUST_LOG` target overrides (with explicit `--log-level` overriding uniformly), and updated `HELP_TEXT`.
+   - Sync `fn main()` builds a multi-thread Tokio runtime, initializes structured logging via `init_logging_with_filter`, creates `kube::Client::try_default().await`, wires `ctrl_c()` + Unix `SIGTERM` via `futures::future::select`, invokes `run_controller`, and exits `0` on clean shutdown, `1` on runtime error, or `2` on CLI error.
 
 ## `cupeler run` CLI Flag Contract
 
@@ -89,20 +94,20 @@ All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warni
 
 - `cargo fmt --all -- --check`: passed
 - `cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings`: passed
-- `cargo test --offline --workspace --all-targets --all-features --locked`: **264 passed, 0 failed**
+- `cargo test --offline --workspace --all-targets --all-features --locked`: **268 passed, 0 failed**
   - `cupeler` (lib): 9 passed (`bin`: 0)
-  - `cupeler-controller`: 139 passed (126 unit + 13 ESR model tests)
+  - `cupeler-controller`: 143 passed (130 unit + 13 ESR model tests)
   - `cupeler-core`: 72 passed
   - `cupeler-sandbox`: 36 passed
   - `cupeler-types`: 8 passed
 - `cargo test --offline --workspace --doc --all-features --locked`: 0 passed, 0 failed
 - `RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features --locked`: passed
-- `cargo coverage --offline --locked`: **92.47% line coverage** (28,250 lines, 2,127 missed; gate `>= 85%`), 92.31% region coverage, 88.75% function coverage
-  - `cupeler-controller/src/http_server.rs`: 97.09% lines
-  - `cupeler-controller/src/leader.rs`: 93.27% lines (100.00% functions)
-  - `cupeler-controller/src/logging.rs`: 87.79% lines
-  - `cupeler-controller/src/runtime.rs`: 74.24% lines
-  - `cupeler/src/cli.rs`: 95.39% lines
+- `cargo coverage --offline --locked`: **92.50% line coverage** (28,665 lines, 2,150 missed; gate `>= 85%`), 92.35% region coverage, 88.89% function coverage
+  - `cupeler-controller/src/http_server.rs`: 97.18% lines
+  - `cupeler-controller/src/leader.rs`: 93.64% lines (100.00% functions)
+  - `cupeler-controller/src/logging.rs`: 89.12% lines
+  - `cupeler-controller/src/runtime.rs`: 76.09% lines
+  - `cupeler/src/cli.rs`: 95.42% lines
 
 ## Next Phase
 

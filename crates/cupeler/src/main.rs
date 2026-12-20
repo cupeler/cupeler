@@ -1,7 +1,7 @@
 use std::io::Write as _;
 
 use cupeler::cli::{CliError, Command, execute, parse_args};
-use cupeler_controller::logging::init_logging;
+use cupeler_controller::logging::init_logging_with_filter;
 use cupeler_controller::runtime::run_controller;
 use futures::future;
 use futures::pin_mut;
@@ -33,8 +33,9 @@ async fn shutdown_signal() {
 }
 
 fn run_live_controller(args: cupeler::cli::RunArgs) -> i32 {
+    let log_filter = args.log_filter;
     let config = args.to_runtime_config();
-    if let Err(err) = init_logging(config.log_format, config.log_level) {
+    if let Err(err) = init_logging_with_filter(config.log_format, log_filter) {
         let _ = writeln!(std::io::stderr(), "failed to initialize logging: {err}");
         return 1;
     }

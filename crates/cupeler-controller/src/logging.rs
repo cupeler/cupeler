@@ -90,38 +90,13 @@ impl LogLevel {
     /// Parses a `RUST_LOG`-style directive string (e.g. `"debug"`,
     /// `"warn,cupeler=debug"`, or `"cupeler_controller=trace"`), falling back
     /// to [`LogLevel::Info`] when empty or unparseable.
+    ///
+    /// Prefer [`LogFilter::from_rust_log`] when filtering external dependency
+    /// targets separately from `cupeler*` workspace crates.
     #[must_use]
     pub fn from_rust_log(spec: &str) -> Self {
-        let mut fallback: Option<Self> = None;
-        let mut crate_match: Option<Self> = None;
-        for part in spec.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((target, lvl)) = trimmed.split_once('=') {
-                if let Ok(parsed) = lvl.parse::<Self>() {
-                    let target_norm = target.trim().to_ascii_lowercase();
-                    if target_norm == "cupeler"
-                        || target_norm == "cupeler_controller"
-                        || target_norm.starts_with("cupeler::")
-                        || target_norm.starts_with("cupeler_controller::")
-                    {
-                        crate_match = Some(parsed);
-                    } else if target_norm == "error"
-                        || target_norm == "warn"
-                        || target_norm == "info"
-                        || target_norm == "debug"
-                        || target_norm == "trace"
-                    {
-                        fallback = Some(parsed);
-                    }
-                }
-            } else if let Ok(parsed) = trimmed.parse::<Self>() {
-                fallback = Some(parsed);
-            }
-        }
-        crate_match.or(fallback).unwrap_or(Self::Info)
+        let filter = LogFilter::from_rust_log(spec);
+        filter.cupeler_level.unwrap_or(filter.default_level)
     }
 
     const fn as_str(self) -> &'static str {
@@ -154,6 +129,93 @@ impl FromStr for LogLevel {
             other => Err(format!(
                 "invalid log level `{other}` (expected `error`, `warn`, `info`, `debug`, or `trace`)"
             )),
+        }
+    }
+}
+
+fn is_cupeler_target(target: &str) -> bool {
+    target == "cupeler" || target.starts_with("cupeler::") || target.starts_with("cupeler_")
+}
+
+/// Target-aware log filter tracking separate default (external dependency) and
+/// `cupeler*` workspace crate severities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogFilter {
+    /// Minimum severity for external dependency targets (e.g. `hyper`,
+    /// `rustls`, `kube_client`) and fallback when `cupeler_level` is `None`.
+    pub default_level: LogLevel,
+    /// Optional override for `cupeler`, `cupeler::*`, and `cupeler_*` targets.
+    pub cupeler_level: Option<LogLevel>,
+}
+
+impl Default for LogFilter {
+    fn default() -> Self {
+        Self::uniform(LogLevel::Info)
+    }
+}
+
+impl LogFilter {
+    /// Creates a uniform filter applying `level` to all targets.
+    #[must_use]
+    pub const fn uniform(level: LogLevel) -> Self {
+        Self {
+            default_level: level,
+            cupeler_level: None,
+        }
+    }
+
+    /// Returns the effective minimum severity for `target`.
+    #[must_use]
+    pub fn level_for_target(self, target: &str) -> LogLevel {
+        if is_cupeler_target(target) {
+            self.cupeler_level.unwrap_or(self.default_level)
+        } else {
+            self.default_level
+        }
+    }
+
+    /// Returns `true` if an event for `target` at `level` should be emitted.
+    #[must_use]
+    pub fn allows(self, target: &str, level: &Level) -> bool {
+        self.level_for_target(target).allows(level)
+    }
+
+    /// Parses a `RUST_LOG`-style directive string into
+    /// `(default_level, cupeler_level)`.
+    ///
+    /// Recognizes bare global levels, `cupeler`, `cupeler::*`, and `cupeler_*`
+    /// workspace crate targets (`cupeler_controller`, `cupeler_sandbox`,
+    /// `cupeler_core`, `cupeler_types`), and ignores unrelated crate targets
+    /// (e.g. `kube=debug`, `hyper=trace`) without elevating global or `cupeler`
+    /// severity.
+    #[must_use]
+    pub fn from_rust_log(spec: &str) -> Self {
+        let mut default_level: Option<LogLevel> = None;
+        let mut cupeler_level: Option<LogLevel> = None;
+        for part in spec.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((target, lvl)) = trimmed.split_once('=') {
+                if let Ok(parsed) = lvl.parse::<LogLevel>() {
+                    let target_norm = target.trim().to_ascii_lowercase();
+                    if is_cupeler_target(&target_norm) {
+                        cupeler_level = Some(parsed);
+                    } else if matches!(
+                        target_norm.as_str(),
+                        "error" | "warn" | "info" | "debug" | "trace"
+                    ) {
+                        default_level = Some(parsed);
+                    }
+                }
+            } else if let Ok(parsed) = trimmed.parse::<LogLevel>() {
+                default_level = Some(parsed);
+            }
+        }
+        Self {
+            default_level: default_level.unwrap_or(LogLevel::Info),
+            cupeler_level,
         }
     }
 }
@@ -316,18 +378,24 @@ fn format_event(
 /// thread-safe [`Write`] sink.
 pub struct StructuredSubscriber<W> {
     format: LogFormat,
-    level: LogLevel,
+    filter: LogFilter,
     writer: Arc<Mutex<W>>,
     next_span_id: AtomicU64,
 }
 
 impl<W> StructuredSubscriber<W> {
-    /// Creates a new subscriber writing to `writer` at `format` and `level`.
+    /// Creates a new subscriber writing to `writer` at `format` and uniform `level`.
     #[must_use]
     pub fn new(format: LogFormat, level: LogLevel, writer: Arc<Mutex<W>>) -> Self {
+        Self::with_filter(format, LogFilter::uniform(level), writer)
+    }
+
+    /// Creates a new subscriber writing to `writer` with target-aware `filter`.
+    #[must_use]
+    pub fn with_filter(format: LogFormat, filter: LogFilter, writer: Arc<Mutex<W>>) -> Self {
         Self {
             format,
-            level,
+            filter,
             writer,
             next_span_id: AtomicU64::new(1),
         }
@@ -336,7 +404,7 @@ impl<W> StructuredSubscriber<W> {
 
 impl<W: Write + Send + 'static> Subscriber for StructuredSubscriber<W> {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.level.allows(metadata.level())
+        self.filter.allows(metadata.target(), metadata.level())
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -373,12 +441,23 @@ impl<W: Write + Send + 'static> Subscriber for StructuredSubscriber<W> {
     fn exit(&self, _span: &Id) {}
 }
 
-/// Installs a global [`StructuredSubscriber`] writing to `stderr`.
+/// Installs a global [`StructuredSubscriber`] writing to `stderr` with a
+/// uniform `level`.
 pub fn init_logging(
     format: LogFormat,
     level: LogLevel,
 ) -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
-    let subscriber = StructuredSubscriber::new(format, level, Arc::new(Mutex::new(io::stderr())));
+    init_logging_with_filter(format, LogFilter::uniform(level))
+}
+
+/// Installs a global [`StructuredSubscriber`] writing to `stderr` using a
+/// target-aware [`LogFilter`].
+pub fn init_logging_with_filter(
+    format: LogFormat,
+    filter: LogFilter,
+) -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
+    let subscriber =
+        StructuredSubscriber::with_filter(format, filter, Arc::new(Mutex::new(io::stderr())));
     tracing::subscriber::set_global_default(subscriber)
 }
 
@@ -431,6 +510,84 @@ mod tests {
         );
         assert_eq!(LogLevel::from_rust_log(""), LogLevel::Info);
         assert_eq!(LogLevel::from_rust_log("hyper=debug"), LogLevel::Info);
+
+        assert_eq!(
+            LogFilter::from_rust_log("warn,cupeler=debug"),
+            LogFilter {
+                default_level: LogLevel::Warn,
+                cupeler_level: Some(LogLevel::Debug),
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("error,cupeler_sandbox=debug"),
+            LogFilter {
+                default_level: LogLevel::Error,
+                cupeler_level: Some(LogLevel::Debug),
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("warn,kube=debug"),
+            LogFilter {
+                default_level: LogLevel::Warn,
+                cupeler_level: None,
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("error,cupeler_core=trace"),
+            LogFilter {
+                default_level: LogLevel::Error,
+                cupeler_level: Some(LogLevel::Trace),
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("error,cupeler_types=info"),
+            LogFilter {
+                default_level: LogLevel::Error,
+                cupeler_level: Some(LogLevel::Info),
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("error,cupeler::cli=debug"),
+            LogFilter {
+                default_level: LogLevel::Error,
+                cupeler_level: Some(LogLevel::Debug),
+            }
+        );
+        assert_eq!(
+            LogFilter::default(),
+            LogFilter {
+                default_level: LogLevel::Info,
+                cupeler_level: None,
+            }
+        );
+    }
+
+    #[test]
+    fn subscriber_filters_external_vs_cupeler_targets() {
+        let buf = SharedBuf::default();
+        let filter = LogFilter::from_rust_log("warn,cupeler=debug");
+        let sub = StructuredSubscriber::with_filter(
+            LogFormat::Json,
+            filter,
+            Arc::new(Mutex::new(buf.clone())),
+        );
+
+        tracing::subscriber::with_default(sub, || {
+            tracing::debug!(target: "hyper::proto", "hidden external debug");
+            tracing::warn!(target: "hyper::proto", "visible external warn");
+            tracing::debug!(target: "cupeler_controller::runtime", "visible cupeler debug");
+            tracing::debug!(target: "cupeler_sandbox::kube_backend", "visible sandbox debug");
+            tracing::trace!(target: "cupeler_controller::runtime", "hidden cupeler trace");
+        });
+
+        let output = buf.contents();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 lines, got: {output}");
+        assert!(output.contains("visible external warn"));
+        assert!(output.contains("visible cupeler debug"));
+        assert!(output.contains("visible sandbox debug"));
+        assert!(!output.contains("hidden external debug"));
+        assert!(!output.contains("hidden cupeler trace"));
     }
 
     #[test]
