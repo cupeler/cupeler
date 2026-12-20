@@ -34,7 +34,6 @@ use tokio::sync::{Mutex, oneshot, watch};
 use crate::http_server::{RuntimeMetrics, spawn_http_server};
 use crate::kube_port::{KubeClusterPort, KubeClusterPortConfig};
 use crate::leader::{LeaderConfig, LeaseElector};
-use crate::logging::{LogFormat, LogLevel};
 use crate::port::{
     ClusterPort, ObjectPreconditions, PortError, ScrubTargetGuard, TargetExpectedRevision,
     TargetWorkloadStatus,
@@ -64,10 +63,6 @@ pub struct RuntimeConfig {
     pub max_observation_scopes: usize,
     /// Requeue backoff after a reconciliation error (seconds, `>= 1`).
     pub error_requeue_secs: u64,
-    /// Structured log output format.
-    pub log_format: LogFormat,
-    /// Minimum structured log severity.
-    pub log_level: LogLevel,
 }
 
 impl Default for RuntimeConfig {
@@ -84,8 +79,6 @@ impl Default for RuntimeConfig {
             max_observation_frames: port_defaults.max_observation_frames,
             max_observation_scopes: port_defaults.max_observation_scopes,
             error_requeue_secs: 15,
-            log_format: LogFormat::Json,
-            log_level: LogLevel::Info,
         }
     }
 }
@@ -142,7 +135,8 @@ impl RuntimeConfig {
     }
 }
 
-/// Errors returned by [`run_controller`] and [`run_controller_with_ports`].
+/// Errors returned by [`run_controller`], [`run_controller_with_ports`], and
+/// [`run_controller_with_ports_and_bound_addr`].
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     /// Invalid runtime configuration.
@@ -708,6 +702,33 @@ where
     }
 }
 
+async fn wait_and_mark_ready(
+    store: kube::runtime::reflector::Store<Cupel>,
+    metrics: Arc<RuntimeMetrics>,
+    epoch: LeadershipEpoch,
+    stop_rx: watch::Receiver<bool>,
+) {
+    if *stop_rx.borrow() || !epoch.is_active() {
+        return;
+    }
+    let ready_fut = store.wait_until_ready();
+    let stop_fut = wait_for_true(stop_rx.clone());
+    pin_mut!(ready_fut, stop_fut);
+    match future::select(ready_fut, stop_fut).await {
+        Either::Left((Ok(()), _)) => {
+            if !*stop_rx.borrow() && epoch.is_active() {
+                metrics.set_ready(true);
+                if *stop_rx.borrow() || !epoch.is_active() {
+                    metrics.set_ready(false);
+                } else {
+                    tracing::info!("initial Cupel store sync complete; controller ready");
+                }
+            }
+        }
+        Either::Left((Err(_), _)) | Either::Right(_) => {}
+    }
+}
+
 async fn run_controller_epoch<C, S>(
     client: kube::Client,
     namespace: Option<String>,
@@ -728,6 +749,7 @@ async fn run_controller_epoch<C, S>(
     // without requiring the unstable `unstable-runtime-stream-control` feature.
     // `store.wait_until_ready()` resolves strictly on `watcher::Event::InitDone`
     // (including empty `items: []` lists).
+    let ready_stop_rx = stop_rx.clone();
     let controller = Controller::new(cupel_api, watcher::Config::default())
         .with_config(rt_config)
         .graceful_shutdown_on(wait_for_true(stop_rx));
@@ -735,16 +757,12 @@ async fn run_controller_epoch<C, S>(
 
     let ready_metrics = Arc::clone(&ctx.metrics);
     let ready_epoch = ctx.epoch.clone();
-    let ready_task = tokio::spawn(async move {
-        if store.wait_until_ready().await.is_ok() && ready_epoch.is_active() {
-            ready_metrics.set_ready(true);
-            if !ready_epoch.is_active() {
-                ready_metrics.set_ready(false);
-            } else {
-                tracing::info!("initial Cupel store sync complete; controller ready");
-            }
-        }
-    });
+    let ready_task = tokio::spawn(wait_and_mark_ready(
+        store,
+        ready_metrics,
+        ready_epoch,
+        ready_stop_rx,
+    ));
 
     let metrics_on_exit = Arc::clone(&ctx.metrics);
     let stream = controller.run(
@@ -800,6 +818,32 @@ where
         ActiveEpochSlot::new(),
         shutdown,
         None,
+    )
+    .await
+}
+
+/// Runs the live controller using the provided [`ClusterPort`] and
+/// [`SandboxBackend`] implementations until `shutdown` resolves, sending the
+/// bound HTTP probe/metrics socket address on `bound_addr_tx` once the
+/// listener is ready.
+pub async fn run_controller_with_ports_and_bound_addr<C, S>(
+    config: RuntimeConfig,
+    client: kube::Client,
+    ports: RuntimePorts<C, S>,
+    shutdown: impl Future<Output = ()> + Send + Sync + 'static,
+    bound_addr_tx: oneshot::Sender<SocketAddr>,
+) -> Result<(), RuntimeError>
+where
+    C: ClusterPort + Send + 'static,
+    S: SandboxBackend + Send + 'static,
+{
+    run_controller_inner(
+        config,
+        client,
+        ports,
+        ActiveEpochSlot::new(),
+        shutdown,
+        Some(bound_addr_tx),
     )
     .await
 }
@@ -879,9 +923,9 @@ where
                 }
             }
         };
+        let _ = stop_tx.send(true);
         metrics.set_ready(false);
         if !epoch_exited {
-            let _ = stop_tx.send(true);
             let _ = epoch.await;
         }
         epoch_slot.revoke_and_clear();
@@ -971,10 +1015,10 @@ where
                     }
                 }
 
+                let _ = epoch_stop_tx.send(true);
                 metrics.set_ready(false);
                 metrics.set_leader_elected(false);
                 if !epoch_already_done {
-                    let _ = epoch_stop_tx.send(true);
                     let mut leader_lost_during_drain = !*leader_rx.borrow();
                     if leader_lost_during_drain {
                         epoch_token.revoke();
@@ -3016,6 +3060,159 @@ mod tests {
             })
             .await
             .expect("standby /readyz must drop to 503 on empty-holder PUT 500");
+
+            let _ = stop_tx.send(());
+            assert!(task.await.expect("join").is_ok());
+        });
+    }
+
+    #[test]
+    fn readyz_stays_503_when_init_done_arrives_during_shutdown_drain() {
+        run_async(async {
+            let metrics = Arc::new(RuntimeMetrics::new());
+            metrics.set_live(true);
+            metrics.set_ready(false);
+            let server =
+                spawn_http_server("127.0.0.1:0".parse().expect("addr"), Arc::clone(&metrics))
+                    .await
+                    .expect("http server");
+            let addr = server.local_addr();
+
+            // Case 1: stop_tx fires before InitDone arrives; /readyz must stay 503.
+            let (store, mut writer) = kube::runtime::reflector::store::<Cupel>();
+            let epoch = LeadershipEpoch::new();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(wait_and_mark_ready(
+                store,
+                Arc::clone(&metrics),
+                epoch,
+                stop_rx,
+            ));
+
+            // Yield so wait_and_mark_ready is actively awaiting store.wait_until_ready().
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = stop_tx.send(true);
+            metrics.set_ready(false);
+            writer.apply_watcher_event(&watcher::Event::Init);
+            writer.apply_watcher_event(&watcher::Event::InitDone);
+            task.await.expect("join");
+
+            let resp = http_get(addr, "/readyz").await;
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "readyz must stay 503 when InitDone arrives during shutdown drain, got: {resp}"
+            );
+
+            // Case 2: stop_rx is already true even when InitDone has already occurred.
+            let (store_ready, mut writer_ready) = kube::runtime::reflector::store::<Cupel>();
+            writer_ready.apply_watcher_event(&watcher::Event::Init);
+            writer_ready.apply_watcher_event(&watcher::Event::InitDone);
+            let (_, already_stopped_rx) = watch::channel(true);
+            wait_and_mark_ready(
+                store_ready.clone(),
+                Arc::clone(&metrics),
+                LeadershipEpoch::new(),
+                already_stopped_rx,
+            )
+            .await;
+            let resp2 = http_get(addr, "/readyz").await;
+            assert!(
+                resp2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "readyz must stay 503 when stop_rx is already true, got: {resp2}"
+            );
+
+            // Case 3: active epoch with stop_rx=false transitions /readyz to 200 on InitDone.
+            let (_active_stop_tx, active_stop_rx) = watch::channel(false);
+            wait_and_mark_ready(
+                store_ready,
+                Arc::clone(&metrics),
+                LeadershipEpoch::new(),
+                active_stop_rx,
+            )
+            .await;
+            let resp3 = http_get(addr, "/readyz").await;
+            assert!(
+                resp3.starts_with("HTTP/1.1 200 OK\r\n"),
+                "readyz must flip to 200 when active and InitDone completes, got: {resp3}"
+            );
+
+            // Case 4: revoked epoch before InitDone keeps /readyz at 503.
+            metrics.set_ready(false);
+            let (store_rev, mut writer_rev) = kube::runtime::reflector::store::<Cupel>();
+            let revoked_epoch = LeadershipEpoch::new();
+            let (_rev_stop_tx, rev_stop_rx) = watch::channel(false);
+            let rev_task = tokio::spawn(wait_and_mark_ready(
+                store_rev,
+                Arc::clone(&metrics),
+                revoked_epoch.clone(),
+                rev_stop_rx,
+            ));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            revoked_epoch.revoke();
+            writer_rev.apply_watcher_event(&watcher::Event::Init);
+            writer_rev.apply_watcher_event(&watcher::Event::InitDone);
+            rev_task.await.expect("join");
+            let resp4 = http_get(addr, "/readyz").await;
+            assert!(
+                resp4.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "readyz must stay 503 when epoch is revoked before InitDone, got: {resp4}"
+            );
+
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn run_controller_with_ports_and_bound_addr_reports_ephemeral_addr() {
+        run_async(async {
+            let cupel_json = json!({
+                "apiVersion": "cupeler.org/v1alpha1",
+                "kind": "Cupel",
+                "metadata": {
+                    "name": "demo",
+                    "namespace": "default",
+                    "resourceVersion": "1",
+                    "generation": 1
+                },
+                "spec": {
+                    "targetRef": {
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "missing-op",
+                        "namespace": "default"
+                    }
+                }
+            });
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let client = mock_cupel_api_client(list_calls, cupel_json);
+            let cfg = RuntimeConfig {
+                namespace: Some("default".into()),
+                leader_elect: false,
+                metrics_bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                concurrency: 1,
+                error_requeue_secs: 1,
+                ..RuntimeConfig::default()
+            };
+
+            let (addr_tx, addr_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(run_controller_with_ports_and_bound_addr(
+                cfg,
+                client,
+                RuntimePorts {
+                    cluster: InMemoryCluster::default(),
+                    sandboxes: InMemorySandboxBackend::default(),
+                },
+                async move {
+                    let _ = stop_rx.await;
+                },
+                addr_tx,
+            ));
+
+            let bound = addr_rx.await.expect("bound addr");
+            assert_ne!(bound.port(), 0);
+            let health = http_get(bound, "/healthz").await;
+            assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "got: {health}");
 
             let _ = stop_tx.send(());
             assert!(task.await.expect("join").is_ok());

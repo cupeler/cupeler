@@ -33,9 +33,8 @@ async fn shutdown_signal() {
 }
 
 fn run_live_controller(args: cupeler::cli::RunArgs) -> i32 {
-    let log_filter = args.log_filter;
     let config = args.to_runtime_config();
-    if let Err(err) = init_logging_with_filter(config.log_format, log_filter) {
+    if let Err(err) = init_logging_with_filter(args.log_format, args.log_filter) {
         let _ = writeln!(std::io::stderr(), "failed to initialize logging: {err}");
         return 1;
     }

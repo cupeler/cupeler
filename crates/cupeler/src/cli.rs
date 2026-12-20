@@ -392,8 +392,6 @@ pub struct RunArgs {
     pub concurrency: u16,
     /// Structured log format (`json` or `text`).
     pub log_format: LogFormat,
-    /// Minimum structured log severity (effective level for `cupeler*` targets).
-    pub log_level: LogLevel,
     /// Target-aware log filter derived from `RUST_LOG` or `--log-level`.
     pub log_filter: LogFilter,
     /// Optional paired egress canary verification target.
@@ -428,8 +426,6 @@ impl RunArgs {
             max_observation_frames: self.max_observation_frames,
             max_observation_scopes: self.max_observation_scopes,
             error_requeue_secs: self.error_requeue_seconds,
-            log_format: self.log_format,
-            log_level: self.log_level,
         }
     }
 }
@@ -563,7 +559,6 @@ where
     let mut log_filter: LogFilter = non_empty_env("RUST_LOG")
         .map(|s| LogFilter::from_rust_log(&s))
         .unwrap_or_default();
-    let mut log_level: LogLevel = log_filter.cupeler_level.unwrap_or(log_filter.default_level);
     let mut egress_canary_host: Option<String> = None;
     let mut egress_canary_port: Option<u16> = None;
     let mut max_observation_frames: usize = 64;
@@ -644,7 +639,6 @@ where
             "--log-level" => {
                 let raw = take_value(flag, inline, &mut iter)?;
                 let parsed = raw.parse::<LogLevel>().map_err(CliError::Usage)?;
-                log_level = parsed;
                 log_filter = LogFilter::uniform(parsed);
             }
             "--egress-canary-host" => {
@@ -712,7 +706,6 @@ where
         metrics_bind_addr,
         concurrency,
         log_format,
-        log_level,
         log_filter,
         egress_canary,
         max_observation_frames,
@@ -1340,7 +1333,6 @@ status:
         );
         assert_eq!(args.concurrency, 1);
         assert_eq!(args.log_format, LogFormat::Json);
-        assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.log_filter, LogFilter::uniform(LogLevel::Info));
         assert_eq!(args.egress_canary, None);
         assert_eq!(args.max_observation_frames, 64);
@@ -1391,12 +1383,11 @@ status:
             args.lease_identity, args2.lease_identity,
             "two invocations with same POD_NAME must get distinct lease identities"
         );
-        assert_eq!(args.log_level, LogLevel::Debug);
         assert_eq!(
             args.log_filter,
             LogFilter {
                 default_level: LogLevel::Warn,
-                cupeler_level: Some(LogLevel::Debug),
+                cupeler_directives: vec![("cupeler".into(), LogLevel::Debug)],
             }
         );
 
@@ -1409,7 +1400,6 @@ status:
         let Command::Run(args) = cmd else {
             panic!("expected Command::Run");
         };
-        assert_eq!(args.log_level, LogLevel::Error);
         assert_eq!(args.log_filter, LogFilter::uniform(LogLevel::Error));
 
         // HOSTNAME fallback when POD_NAME unset
@@ -1477,6 +1467,8 @@ status:
         let Command::Run(args) = cmd else {
             panic!("expected Command::Run");
         };
+        assert_eq!(args.log_format, LogFormat::Text);
+        assert_eq!(args.log_filter, LogFilter::uniform(LogLevel::Trace));
         let rt_cfg = args.to_runtime_config();
         assert!(rt_cfg.validate().is_ok());
         assert_eq!(rt_cfg.namespace.as_deref(), Some("app-ns"));
@@ -1493,8 +1485,6 @@ status:
             "127.0.0.1:9090".parse().expect("addr")
         );
         assert_eq!(rt_cfg.concurrency, 8);
-        assert_eq!(rt_cfg.log_format, LogFormat::Text);
-        assert_eq!(rt_cfg.log_level, LogLevel::Trace);
         assert_eq!(
             rt_cfg.egress_canary,
             Some(EgressCanaryConfig {

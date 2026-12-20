@@ -282,6 +282,12 @@ impl LeaseElector {
                     "acquired leader lease"
                 );
             } else {
+                // Re-revoke after publishing `false` on `leader_tx` to complete the
+                // Dekker barrier against `run_controller_inner`'s store-then-load
+                // (`epoch_slot.set(...)` -> `if !*leader_rx.borrow()`).
+                if let Some(slot) = &self.epoch_slot {
+                    slot.revoke_and_clear();
+                }
                 tracing::warn!(
                     lease = %self.config.lease_name,
                     namespace = %self.config.lease_namespace,
@@ -296,9 +302,6 @@ impl LeaseElector {
         self.renew_deadline_at = None;
         if clear_observed {
             self.observed = None;
-        }
-        if let Some(slot) = &self.epoch_slot {
-            slot.revoke_and_clear();
         }
         self.set_leader(false);
     }
@@ -588,10 +591,29 @@ impl LeaseElector {
         }
     }
 
+    /// Returns the next wake deadline for [`Self::run`], or `None` when the
+    /// leader renewal deadline has already elapsed (dropping leadership and
+    /// marking `lease_healthy = false`).
+    fn next_run_wake_at(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let mut wake_at = now + self.retry_period;
+        if self.currently_leader {
+            match self.renew_deadline_at {
+                Some(deadline) if now < deadline => {
+                    wake_at = wake_at.min(deadline);
+                }
+                _ => {
+                    self.set_lease_healthy(false);
+                    self.drop_leadership(true);
+                    return None;
+                }
+            }
+        }
+        Some(wake_at)
+    }
+
     /// Runs the election loop until `shutdown` becomes `true`, then performs
     /// best-effort lease release.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
-        let period = self.retry_period;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -600,19 +622,9 @@ impl LeaseElector {
             if *shutdown.borrow() {
                 break;
             }
-            let now = tokio::time::Instant::now();
-            let mut wake_at = now + period;
-            if self.currently_leader {
-                match self.renew_deadline_at {
-                    Some(deadline) if now < deadline => {
-                        wake_at = wake_at.min(deadline);
-                    }
-                    _ => {
-                        self.drop_leadership(true);
-                        continue;
-                    }
-                }
-            }
+            let Some(wake_at) = self.next_run_wake_at(tokio::time::Instant::now()) else {
+                continue;
+            };
             let sleep_fut = tokio::time::sleep_until(wake_at);
             let shutdown_fut = shutdown.changed();
             pin_mut!(sleep_fut, shutdown_fut);
@@ -1392,6 +1404,58 @@ mod tests {
             drop(elector);
             assert!(!slot.is_active());
             assert!(!epoch2.is_active());
+        });
+    }
+
+    #[test]
+    fn run_deadline_overrun_marks_lease_unhealthy_and_drops_leadership() {
+        run_async(async {
+            let now = Arc::new(Mutex::new(ts(8_000)));
+            let clock: TimestampClockFn = {
+                let now = Arc::clone(&now);
+                Arc::new(move || *now.lock().expect("clock"))
+            };
+            let state = Arc::new(Mutex::new(MockLeaseApi::new()));
+            let slot = ActiveEpochSlot::new();
+
+            let mut elector = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("pod-overrun"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            )
+            .with_epoch_slot(slot.clone());
+            let mut leader_rx = elector.subscribe();
+            let mut healthy_rx = elector.subscribe_lease_healthy();
+
+            assert!(elector.step().await);
+            assert!(elector.is_leader());
+            assert!(*leader_rx.borrow_and_update());
+            assert!(*healthy_rx.borrow_and_update());
+            let epoch1 = crate::runtime::LeadershipEpoch::new();
+            slot.set(epoch1.clone());
+
+            // Simulate now >= renew_deadline_at in run()'s post-step check.
+            let past_deadline = elector.renew_deadline_at.expect("renew_deadline_at set");
+            assert!(elector.next_run_wake_at(past_deadline).is_none());
+            assert!(!elector.is_leader());
+            assert!(!*leader_rx.borrow_and_update());
+            assert!(!*healthy_rx.borrow_and_update());
+            assert!(!slot.is_active());
+            assert!(!epoch1.is_active());
+
+            // Missing renew_deadline_at while still marked leader also fails closed.
+            assert!(elector.step().await);
+            assert!(*healthy_rx.borrow_and_update());
+            elector.renew_deadline_at = None;
+            assert!(
+                elector
+                    .next_run_wake_at(tokio::time::Instant::now())
+                    .is_none()
+            );
+            assert!(!elector.is_leader());
+            assert!(!*healthy_rx.borrow_and_update());
         });
     }
 }

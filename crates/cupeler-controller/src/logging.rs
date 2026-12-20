@@ -96,7 +96,10 @@ impl LogLevel {
     #[must_use]
     pub fn from_rust_log(spec: &str) -> Self {
         let filter = LogFilter::from_rust_log(spec);
-        filter.cupeler_level.unwrap_or(filter.default_level)
+        filter
+            .cupeler_directives
+            .last()
+            .map_or(filter.default_level, |(_, lvl)| *lvl)
     }
 
     const fn as_str(self) -> &'static str {
@@ -137,15 +140,27 @@ fn is_cupeler_target(target: &str) -> bool {
     target == "cupeler" || target.starts_with("cupeler::") || target.starts_with("cupeler_")
 }
 
+fn target_matches_prefix(target: &str, prefix: &str) -> bool {
+    target == prefix
+        || target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
 /// Target-aware log filter tracking separate default (external dependency) and
-/// `cupeler*` workspace crate severities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// longest-prefix `cupeler*` workspace crate directives.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogFilter {
     /// Minimum severity for external dependency targets (e.g. `hyper`,
-    /// `rustls`, `kube_client`) and fallback when `cupeler_level` is `None`.
+    /// `rustls`, `kube_client`) and fallback when no `cupeler*` directive matches.
     pub default_level: LogLevel,
-    /// Optional override for `cupeler`, `cupeler::*`, and `cupeler_*` targets.
-    pub cupeler_level: Option<LogLevel>,
+    /// Ordered `(target_prefix, level)` overrides for `cupeler`, `cupeler::*`,
+    /// and `cupeler_*` targets.
+    ///
+    /// Matching uses longest prefix: `"cupeler"` matches all `cupeler*` targets
+    /// (length 7), while more specific directives match exact targets or `::`
+    /// module boundaries. On ties, the last directive wins.
+    pub cupeler_directives: Vec<(String, LogLevel)>,
 }
 
 impl Default for LogFilter {
@@ -160,38 +175,48 @@ impl LogFilter {
     pub const fn uniform(level: LogLevel) -> Self {
         Self {
             default_level: level,
-            cupeler_level: None,
+            cupeler_directives: Vec::new(),
         }
     }
 
     /// Returns the effective minimum severity for `target`.
     #[must_use]
-    pub fn level_for_target(self, target: &str) -> LogLevel {
-        if is_cupeler_target(target) {
-            self.cupeler_level.unwrap_or(self.default_level)
-        } else {
-            self.default_level
+    pub fn level_for_target(&self, target: &str) -> LogLevel {
+        let mut best: Option<(usize, LogLevel)> = None;
+        for (prefix, level) in &self.cupeler_directives {
+            let matched = if prefix == "cupeler" {
+                is_cupeler_target(target)
+            } else {
+                target_matches_prefix(target, prefix)
+            };
+            if matched {
+                let len = prefix.len();
+                match best {
+                    Some((best_len, _)) if len < best_len => {}
+                    _ => best = Some((len, *level)),
+                }
+            }
         }
+        best.map_or(self.default_level, |(_, lvl)| lvl)
     }
 
     /// Returns `true` if an event for `target` at `level` should be emitted.
     #[must_use]
-    pub fn allows(self, target: &str, level: &Level) -> bool {
+    pub fn allows(&self, target: &str, level: &Level) -> bool {
         self.level_for_target(target).allows(level)
     }
 
-    /// Parses a `RUST_LOG`-style directive string into
-    /// `(default_level, cupeler_level)`.
+    /// Parses a `RUST_LOG`-style directive string into a target-aware [`LogFilter`].
     ///
     /// Recognizes bare global levels, `cupeler`, `cupeler::*`, and `cupeler_*`
     /// workspace crate targets (`cupeler_controller`, `cupeler_sandbox`,
-    /// `cupeler_core`, `cupeler_types`), and ignores unrelated crate targets
-    /// (e.g. `kube=debug`, `hyper=trace`) without elevating global or `cupeler`
-    /// severity.
+    /// `cupeler_core`, `cupeler_types`), and ignores unrelated or malformed
+    /// `target=level` directives (e.g. `kube=debug`, `hyper=trace`, `warn=debug`)
+    /// without elevating global or `cupeler` severity.
     #[must_use]
     pub fn from_rust_log(spec: &str) -> Self {
         let mut default_level: Option<LogLevel> = None;
-        let mut cupeler_level: Option<LogLevel> = None;
+        let mut cupeler_directives: Vec<(String, LogLevel)> = Vec::new();
         for part in spec.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
@@ -201,12 +226,7 @@ impl LogFilter {
                 if let Ok(parsed) = lvl.parse::<LogLevel>() {
                     let target_norm = target.trim().to_ascii_lowercase();
                     if is_cupeler_target(&target_norm) {
-                        cupeler_level = Some(parsed);
-                    } else if matches!(
-                        target_norm.as_str(),
-                        "error" | "warn" | "info" | "debug" | "trace"
-                    ) {
-                        default_level = Some(parsed);
+                        cupeler_directives.push((target_norm, parsed));
                     }
                 }
             } else if let Ok(parsed) = trimmed.parse::<LogLevel>() {
@@ -215,7 +235,7 @@ impl LogFilter {
         }
         Self {
             default_level: default_level.unwrap_or(LogLevel::Info),
-            cupeler_level,
+            cupeler_directives,
         }
     }
 }
@@ -515,50 +535,109 @@ mod tests {
             LogFilter::from_rust_log("warn,cupeler=debug"),
             LogFilter {
                 default_level: LogLevel::Warn,
-                cupeler_level: Some(LogLevel::Debug),
+                cupeler_directives: vec![("cupeler".into(), LogLevel::Debug)],
             }
         );
         assert_eq!(
             LogFilter::from_rust_log("error,cupeler_sandbox=debug"),
             LogFilter {
                 default_level: LogLevel::Error,
-                cupeler_level: Some(LogLevel::Debug),
+                cupeler_directives: vec![("cupeler_sandbox".into(), LogLevel::Debug)],
             }
         );
         assert_eq!(
             LogFilter::from_rust_log("warn,kube=debug"),
             LogFilter {
                 default_level: LogLevel::Warn,
-                cupeler_level: None,
+                cupeler_directives: Vec::new(),
+            }
+        );
+        assert_eq!(
+            LogFilter::from_rust_log("warn=debug"),
+            LogFilter {
+                default_level: LogLevel::Info,
+                cupeler_directives: Vec::new(),
             }
         );
         assert_eq!(
             LogFilter::from_rust_log("error,cupeler_core=trace"),
             LogFilter {
                 default_level: LogLevel::Error,
-                cupeler_level: Some(LogLevel::Trace),
+                cupeler_directives: vec![("cupeler_core".into(), LogLevel::Trace)],
             }
         );
         assert_eq!(
             LogFilter::from_rust_log("error,cupeler_types=info"),
             LogFilter {
                 default_level: LogLevel::Error,
-                cupeler_level: Some(LogLevel::Info),
+                cupeler_directives: vec![("cupeler_types".into(), LogLevel::Info)],
             }
         );
         assert_eq!(
             LogFilter::from_rust_log("error,cupeler::cli=debug"),
             LogFilter {
                 default_level: LogLevel::Error,
-                cupeler_level: Some(LogLevel::Debug),
+                cupeler_directives: vec![("cupeler::cli".into(), LogLevel::Debug)],
             }
         );
         assert_eq!(
             LogFilter::default(),
             LogFilter {
                 default_level: LogLevel::Info,
-                cupeler_level: None,
+                cupeler_directives: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn longest_prefix_matching_and_crate_scoped_directives() {
+        let filter = LogFilter::from_rust_log("warn,cupeler=debug,cupeler_controller::leader=info");
+        assert_eq!(filter.level_for_target("hyper::proto"), LogLevel::Warn);
+        assert_eq!(filter.level_for_target("cupeler"), LogLevel::Debug);
+        assert_eq!(filter.level_for_target("cupeler::cli"), LogLevel::Debug);
+        assert_eq!(
+            filter.level_for_target("cupeler_controller::runtime"),
+            LogLevel::Debug
+        );
+        assert_eq!(
+            filter.level_for_target("cupeler_controller::leader"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            filter.level_for_target("cupeler_controller::leader::lease"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            filter.level_for_target("cupeler_controller::leadership"),
+            LogLevel::Debug
+        );
+
+        let scoped = LogFilter::from_rust_log("info,cupeler_sandbox=debug");
+        assert_eq!(scoped.level_for_target("hyper::proto"), LogLevel::Info);
+        assert_eq!(
+            scoped.level_for_target("cupeler_controller::runtime"),
+            LogLevel::Info
+        );
+        assert_eq!(scoped.level_for_target("cupeler_sandbox"), LogLevel::Debug);
+        assert_eq!(
+            scoped.level_for_target("cupeler_sandbox::kube_backend"),
+            LogLevel::Debug
+        );
+        assert_eq!(
+            scoped.level_for_target("cupeler_sandbox_helper"),
+            LogLevel::Info
+        );
+
+        // Last directive wins on tie; longer prefix wins regardless of order.
+        let tie_and_order =
+            LogFilter::from_rust_log("warn,cupeler_controller=trace,cupeler=debug,cupeler=error");
+        assert_eq!(
+            tie_and_order.level_for_target("cupeler_controller::runtime"),
+            LogLevel::Trace
+        );
+        assert_eq!(
+            tie_and_order.level_for_target("cupeler_sandbox::kube_backend"),
+            LogLevel::Error
         );
     }
 
