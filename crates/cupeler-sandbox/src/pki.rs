@@ -764,7 +764,10 @@ mod tests {
 
     #[test]
     fn generates_valid_pki_secrets_kubeconfig_roundtrip_and_san_checks() {
-        let now = 1_797_700_000u64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_secs();
         let pki = ScratchPki::generate("cupeler-assay-1", Some("10.96.42.17"), now).expect("pki");
         let _ = parse_first_pem(&pki.ca_cert_pem, "CERTIFICATE");
         let _ = parse_first_pem(&pki.server_cert_pem, "CERTIFICATE");
