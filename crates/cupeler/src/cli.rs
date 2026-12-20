@@ -3,8 +3,13 @@
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use cupeler_controller::leader::{LeaderConfig, default_lease_identity};
+use cupeler_controller::logging::{LogFormat, LogLevel};
+use cupeler_controller::runtime::RuntimeConfig;
+use cupeler_sandbox::kube_backend::EgressCanaryConfig;
 use cupeler_types::Cupel;
 use kube::CustomResourceExt;
 use serde::Deserialize;
@@ -360,9 +365,78 @@ fn deserialize_tracking_unknown_fields<'de, T: Deserialize<'de>>(
     (result, ignored, error_path)
 }
 
+/// Parsed arguments for `cupeler run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Optional namespace to watch (`None` = all namespaces).
+    pub namespace: Option<String>,
+    /// Namespace hosting the `cupeler` controller pod.
+    pub controller_namespace: String,
+    /// Enable `coordination.k8s.io/v1` `Lease` leader election.
+    pub leader_elect: bool,
+    /// Name of the leader election `Lease`.
+    pub lease_name: String,
+    /// Namespace containing the leader election `Lease`.
+    pub lease_namespace: String,
+    /// Unique holder identity for leader election.
+    pub lease_identity: String,
+    /// Leader lease duration in seconds.
+    pub lease_duration_seconds: u64,
+    /// Leader renew deadline in seconds.
+    pub renew_deadline_seconds: u64,
+    /// Leader retry period in seconds.
+    pub retry_period_seconds: u64,
+    /// Bind address for `/healthz`, `/readyz`, and `/metrics`.
+    pub metrics_bind_addr: SocketAddr,
+    /// Maximum concurrent reconciliations (`>= 1`).
+    pub concurrency: u16,
+    /// Structured log format (`json` or `text`).
+    pub log_format: LogFormat,
+    /// Minimum structured log severity.
+    pub log_level: LogLevel,
+    /// Optional paired egress canary verification target.
+    pub egress_canary: Option<EgressCanaryConfig>,
+    /// Maximum retained observation frames per scope.
+    pub max_observation_frames: usize,
+    /// Maximum retained observation scopes.
+    pub max_observation_scopes: usize,
+    /// Requeue backoff after reconciliation error in seconds (`>= 1`).
+    pub error_requeue_seconds: u64,
+}
+
+impl RunArgs {
+    /// Converts parsed CLI arguments into a [`RuntimeConfig`].
+    #[must_use]
+    pub fn to_runtime_config(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            namespace: self.namespace.clone(),
+            controller_namespace: self.controller_namespace.clone(),
+            leader_elect: self.leader_elect,
+            leader: LeaderConfig {
+                lease_name: self.lease_name.clone(),
+                lease_namespace: self.lease_namespace.clone(),
+                identity: self.lease_identity.clone(),
+                lease_duration_secs: self.lease_duration_seconds,
+                renew_deadline_secs: self.renew_deadline_seconds,
+                retry_period_secs: self.retry_period_seconds,
+            },
+            metrics_bind_addr: self.metrics_bind_addr,
+            concurrency: self.concurrency,
+            egress_canary: self.egress_canary.clone(),
+            max_observation_frames: self.max_observation_frames,
+            max_observation_scopes: self.max_observation_scopes,
+            error_requeue_secs: self.error_requeue_seconds,
+            log_format: self.log_format,
+            log_level: self.log_level,
+        }
+    }
+}
+
 /// Parsed CLI subcommand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Run the live Kubernetes `Cupel` controller runtime.
+    Run(Box<RunArgs>),
     /// Emit the `Cupel` (`cupeler.org/v1alpha1`) CustomResourceDefinition YAML.
     Crd,
     /// Parse and validate a `Cupel` YAML manifest file.
@@ -406,22 +480,264 @@ USAGE:
     cupeler <COMMAND>
 
 COMMANDS:
+    run [OPTIONS]    Run the live Cupel controller runtime
     crd              Print the cupeler.org/v1alpha1 Cupel CRD YAML
     validate <FILE>  Validate a Cupel manifest file
     version          Print version information
     help             Print this help message
+
+RUN OPTIONS:
+    --namespace <NS>                Watch a single namespace (env: WATCH_NAMESPACE; default: all)
+    --controller-namespace <NS>     Controller pod namespace (env: POD_NAMESPACE; default: cupeler-system)
+    --leader-elect[=<BOOL>]         Enable Lease leader election (env: LEADER_ELECT; default: true)
+    --no-leader-elect               Disable Lease leader election
+    --lease-name <NAME>             Leader Lease name (default: cupeler-controller-leader)
+    --lease-namespace <NS>          Leader Lease namespace (default: same as --controller-namespace)
+    --lease-identity <ID>           Leader holder identity (env: POD_NAME, HOSTNAME, OS hostname)
+    --lease-duration-seconds <N>    Lease duration in seconds (default: 15)
+    --renew-deadline-seconds <N>    Renew deadline in seconds (default: 10)
+    --retry-period-seconds <N>      Retry period in seconds (default: 2)
+    --metrics-bind-addr <ADDR>      HTTP probe/metrics bind address (default: 0.0.0.0:8080)
+    --concurrency <N>               Max concurrent reconciliations (default: 4)
+    --log-format <json|text>        Log output format (default: json)
+    --log-level <LEVEL>             Log level: error|warn|info|debug|trace (env: RUST_LOG; default: info)
+    --egress-canary-host <HOST>     Optional paired egress canary probe host
+    --egress-canary-port <PORT>     Optional paired egress canary probe TCP port
+    --max-observation-frames <N>    Max retained observation frames per scope (default: 64)
+    --max-observation-scopes <N>    Max retained observation scopes (default: 256)
+    --error-requeue-seconds <N>     Requeue backoff on reconcile error in seconds (default: 15)
 ";
 
-/// Parses command-line arguments (excluding `argv[0]`).
-pub fn parse_args<I, S>(args: I) -> Result<Command, CliError>
+fn parse_bool_str(flag: &str, raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(CliError::Usage(format!(
+            "invalid boolean `{other}` for `{flag}` (expected `true` or `false`)"
+        ))),
+    }
+}
+
+fn take_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+) -> Result<&'a str, CliError> {
+    if let Some(val) = inline {
+        return Ok(val);
+    }
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| CliError::Usage(format!("`{flag}` requires a value")))
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T, CliError> {
+    raw.parse::<T>()
+        .map_err(|_| CliError::Usage(format!("invalid value `{raw}` for `{flag}`")))
+}
+
+fn parse_run_args<F>(items: &[String], env: F) -> Result<RunArgs, CliError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty_env = |key: &str| env(key).filter(|v| !v.trim().is_empty());
+
+    let mut namespace: Option<String> = non_empty_env("WATCH_NAMESPACE");
+    let mut controller_namespace: String =
+        non_empty_env("POD_NAMESPACE").unwrap_or_else(|| "cupeler-system".into());
+    let mut leader_elect: bool = match non_empty_env("LEADER_ELECT") {
+        Some(v) => parse_bool_str("LEADER_ELECT", &v)?,
+        None => true,
+    };
+    let mut lease_name: String = "cupeler-controller-leader".into();
+    let mut lease_namespace: Option<String> = None;
+    let mut lease_identity: Option<String> =
+        non_empty_env("POD_NAME").or_else(|| non_empty_env("HOSTNAME"));
+    let mut lease_duration_seconds: u64 = 15;
+    let mut renew_deadline_seconds: u64 = 10;
+    let mut retry_period_seconds: u64 = 2;
+    let mut metrics_bind_addr: SocketAddr = "0.0.0.0:8080".parse().expect("valid default addr");
+    let mut concurrency: u16 = 4;
+    let mut log_format: LogFormat = LogFormat::Json;
+    let mut log_level: LogLevel = non_empty_env("RUST_LOG")
+        .map(|s| LogLevel::from_rust_log(&s))
+        .unwrap_or(LogLevel::Info);
+    let mut egress_canary_host: Option<String> = None;
+    let mut egress_canary_port: Option<u16> = None;
+    let mut max_observation_frames: usize = 64;
+    let mut max_observation_scopes: usize = 256;
+    let mut error_requeue_seconds: u64 = 15;
+
+    let mut iter = items.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--namespace" => {
+                let val = take_value(flag, inline, &mut iter)?;
+                if val.trim().is_empty() {
+                    namespace = None;
+                } else {
+                    namespace = Some(val.to_string());
+                }
+            }
+            "--controller-namespace" => {
+                controller_namespace = take_value(flag, inline, &mut iter)?.to_string();
+            }
+            "--leader-elect" => {
+                if let Some(val) = inline {
+                    leader_elect = parse_bool_str(flag, val)?;
+                } else if let Some(next) = iter.peek()
+                    && !next.starts_with('-')
+                {
+                    let next = iter.next().expect("peeked");
+                    leader_elect = parse_bool_str(flag, next)?;
+                } else {
+                    leader_elect = true;
+                }
+            }
+            "--no-leader-elect" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "`--no-leader-elect` does not accept a value".into(),
+                    ));
+                }
+                leader_elect = false;
+            }
+            "--lease-name" => {
+                lease_name = take_value(flag, inline, &mut iter)?.to_string();
+            }
+            "--lease-namespace" => {
+                lease_namespace = Some(take_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--lease-identity" => {
+                lease_identity = Some(take_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--lease-duration-seconds" => {
+                lease_duration_seconds = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--renew-deadline-seconds" => {
+                renew_deadline_seconds = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--retry-period-seconds" => {
+                retry_period_seconds = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--metrics-bind-addr" => {
+                let raw = take_value(flag, inline, &mut iter)?;
+                metrics_bind_addr = raw.parse::<SocketAddr>().map_err(|err| {
+                    CliError::Usage(format!(
+                        "invalid socket address `{raw}` for `{flag}`: {err}"
+                    ))
+                })?;
+            }
+            "--concurrency" => {
+                concurrency = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--log-format" => {
+                let raw = take_value(flag, inline, &mut iter)?;
+                log_format = raw.parse::<LogFormat>().map_err(CliError::Usage)?;
+            }
+            "--log-level" => {
+                let raw = take_value(flag, inline, &mut iter)?;
+                log_level = raw.parse::<LogLevel>().map_err(CliError::Usage)?;
+            }
+            "--egress-canary-host" => {
+                egress_canary_host = Some(take_value(flag, inline, &mut iter)?.to_string());
+            }
+            "--egress-canary-port" => {
+                egress_canary_port = Some(parse_num(flag, take_value(flag, inline, &mut iter)?)?);
+            }
+            "--max-observation-frames" => {
+                max_observation_frames = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--max-observation-scopes" => {
+                max_observation_scopes = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            "--error-requeue-seconds" => {
+                error_requeue_seconds = parse_num(flag, take_value(flag, inline, &mut iter)?)?;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unrecognized `run` argument: {other}"
+                )));
+            }
+        }
+    }
+
+    let egress_canary = match (egress_canary_host, egress_canary_port) {
+        (Some(host), Some(port)) => {
+            if host.trim().is_empty() || host.trim().starts_with('-') {
+                return Err(CliError::Usage(
+                    "`--egress-canary-host` must be non-empty and must not start with `-`".into(),
+                ));
+            }
+            if port == 0 {
+                return Err(CliError::Usage(
+                    "`--egress-canary-port` must be non-zero".into(),
+                ));
+            }
+            Some(EgressCanaryConfig {
+                probe_host: host,
+                probe_port: port,
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(CliError::Usage(
+                "`--egress-canary-host` and `--egress-canary-port` must be specified together"
+                    .into(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let resolved_lease_namespace = lease_namespace.unwrap_or_else(|| controller_namespace.clone());
+    let resolved_identity = lease_identity.unwrap_or_else(default_lease_identity);
+
+    let args = RunArgs {
+        namespace,
+        controller_namespace,
+        leader_elect,
+        lease_name,
+        lease_namespace: resolved_lease_namespace,
+        lease_identity: resolved_identity,
+        lease_duration_seconds,
+        renew_deadline_seconds,
+        retry_period_seconds,
+        metrics_bind_addr,
+        concurrency,
+        log_format,
+        log_level,
+        egress_canary,
+        max_observation_frames,
+        max_observation_scopes,
+        error_requeue_seconds,
+    };
+
+    args.to_runtime_config()
+        .validate()
+        .map_err(|err| CliError::Usage(err.to_string()))?;
+
+    Ok(args)
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) using an explicit
+/// environment lookup function (avoids mutating process env in tests).
+pub fn parse_args_with_env<I, S, F>(args: I, env: F) -> Result<Command, CliError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
+    F: Fn(&str) -> Option<String>,
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     match items.as_slice() {
         [] => Ok(Command::Help),
         [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => Ok(Command::Help),
+        [cmd, sub] if cmd == "run" && (sub == "--help" || sub == "-h") => Ok(Command::Help),
+        [cmd, rest @ ..] if cmd == "run" => {
+            parse_run_args(rest, env).map(|args| Command::Run(Box::new(args)))
+        }
         [cmd] if cmd == "crd" => Ok(Command::Crd),
         [cmd] if cmd == "version" || cmd == "--version" || cmd == "-V" => Ok(Command::Version),
         [cmd, file] if cmd == "validate" => Ok(Command::Validate {
@@ -435,6 +751,15 @@ where
             other.join(" ")
         ))),
     }
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) using process environment variables.
+pub fn parse_args<I, S>(args: I) -> Result<Command, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_with_env(args, |key| std::env::var(key).ok())
 }
 
 fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError> {
@@ -476,6 +801,9 @@ fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError>
 /// Executes a parsed [`Command`], writing output to `out`.
 pub fn execute(cmd: Command, out: &mut impl Write) -> Result<(), CliError> {
     match cmd {
+        Command::Run(_) => Err(CliError::Usage(
+            "`run` must be invoked through the cupeler binary runtime entrypoint".into(),
+        )),
         Command::Crd => {
             let yaml = serde_yaml_ng::to_string(&Cupel::crd())
                 .map_err(|e| CliError::Validation(e.to_string()))?;
@@ -965,5 +1293,219 @@ status:
             stderr.contains("spec.statusStrip[0].kind:"),
             "expected indexed field path prefix in variant error, got: {stderr}"
         );
+    }
+
+    fn no_env(_key: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn parses_run_defaults_and_env_fallbacks() {
+        assert_eq!(
+            parse_args_with_env(["run", "--help"], no_env),
+            Ok(Command::Help)
+        );
+
+        let cmd = parse_args_with_env(["run"], no_env).expect("default run");
+        let Command::Run(args) = cmd else {
+            panic!("expected Command::Run");
+        };
+        assert_eq!(args.namespace, None);
+        assert_eq!(args.controller_namespace, "cupeler-system");
+        assert!(args.leader_elect);
+        assert_eq!(args.lease_name, "cupeler-controller-leader");
+        assert_eq!(args.lease_namespace, "cupeler-system");
+        assert!(!args.lease_identity.is_empty());
+        assert_eq!(args.lease_duration_seconds, 15);
+        assert_eq!(args.renew_deadline_seconds, 10);
+        assert_eq!(args.retry_period_seconds, 2);
+        assert_eq!(
+            args.metrics_bind_addr,
+            "0.0.0.0:8080".parse().expect("addr")
+        );
+        assert_eq!(args.concurrency, 4);
+        assert_eq!(args.log_format, LogFormat::Json);
+        assert_eq!(args.log_level, LogLevel::Info);
+        assert_eq!(args.egress_canary, None);
+        assert_eq!(args.max_observation_frames, 64);
+        assert_eq!(args.max_observation_scopes, 256);
+        assert_eq!(args.error_requeue_seconds, 15);
+
+        // execute() rejects Command::Run directly
+        let mut out = Vec::new();
+        assert!(matches!(
+            execute(Command::Run(args), &mut out),
+            Err(CliError::Usage(_))
+        ));
+
+        // Env fallbacks
+        let cmd = parse_args_with_env(["run"], |key| match key {
+            "WATCH_NAMESPACE" => Some("team-a".into()),
+            "POD_NAMESPACE" => Some("ops-system".into()),
+            "LEADER_ELECT" => Some("false".into()),
+            "POD_NAME" => Some("cupeler-0".into()),
+            "HOSTNAME" => Some("ignored-host".into()),
+            "RUST_LOG" => Some("warn,cupeler=debug".into()),
+            _ => None,
+        })
+        .expect("env run");
+        let Command::Run(args) = cmd else {
+            panic!("expected Command::Run");
+        };
+        assert_eq!(args.namespace.as_deref(), Some("team-a"));
+        assert_eq!(args.controller_namespace, "ops-system");
+        assert_eq!(args.lease_namespace, "ops-system");
+        assert!(!args.leader_elect);
+        assert_eq!(args.lease_identity, "cupeler-0");
+        assert_eq!(args.log_level, LogLevel::Debug);
+
+        // HOSTNAME fallback when POD_NAME unset
+        let cmd = parse_args_with_env(["run"], |key| match key {
+            "HOSTNAME" => Some("node-pod-1".into()),
+            _ => None,
+        })
+        .expect("hostname run");
+        let Command::Run(args) = cmd else {
+            panic!("expected Command::Run");
+        };
+        assert_eq!(args.lease_identity, "node-pod-1");
+    }
+
+    #[test]
+    fn parses_run_flags_in_space_and_equals_forms() {
+        let cmd = parse_args_with_env(
+            [
+                "run",
+                "--namespace",
+                "app-ns",
+                "--controller-namespace=ctrl-ns",
+                "--leader-elect=false",
+                "--leader-elect",
+                "true",
+                "--lease-name=custom-lease",
+                "--lease-namespace",
+                "lease-ns",
+                "--lease-identity=id-1",
+                "--lease-duration-seconds=30",
+                "--renew-deadline-seconds",
+                "20",
+                "--retry-period-seconds=5",
+                "--metrics-bind-addr=127.0.0.1:9090",
+                "--concurrency",
+                "8",
+                "--log-format=text",
+                "--log-level",
+                "trace",
+                "--egress-canary-host",
+                "1.1.1.1",
+                "--egress-canary-port=443",
+                "--max-observation-frames=128",
+                "--max-observation-scopes",
+                "512",
+                "--error-requeue-seconds=45",
+            ],
+            no_env,
+        )
+        .expect("full run flags");
+        let Command::Run(args) = cmd else {
+            panic!("expected Command::Run");
+        };
+        let rt_cfg = args.to_runtime_config();
+        assert!(rt_cfg.validate().is_ok());
+        assert_eq!(rt_cfg.namespace.as_deref(), Some("app-ns"));
+        assert_eq!(rt_cfg.controller_namespace, "ctrl-ns");
+        assert!(rt_cfg.leader_elect);
+        assert_eq!(rt_cfg.leader.lease_name, "custom-lease");
+        assert_eq!(rt_cfg.leader.lease_namespace, "lease-ns");
+        assert_eq!(rt_cfg.leader.identity, "id-1");
+        assert_eq!(rt_cfg.leader.lease_duration_secs, 30);
+        assert_eq!(rt_cfg.leader.renew_deadline_secs, 20);
+        assert_eq!(rt_cfg.leader.retry_period_secs, 5);
+        assert_eq!(
+            rt_cfg.metrics_bind_addr,
+            "127.0.0.1:9090".parse().expect("addr")
+        );
+        assert_eq!(rt_cfg.concurrency, 8);
+        assert_eq!(rt_cfg.log_format, LogFormat::Text);
+        assert_eq!(rt_cfg.log_level, LogLevel::Trace);
+        assert_eq!(
+            rt_cfg.egress_canary,
+            Some(EgressCanaryConfig {
+                probe_host: "1.1.1.1".into(),
+                probe_port: 443,
+            })
+        );
+        assert_eq!(rt_cfg.max_observation_frames, 128);
+        assert_eq!(rt_cfg.max_observation_scopes, 512);
+        assert_eq!(rt_cfg.error_requeue_secs, 45);
+
+        // --no-leader-elect and bare --leader-elect
+        let Command::Run(a) =
+            parse_args_with_env(["run", "--no-leader-elect", "--namespace="], no_env)
+                .expect("no leader elect")
+        else {
+            panic!("expected Run");
+        };
+        assert!(!a.leader_elect);
+        assert_eq!(a.namespace, None);
+
+        let Command::Run(b) =
+            parse_args_with_env(["run", "--no-leader-elect", "--leader-elect"], no_env)
+                .expect("bare leader elect")
+        else {
+            panic!("expected Run");
+        };
+        assert!(b.leader_elect);
+    }
+
+    #[test]
+    fn rejects_invalid_run_flags_and_combinations() {
+        let cases: &[&[&str]] = &[
+            &["run", "--unknown"],
+            &["run", "--namespace"],
+            &["run", "--no-leader-elect=true"],
+            &["run", "--leader-elect=maybe"],
+            &["run", "--metrics-bind-addr=not-an-addr"],
+            &["run", "--concurrency=0"],
+            &["run", "--concurrency=abc"],
+            &["run", "--log-format=yaml"],
+            &["run", "--log-level=noisy"],
+            &[
+                "run",
+                "--lease-duration-seconds=10",
+                "--renew-deadline-seconds=10",
+            ],
+            &[
+                "run",
+                "--renew-deadline-seconds=2",
+                "--retry-period-seconds=2",
+            ],
+            &["run", "--retry-period-seconds=0"],
+            &["run", "--egress-canary-host=example.com"],
+            &["run", "--egress-canary-port=443"],
+            &[
+                "run",
+                "--egress-canary-host=-flag",
+                "--egress-canary-port=443",
+            ],
+            &[
+                "run",
+                "--egress-canary-host=example.com",
+                "--egress-canary-port=0",
+            ],
+            &["run", "--max-observation-frames=0"],
+            &["run", "--max-observation-scopes=0"],
+            &["run", "--error-requeue-seconds=0"],
+        ];
+        for args in cases {
+            assert!(
+                matches!(parse_args_with_env(*args, no_env), Err(CliError::Usage(_))),
+                "expected Usage error for {args:?}"
+            );
+        }
+        assert!(matches!(
+            parse_args_with_env(["run"], |k| (k == "LEADER_ELECT").then(|| "nope".into())),
+            Err(CliError::Usage(_))
+        ));
     }
 }
