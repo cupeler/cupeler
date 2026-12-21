@@ -15,16 +15,18 @@ workspace = true
 cupeler-core.workspace = true
 cupeler-sandbox.workspace = true
 cupeler-types.workspace = true
+futures.workspace = true
+hostname.workspace = true
 http.workspace = true
 k8s-openapi.workspace = true
-kube = { workspace = true, features = ["client", "rustls-tls", "ring"] }
+kube = { workspace = true, features = ["runtime", "client", "rustls-tls", "ring"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
 http-body-util.workspace = true
-tower.workspace = true
