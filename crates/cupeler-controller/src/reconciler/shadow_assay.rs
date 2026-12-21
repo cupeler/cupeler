@@ -169,16 +169,55 @@ pub(super) struct ProvisionSandboxParams<'a> {
 /// Provisions a sandbox from `params`, converting deterministic manifest/seed
 /// failures into a terminal [`CupelPhase::Inconclusive`] (`SandboxFailed`)
 /// outcome while surfacing transient errors to the caller.
-///
-/// **Phase 2a integration note:** currently passes `target_deployment: None`
-/// and an empty `crds` list until Phase 2b (`KubeClusterPort`) supplies the
-/// target `Deployment` and required CRD manifests for live sandboxes.
 pub(super) fn provision_sandbox(
     ctx: &ReconcileCtx<'_>,
     params: ProvisionSandboxParams<'_>,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<Option<ReconcileOutcome>, PortError> {
+    let target_deployment = cluster.target_deployment(ctx.target_ns, &ctx.cupel.spec.target_ref)?;
+    if let Some(dep) = &target_deployment {
+        let dep_uid = dep.metadata.uid.as_deref();
+        let dep_gen = dep.metadata.generation.unwrap_or(1).max(1);
+        if dep_uid != Some(params.target_st.uid.as_str()) || dep_gen != params.target_st.generation
+        {
+            return Err(PortError::Conflict(format!(
+                "target {}/{} changed before sandbox provisioning: expected uid={} generation={}, actual uid={dep_uid:?} generation={dep_gen}",
+                ctx.target_ns,
+                ctx.cupel.spec.target_ref.name,
+                params.target_st.uid,
+                params.target_st.generation
+            )));
+        }
+    }
+    let crd_gvrs = cupeler_sandbox::kube_backend::compute_effective_gvrs(
+        &params.observable_gvrs,
+        &params.seed,
+    );
+    let crds = match cluster.crd_manifests_for_gvrs(&crd_gvrs) {
+        Ok(crds) => crds,
+        Err(PortError::Sandbox(SandboxError::InvalidManifest(msg))) => {
+            return finish_timeout_or_failure(
+                ctx,
+                TerminalAssayOutcome {
+                    assay_id: params.assay_id.to_string(),
+                    run_seq: params.run_seq,
+                    verdict: AssayVerdict::SandboxFailed,
+                    reason: "SandboxFailed",
+                    message: msg,
+                    drift_class: None,
+                    rv: params.rv,
+                    has_wildcard_rbac: params.has_wildcard_rbac,
+                    has_unversioned_crd: params.has_unversioned_crd,
+                },
+                cluster,
+                sandboxes,
+            )
+            .map(Some);
+        }
+        Err(err) => return Err(err),
+    };
+
     let req = SandboxRequest {
         assay_id: params.assay_id.to_string(),
         run_seq: params.run_seq,
@@ -193,8 +232,8 @@ pub(super) fn provision_sandbox(
         observable_gvrs: params.observable_gvrs,
         images: ctx.cupel.spec.sandbox.clone(),
         pod_overrides: ctx.cupel.spec.pod_overrides.clone(),
-        target_deployment: None,
-        crds: Vec::new(),
+        target_deployment,
+        crds,
         oracle_quiet_period_secs: ctx.cupel.spec.oracle_quiet_period_seconds,
         max_settle_timeout_secs: ctx.cupel.spec.max_settle_timeout_seconds,
     };
@@ -369,12 +408,20 @@ fn finish_quiescent_assay(
                     _ => None,
                 })
                 .collect();
+            // Kubernetes increments Deployment `metadata.generation` on both
+            // `spec` and `metadata.annotations` changes. `shadow_assay` only
+            // writes brand-new fences (active fences are handled earlier by
+            // `drive_active_fence`), so even an already-zero-replica Deployment
+            // receives new fence annotations and advances its generation.
+            let post_fence_target_generation = data.target_st.generation.max(1).saturating_add(1);
             serde_json::to_string(&PersistedFencePlan {
                 assay_id: Some(data.assay_id.clone()),
                 scrub_completed: scrub_actions.is_empty(),
                 actions: scrub_actions,
                 generation: Some(ctx.generation),
                 fenced_at_secs: Some(ctx.now),
+                target_uid: Some(data.target_st.uid.clone()),
+                target_generation: Some(post_fence_target_generation),
             })
             .ok()
         } else {
@@ -977,11 +1024,12 @@ pub(super) fn poll_active_assay(
                 Err(early) => return Ok(Some(early)),
             };
             footprint.add_confirmed_managers(&active.confirmed_field_managers);
-            let frames = cluster.observation_frames(
+            let frames = cluster.observation_frames_with_quiet_period(
                 ctx.target_ns,
                 &ctx.cupel.spec.target_ref,
                 &footprint,
                 ctx.prev_last_rem_at,
+                ctx.cupel.spec.prod_quiet_period_seconds,
             )?;
             let q_verdict = evaluate_prod_quiescence(ctx, &footprint, &frames, cluster)?;
             match q_verdict {

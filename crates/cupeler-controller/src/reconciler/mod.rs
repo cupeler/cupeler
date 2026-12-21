@@ -46,8 +46,9 @@ use status::{
 };
 use target_control::{
     confirm_applied_pending_bounce, drive_active_fence, finalize_cupel, finish_interrupted_abort,
-    handle_circuit_breaker, handle_oscillation, lock_matches_spec, reconcile_pending_bounce,
-    release_lock_and_spec_target, release_target_effects, resolve_unapplied_pending_bounce_budget,
+    finish_interrupted_completed_unfence, handle_circuit_breaker, handle_oscillation,
+    lock_matches_spec, reconcile_pending_bounce, release_lock_and_spec_target,
+    release_target_effects, resolve_unapplied_pending_bounce_budget,
 };
 
 /// Finalizer placed on every `Cupel` to guarantee sandbox and fence cleanup.
@@ -78,6 +79,27 @@ fn has_ready_reason(st: &CupelStatus, reasons: &[&str]) -> bool {
     st.conditions
         .iter()
         .any(|c| c.type_ == "Ready" && reasons.contains(&c.reason.as_str()))
+}
+
+/// Upper bound on sampling requeue delay during `WaitingProdQuiescent` so
+/// long `prodQuietPeriodSeconds` values stay comfortably below
+/// `MAX_OBSERVATION_SCOPE_PROTECT_SECS` (900s), leaving >= 300s margin for
+/// LIST latency and jitter.
+pub(crate) const MAX_PROD_QUIESCENCE_POLL_SECS: u64 = 600;
+
+pub(crate) fn prod_quiescence_poll_secs(
+    quiet_period_secs: u64,
+    verdict: &QuiescenceVerdict,
+) -> u64 {
+    let q = quiet_period_secs.max(1);
+    let max_poll = (q / 2).clamp(1, MAX_PROD_QUIESCENCE_POLL_SECS);
+    match verdict {
+        QuiescenceVerdict::InsufficientSamples => max_poll,
+        QuiescenceVerdict::Settling { elapsed_quiet_secs } => {
+            q.saturating_sub(*elapsed_quiet_secs).max(1).min(max_poll)
+        }
+        _ => q,
+    }
 }
 
 fn is_settled_for_generation(st: &CupelStatus, spec: &CupelSpec, generation: i64) -> bool {
@@ -432,8 +454,13 @@ pub fn reconcile_cupel(
         return Ok(outcome);
     }
 
-    // 5b. Finalize an aborted scrub whose target unfence already landed before a restart/conflict.
+    // 5b. Finalize an aborted scrub or completed remediation whose target unfence already landed before a restart/conflict.
     if let Some(outcome) = finish_interrupted_abort(&ctx, &target_st, cluster, sandboxes)? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) =
+        finish_interrupted_completed_unfence(&ctx, &target_st, cluster, sandboxes)?
+    {
         return Ok(outcome);
     }
 
@@ -678,16 +705,19 @@ pub fn reconcile_cupel(
     }
 
     // 11. Evaluate production quiescence and oscillation/write wars.
-    let frames = cluster.observation_frames(
+    let frames = cluster.observation_frames_with_quiet_period(
         ctx.target_ns,
         &cupel.spec.target_ref,
         &footprint,
         ctx.prev_last_rem_at,
+        cupel.spec.prod_quiet_period_seconds,
     )?;
     let verdict = evaluate_prod_quiescence(&ctx, &footprint, &frames, cluster)?;
 
     match verdict {
         QuiescenceVerdict::InsufficientSamples | QuiescenceVerdict::Settling { .. } => {
+            let requeue_secs =
+                prod_quiescence_poll_secs(cupel.spec.prod_quiet_period_seconds, &verdict);
             let status = ctx
                 .status(CupelPhase::WaitingProdQuiescent)
                 .snapshot_invalidations(ctx.prev_snapshot_invalidations)
@@ -703,7 +733,7 @@ pub fn reconcile_cupel(
                 &ctx,
                 ctx.rv,
                 status,
-                ReconcileOutcome::RequeueAfterSecs(cupel.spec.prod_quiet_period_seconds.max(1)),
+                ReconcileOutcome::RequeueAfterSecs(requeue_secs),
                 cluster,
                 sandboxes,
             )

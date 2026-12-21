@@ -110,26 +110,22 @@ impl ControllerTargetInfo {
     }
 
     /// Returns `true` if the target workload's `ServiceAccount` RBAC authorizes
-    /// both reading `key` and updating/patching the `/status` subresource (or
-    /// main resource when no `/status` subresource is enabled) of `key`.
+    /// both named `get` on `key` and updating/patching the `/status` subresource
+    /// (or main resource when no `/status` subresource is enabled) of `key`.
     #[must_use]
     pub fn can_strip_status(&self, key: &cupeler_types::ObjectKey) -> bool {
-        self.allows_gvr(
-            &key.gvr,
-            key.namespace.as_deref(),
-            &["get", "list", "watch"],
-            None,
-        ) && (self.allows_gvr(
-            &key.gvr,
-            key.namespace.as_deref(),
-            &["update", "patch"],
-            Some("status"),
-        ) || self.allows_gvr(
-            &key.gvr,
-            key.namespace.as_deref(),
-            &["update", "patch"],
-            None,
-        ))
+        self.allows_gvr(&key.gvr, key.namespace.as_deref(), &["get"], None)
+            && (self.allows_gvr(
+                &key.gvr,
+                key.namespace.as_deref(),
+                &["update", "patch"],
+                Some("status"),
+            ) || self.allows_gvr(
+                &key.gvr,
+                key.namespace.as_deref(),
+                &["update", "patch"],
+                None,
+            ))
     }
 }
 
@@ -1574,6 +1570,45 @@ mod tests {
         let errs = validate_discovery_rbac(&target, &spec)
             .expect_err("deletecollection alone must fail Remediate selector validation");
         assert!(errs.iter().any(|e| e.contains("extraChildSelector")));
+    }
+
+    #[test]
+    fn can_strip_status_requires_named_get_and_allows_patch_only_status() {
+        let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let key = ObjectKey::namespaced(route_gvr, "apps", "r1");
+        let list_watch_only = ControllerTargetInfo {
+            deployment_name: "op".into(),
+            namespace: "apps".into(),
+            service_account: "op-sa".into(),
+            rbac_rules: vec![
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes".into()],
+                    verbs: vec!["list".into(), "watch".into()],
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+                RbacRule {
+                    api_groups: vec!["gateway.networking.k8s.io".into()],
+                    resources: vec!["tcproutes/status".into()],
+                    verbs: vec!["patch".into()],
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            !list_watch_only.can_strip_status(&key),
+            "list/watch without named get must not pass can_strip_status"
+        );
+
+        let mut get_and_patch = list_watch_only;
+        get_and_patch.rbac_rules[0].verbs.push("get".into());
+        assert!(
+            get_and_patch.can_strip_status(&key),
+            "named get + patch-only on status subresource must pass can_strip_status"
+        );
     }
 
     #[test]

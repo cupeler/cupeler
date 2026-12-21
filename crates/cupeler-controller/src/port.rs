@@ -76,11 +76,18 @@ pub struct PersistedFencePlan {
     /// Cluster timestamp (epoch seconds) when this fence was placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fenced_at_secs: Option<u64>,
+    /// Expected target `Deployment.metadata.uid` recorded when the fence plan was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_uid: Option<String>,
+    /// Expected post-fence target `Deployment.metadata.generation` recorded when the fence plan was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<i64>,
 }
 
 impl PersistedFencePlan {
     /// Returns `true` when all fields required to safely enforce drain timeout,
-    /// generation matching, and durable attempt accounting are present.
+    /// generation matching, target identity verification, and durable attempt
+    /// accounting are present.
     #[must_use]
     pub fn is_complete_for_resume(&self) -> bool {
         self.generation.is_some()
@@ -89,6 +96,11 @@ impl PersistedFencePlan {
                 .assay_id
                 .as_deref()
                 .is_some_and(|id| !id.trim().is_empty())
+            && self
+                .target_uid
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            && self.target_generation.is_some_and(|g| g >= 1)
     }
 }
 
@@ -121,6 +133,19 @@ impl TargetExpectedRevision {
             generation: status.generation,
         }
     }
+}
+
+/// Precondition binding a fenced scrub action (`delete_object` /
+/// `strip_object_status`) to the exact drained target `Deployment` and active
+/// fence ownership verified before executing the mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubTargetGuard {
+    /// Expected drained `Deployment` `uid` and `generation`.
+    pub expected: TargetExpectedRevision,
+    /// Expected `cupeler.org/fenced-by` owner tag (`<cupel_ns>/<cupel_name>`).
+    pub fenced_by: String,
+    /// Optional expected `assayId` recorded in `cupeler.org/fence-plan`.
+    pub assay_id: Option<String>,
 }
 
 /// Snapshot of a target controller `Deployment`'s annotations, desired replicas,
@@ -278,6 +303,20 @@ pub trait ClusterPort {
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError>;
 
+    /// Returns recent observation frames for prod quiescence & oscillation checks,
+    /// sizing scope-cache retention to cover `quiet_period_secs`.
+    fn observation_frames_with_quiet_period(
+        &self,
+        ns: &str,
+        target_ref: &TargetRef,
+        footprint: &DiscoveredFootprint,
+        since_ts: Option<u64>,
+        quiet_period_secs: u64,
+    ) -> Result<Vec<ObservationFrame>, PortError> {
+        let _ = quiet_period_secs;
+        self.observation_frames(ns, target_ref, footprint, since_ts)
+    }
+
     /// Captures a consistent snapshot of target-related cluster objects scoped
     /// to `footprint` (plus target namespace `coordination.k8s.io/v1` `Lease`s).
     ///
@@ -374,7 +413,8 @@ pub trait ClusterPort {
     ) -> Result<(), PortError>;
 
     /// Idempotently deletes an orphaned object while impersonating `target_ref`'s
-    /// `ServiceAccount` and enforcing `preconditions`.
+    /// `ServiceAccount`, verifying `guard` still matches the drained fenced
+    /// target, and enforcing `preconditions`.
     ///
     /// If an object matching `preconditions.uid` already carries
     /// `metadata.deletionTimestamp` (because a prior `DELETE` succeeded and a
@@ -384,20 +424,42 @@ pub trait ClusterPort {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError>;
 
     /// Strips controller-owned `.status` from an object while impersonating
-    /// `target_ref`'s `ServiceAccount` and enforcing `preconditions`.
+    /// `target_ref`'s `ServiceAccount`, verifying `guard` still matches the
+    /// drained fenced target, and enforcing `preconditions`.
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError>;
+
+    /// Fetches the live target `Deployment` manifest for cloning into a
+    /// scratch sandbox shadow Pod.
+    fn target_deployment(
+        &self,
+        _ns: &str,
+        _target_ref: &TargetRef,
+    ) -> Result<Option<std::sync::Arc<k8s_openapi::api::apps::v1::Deployment>>, PortError> {
+        Ok(None)
+    }
+
+    /// Fetches `apiextensions.k8s.io/v1` `CustomResourceDefinition` manifests
+    /// required to pre-seed custom resources referenced by `gvrs` into `kine`.
+    fn crd_manifests_for_gvrs(
+        &self,
+        _gvrs: &BTreeSet<GvrSelector>,
+    ) -> Result<Vec<serde_json::Value>, PortError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Watch event queued by [`InMemoryCluster`].
@@ -619,7 +681,7 @@ impl InMemoryCluster {
     }
 }
 
-fn validate_target_ref(target_ref: &TargetRef) -> Result<(), PortError> {
+pub(crate) fn validate_target_ref(target_ref: &TargetRef) -> Result<(), PortError> {
     if !target_ref.is_supported_deployment() {
         return Err(PortError::Invalid(format!(
             "unsupported targetRef {}/{} {:?}",
@@ -669,7 +731,27 @@ fn restore_pre_fence_replicas(w: &mut TargetWorkloadState) -> bool {
     w.replicas != before
 }
 
-fn ensure_target_control_ownership(
+pub(crate) fn ensure_target_not_fenced_or_circuit_broken(
+    annotations: &BTreeMap<String, String>,
+    ns: &str,
+    target_name: &str,
+) -> Result<(), PortError> {
+    let has_fence = annotations.contains_key(FENCED_BY_ANNOTATION)
+        || annotations.contains_key(FENCE_PLAN_ANNOTATION);
+    let has_breaker = annotations
+        .get(CIRCUIT_BROKEN_ANNOTATION)
+        .map(String::as_str)
+        == Some("true")
+        || annotations.contains_key(CIRCUIT_BROKEN_BY_ANNOTATION);
+    if has_fence || has_breaker {
+        return Err(PortError::Conflict(format!(
+            "target {ns}/{target_name} is fenced or circuit-broken before bounce"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_target_control_ownership(
     annotations: &BTreeMap<String, String>,
     ns: &str,
     target_name: &str,
@@ -726,6 +808,41 @@ fn ensure_target_control_ownership(
         return Err(PortError::Conflict(format!(
             "target {ns}/{target_name} already circuit-broken"
         )));
+    }
+    Ok(())
+}
+
+fn verify_scrub_target_guard(
+    w: &TargetWorkloadState,
+    target_ns: &str,
+    target_name: &str,
+    guard: &ScrubTargetGuard,
+) -> Result<(), PortError> {
+    verify_expected_target(w, target_ns, target_name, &guard.expected)?;
+    if w.replicas != 0 {
+        return Err(PortError::Conflict(format!(
+            "target {target_ns}/{target_name} is not scaled to zero before scrub (replicas={})",
+            w.replicas
+        )));
+    }
+    if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(guard.fenced_by.as_str())
+    {
+        return Err(PortError::Conflict(format!(
+            "target {target_ns}/{target_name} is no longer fenced by {}",
+            guard.fenced_by
+        )));
+    }
+    if let Some(expected_assay) = guard.assay_id.as_deref() {
+        let actual_assay = w
+            .annotations
+            .get(FENCE_PLAN_ANNOTATION)
+            .and_then(|raw| serde_json::from_str::<PersistedFencePlan>(raw).ok())
+            .and_then(|p| p.assay_id);
+        if actual_assay.as_deref() != Some(expected_assay) {
+            return Err(PortError::Conflict(format!(
+                "target {target_ns}/{target_name} fence plan assayId mismatch: expected {expected_assay}, actual {actual_assay:?}"
+            )));
+        }
     }
     Ok(())
 }
@@ -989,6 +1106,15 @@ impl ClusterPort for InMemoryCluster {
         if !target_ns.is_empty() {
             referenced_namespaces.insert(target_ns.to_string());
         }
+        for scope in footprint.creatable_output_scopes.values() {
+            if let cupeler_core::discovery::ResourceScope::Namespaces(ns_set) = scope {
+                for ns in ns_set {
+                    if !ns.is_empty() {
+                        referenced_namespaces.insert(ns.clone());
+                    }
+                }
+            }
+        }
         let ns_gvr = GvrSelector {
             group: String::new(),
             version: "v1".into(),
@@ -1035,21 +1161,36 @@ impl ClusterPort for InMemoryCluster {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
         ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, fenced_by, false)?;
+        let mut changed = false;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+            changed = true;
         }
-        w.annotations.insert(pause_annotation.into(), "true".into());
+        changed |= w
+            .annotations
+            .insert(pause_annotation.into(), "true".into())
+            .as_deref()
+            != Some("true");
         if let Some(owner) = fenced_by {
-            w.annotations
-                .insert(FENCED_BY_ANNOTATION.into(), owner.into());
+            changed |= w
+                .annotations
+                .insert(FENCED_BY_ANNOTATION.into(), owner.into())
+                .as_deref()
+                != Some(owner);
         }
         if let Some(plan) = fence_plan_json {
-            w.annotations
-                .insert(FENCE_PLAN_ANNOTATION.into(), plan.into());
+            changed |= w
+                .annotations
+                .insert(FENCE_PLAN_ANNOTATION.into(), plan.into())
+                .as_deref()
+                != Some(plan);
         }
         if w.replicas != 0 {
             w.replicas = 0;
+            changed = true;
+        }
+        if changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         w.surge_replicas = 0;
@@ -1078,10 +1219,20 @@ impl ClusterPort for InMemoryCluster {
                 scrub_completed: true,
                 generation: None,
                 fenced_at_secs: None,
+                target_uid: None,
+                target_generation: None,
             });
         plan.scrub_completed = true;
+        let mut changed = false;
         if let Ok(encoded) = serde_json::to_string(&plan) {
-            w.annotations.insert(FENCE_PLAN_ANNOTATION.into(), encoded);
+            changed |= w
+                .annotations
+                .insert(FENCE_PLAN_ANNOTATION.into(), encoded.clone())
+                .as_deref()
+                != Some(encoded.as_str());
+        }
+        if changed {
+            w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
     }
@@ -1095,14 +1246,16 @@ impl ClusterPort for InMemoryCluster {
         restart_token: &str,
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
+        let mut anns_changed = false;
         if let Some(expected_owner) = fenced_by {
             if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) != Some(expected_owner) {
                 return Ok(());
             }
-            w.annotations.remove(FENCED_BY_ANNOTATION);
+            anns_changed |= w.annotations.remove(FENCED_BY_ANNOTATION).is_some();
         }
-        w.annotations.remove(pause_annotation);
-        w.annotations.remove(FENCE_PLAN_ANNOTATION);
+        anns_changed |= w.annotations.remove(pause_annotation).is_some();
+        anns_changed |= w.annotations.remove(FENCE_PLAN_ANNOTATION).is_some();
+        anns_changed |= w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION);
         let replicas_changed = restore_pre_fence_replicas(w);
         w.fence_drain_pending = false;
         w.terminating_replicas = None;
@@ -1113,7 +1266,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
             template_changed = prev.as_deref() != Some(restart_token);
         }
-        if replicas_changed || template_changed {
+        if replicas_changed || anns_changed || template_changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
@@ -1128,6 +1281,7 @@ impl ClusterPort for InMemoryCluster {
     ) -> Result<(), PortError> {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
+        ensure_target_not_fenced_or_circuit_broken(&w.annotations, ns, &target_ref.name)?;
         let prev = w
             .template_annotations
             .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
@@ -1150,23 +1304,42 @@ impl ClusterPort for InMemoryCluster {
         let w = self.workload_mut(ns, target_ref)?;
         verify_expected_target(w, ns, &target_ref.name, expected)?;
         ensure_target_control_ownership(&w.annotations, ns, &target_ref.name, Some(owner), true)?;
+        let mut changed = false;
         if !w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION) {
             w.annotations
                 .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+            changed = true;
         }
-        w.annotations
-            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into());
-        w.annotations
-            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into());
-        w.annotations
-            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), generation.to_string());
-        w.annotations.insert(pause_annotation.into(), "true".into());
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into())
+            .as_deref()
+            != Some("true");
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), owner.into())
+            .as_deref()
+            != Some(owner);
+        let gen_str = generation.to_string();
+        changed |= w
+            .annotations
+            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), gen_str.clone())
+            .as_deref()
+            != Some(gen_str.as_str());
+        changed |= w
+            .annotations
+            .insert(pause_annotation.into(), "true".into())
+            .as_deref()
+            != Some("true");
         if allow_scale_zero {
             if w.replicas != 0 {
                 w.replicas = 0;
-                w.generation = w.generation.max(1).saturating_add(1);
+                changed = true;
             }
             w.surge_replicas = 0;
+        }
+        if changed {
+            w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
     }
@@ -1187,10 +1360,15 @@ impl ClusterPort for InMemoryCluster {
         {
             return Ok(());
         }
-        w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
-        w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
-        w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
-        w.annotations.remove(pause_annotation);
+        let mut anns_changed = false;
+        anns_changed |= w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION).is_some();
+        anns_changed |= w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION).is_some();
+        anns_changed |= w
+            .annotations
+            .remove(CIRCUIT_BROKEN_GEN_ANNOTATION)
+            .is_some();
+        anns_changed |= w.annotations.remove(pause_annotation).is_some();
+        anns_changed |= w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION);
         let replicas_changed = restore_pre_fence_replicas(w);
         let mut template_changed = false;
         if w.replicas > 0 {
@@ -1199,7 +1377,7 @@ impl ClusterPort for InMemoryCluster {
                 .insert(RESTARTED_GEN_ANNOTATION.into(), restart_token.into());
             template_changed = prev.as_deref() != Some(restart_token);
         }
-        if replicas_changed || template_changed {
+        if replicas_changed || anns_changed || template_changed {
             w.generation = w.generation.max(1).saturating_add(1);
         }
         Ok(())
@@ -1209,11 +1387,13 @@ impl ClusterPort for InMemoryCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        let info = &self.workload(target_ns, target_ref)?.info;
-        if !info.can_delete_object(key) {
+        let w = self.workload(target_ns, target_ref)?;
+        verify_scrub_target_guard(w, target_ns, &target_ref.name, guard)?;
+        if !w.info.can_delete_object(key) {
             return Err(PortError::Forbidden(key.to_string()));
         }
         let Some(obj) = self.objects.get(key) else {
@@ -1266,15 +1446,14 @@ impl ClusterPort for InMemoryCluster {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
-        let allowed = self
-            .workload(target_ns, target_ref)?
-            .info
-            .can_strip_status(key);
-        if !allowed {
+        let w = self.workload(target_ns, target_ref)?;
+        verify_scrub_target_guard(w, target_ns, &target_ref.name, guard)?;
+        if !w.info.can_strip_status(key) {
             return Err(PortError::Forbidden(key.to_string()));
         }
 
@@ -1563,10 +1742,16 @@ mod tests {
                 },
                 uid: "u1".into(),
                 generation: 1,
-                replicas: 1,
+                replicas: 0,
                 fence_drain_pending: false,
                 terminating_replicas: None,
-                annotations: BTreeMap::new(),
+                annotations: BTreeMap::from([
+                    (FENCED_BY_ANNOTATION.into(), "ns/cpl".into()),
+                    (
+                        FENCE_PLAN_ANNOTATION.into(),
+                        r#"{"assayId":"a1","actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1}"#.into(),
+                    ),
+                ]),
                 template_annotations: BTreeMap::new(),
                 write_war_active: false,
                 contested_key: None,
@@ -1594,10 +1779,15 @@ mod tests {
             uid: Some("svc-1".into()),
             resource_version: Some("10".into()),
         };
+        let guard = ScrubTargetGuard {
+            expected: TargetExpectedRevision::new("u1", 1),
+            fenced_by: "ns/cpl".into(),
+            assay_id: Some("a1".into()),
+        };
 
         // First DELETE stamps deletionTimestamp and bumps resourceVersion.
         cluster
-            .delete_object("ns", &target_ref, &svc_key, &pre)
+            .delete_object("ns", &target_ref, &guard, &svc_key, &pre)
             .expect("first delete");
         let after = cluster.objects.get(&svc_key).expect("still finalizing");
         assert!(after.raw.pointer("/metadata/deletionTimestamp").is_some());
@@ -1605,7 +1795,7 @@ mod tests {
 
         // Retry with original preconditions succeeds idempotently instead of 409 Conflict.
         cluster
-            .delete_object("ns", &target_ref, &svc_key, &pre)
+            .delete_object("ns", &target_ref, &guard, &svc_key, &pre)
             .expect("idempotent retry");
     }
 
@@ -1647,5 +1837,61 @@ mod tests {
             .snapshot_cluster(&fp, "minkgw-system")
             .expect("snapshot unseedable");
         assert!(!snap_unseedable.objects.contains_key(&target_ns_key));
+    }
+
+    #[test]
+    fn bounce_target_pods_rejects_fenced_and_circuit_broken_targets() {
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            namespace: Some("apps".into()),
+            name: "demo-op".into(),
+        };
+        let rev = TargetExpectedRevision::new("u1", 1);
+
+        for (label, ann_key, ann_val) in [
+            ("fenced-by", FENCED_BY_ANNOTATION, "apps/cupel-a"),
+            ("fence-plan", FENCE_PLAN_ANNOTATION, "{}"),
+            ("circuit-broken", CIRCUIT_BROKEN_ANNOTATION, "true"),
+            (
+                "circuit-broken-by",
+                CIRCUIT_BROKEN_BY_ANNOTATION,
+                "apps/cupel-a",
+            ),
+        ] {
+            let mut cluster = InMemoryCluster::default();
+            let mut annotations = BTreeMap::new();
+            annotations.insert(ann_key.into(), ann_val.into());
+            cluster.workloads.insert(
+                ("apps".into(), "demo-op".into()),
+                TargetWorkloadState {
+                    info: ControllerTargetInfo::default(),
+                    uid: "u1".into(),
+                    generation: 1,
+                    replicas: 1,
+                    fence_drain_pending: false,
+                    terminating_replicas: None,
+                    annotations,
+                    template_annotations: BTreeMap::new(),
+                    write_war_active: false,
+                    contested_key: None,
+                    rollout_pending: false,
+                    surge_replicas: 0,
+                    unavailable_replicas: 0,
+                },
+            );
+            let err = cluster
+                .bounce_target_pods("apps", &target_ref, &rev, "tok-blocked")
+                .expect_err(&format!("{label} target must reject bounce"));
+            assert!(
+                matches!(err, PortError::Conflict(_)),
+                "expected Conflict for {label}, got {err:?}"
+            );
+            assert_eq!(
+                cluster.workloads[&("apps".into(), "demo-op".into())].generation,
+                1,
+                "rejected bounce for {label} must not bump generation"
+            );
+        }
     }
 }

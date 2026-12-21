@@ -2,6 +2,7 @@
 //! Stable Reconciliation (ESR) verifier.
 
 pub mod esr_checker;
+pub mod kube_port;
 pub mod port;
 pub mod reconciler;
 

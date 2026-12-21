@@ -479,19 +479,21 @@ impl ClusterPort for ModelClusterPort {
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         preconditions: &ObjectPreconditions,
     ) -> Result<(), PortError> {
         self.check_sticky_scrub_fault()?;
         self.consume_fault()?;
         self.inner
-            .delete_object(target_ns, target_ref, key, preconditions)
+            .delete_object(target_ns, target_ref, guard, key, preconditions)
     }
 
     fn strip_object_status(
         &mut self,
         target_ns: &str,
         target_ref: &TargetRef,
+        guard: &crate::port::ScrubTargetGuard,
         key: &ObjectKey,
         rules: &[StatusStripRule],
         preconditions: &ObjectPreconditions,
@@ -499,7 +501,7 @@ impl ClusterPort for ModelClusterPort {
         self.check_sticky_scrub_fault()?;
         self.consume_fault()?;
         self.inner
-            .strip_object_status(target_ns, target_ref, key, rules, preconditions)
+            .strip_object_status(target_ns, target_ref, guard, key, rules, preconditions)
     }
 }
 
@@ -1177,11 +1179,24 @@ impl Sim {
                     } else if current_wait_sig.is_none()
                         || self.controller.last_wait_advance_sig != current_wait_sig
                     {
+                        let is_waiting_prod_quiet =
+                            current_wait_sig.as_ref().is_some_and(|(p, r)| {
+                                *p == CupelPhase::WaitingProdQuiescent
+                                    && r == "WaitingProdQuiescent"
+                            });
                         self.controller.last_wait_advance_sig = current_wait_sig;
-                        if let Some(due) = due_hint
-                            && due > self.cluster.inner.now_secs
-                        {
-                            self.cluster.inner.now_secs = due;
+                        let target_ts = if is_waiting_prod_quiet {
+                            let full_quiet = self
+                                .cluster
+                                .inner
+                                .now_secs
+                                .saturating_add(c.spec.prod_quiet_period_seconds);
+                            due_hint.map_or(full_quiet, |d| d.max(full_quiet))
+                        } else {
+                            due_hint.unwrap_or(self.cluster.inner.now_secs)
+                        };
+                        if target_ts > self.cluster.inner.now_secs {
+                            self.cluster.inner.now_secs = target_ts;
                         }
                     }
                 } else if let Some(due) = due_hint
