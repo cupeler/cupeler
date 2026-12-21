@@ -90,6 +90,160 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+      - name: Verify Dockerfile builder stage inputs
+        if: matrix.arch == 'x86_64' && hashFiles('Dockerfile') != ''
+        run: |
+          ctx="$(mktemp -d)"
+          trap 'rm -rf "$ctx"' EXIT
+          python3 - "$ctx" <<'PY'
+          import os
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          ctx = Path(sys.argv[1])
+
+          def strip_leading_rel(s: str) -> str:
+              while s.startswith("./"):
+                  s = s[2:]
+              return s.lstrip("/")
+
+          def parse_dockerignore(path: Path):
+              rules = []
+              if not path.exists():
+                  return rules
+              for raw in path.read_text().splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  negated = line.startswith("!")
+                  if negated:
+                      line = line[1:].strip()
+                  line = strip_leading_rel(line).rstrip("/")
+                  if not line:
+                      continue
+                  rules.append((negated, line))
+              return rules
+
+          def glob_to_regex(pattern: str) -> re.Pattern:
+              out = ["^"]
+              i = 0
+              n = len(pattern)
+              while i < n:
+                  if pattern[i:i + 3] == "**/":
+                      out.append("(?:.*/)?")
+                      i += 3
+                  elif pattern[i:i + 2] == "**":
+                      out.append(".*")
+                      i += 2
+                  elif pattern[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif pattern[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(pattern[i]))
+                      i += 1
+              out.append("$")
+              return re.compile("".join(out))
+
+          rules = [(neg, glob_to_regex(pat)) for neg, pat in parse_dockerignore(root / ".dockerignore")]
+
+          def is_ignored(rel: str) -> bool:
+              norm = strip_leading_rel(rel.replace("\\", "/"))
+              parts = norm.split("/")
+              prefixes = ["/".join(parts[:i + 1]) for i in range(len(parts))]
+              excluded = False
+              for neg, regex in rules:
+                  if any(regex.match(p) for p in prefixes):
+                      excluded = not neg
+              return excluded
+
+          # Join backslash-continued lines in Dockerfile and collect builder-stage COPYs.
+          logical = []
+          current = ""
+          for raw in (root / "Dockerfile").read_text().splitlines():
+              stripped_start = raw.lstrip()
+              if stripped_start.startswith("#") or (not current and not stripped_start):
+                  continue
+              stripped_end = raw.rstrip()
+              if stripped_end.endswith("\\"):
+                  current += stripped_end[:-1].rstrip() + " "
+              else:
+                  current += stripped_end
+                  done = current.strip()
+                  if done:
+                      logical.append(done)
+                  current = ""
+          if current.strip():
+              logical.append(current.strip())
+
+          stage = 0
+          copies = []
+          for line in logical:
+              tokens = line.split()
+              cmd = tokens[0].upper()
+              if cmd == "FROM":
+                  stage += 1
+                  if stage >= 2:
+                      break
+                  continue
+              if stage == 1 and cmd == "COPY":
+                  cross_stage = False
+                  args = []
+                  for tok in tokens[1:]:
+                      if tok.startswith("--"):
+                          if tok.startswith("--from="):
+                              cross_stage = True
+                          continue
+                      args.append(tok)
+                  if cross_stage:
+                      continue
+                  if len(args) < 2:
+                      raise SystemExit(f"Invalid COPY instruction: {line!r}")
+                  copies.append((args[:-1], args[-1]))
+
+          if not copies:
+              raise SystemExit("No COPY instructions found in Dockerfile builder stage")
+
+          has_negations = any(neg for neg, _ in rules)
+          for srcs, dest in copies:
+              dest_rel = strip_leading_rel(dest).rstrip("/")
+              dest_root = ctx if dest_rel in ("", ".") else ctx / dest_rel
+              for src in srcs:
+                  src_rel = strip_leading_rel(src).rstrip("/")
+                  if is_ignored(src_rel):
+                      continue
+                  src_path = root / src_rel
+                  if not src_path.exists():
+                      raise SystemExit(f"Missing COPY source in Dockerfile: {src_rel}")
+                  if src_path.is_dir():
+                      dest_root.mkdir(parents=True, exist_ok=True)
+                      for dirpath, dirnames, filenames in os.walk(src_path):
+                          dir_rel = Path(dirpath).relative_to(root).as_posix()
+                          if not has_negations:
+                              dirnames[:] = [d for d in dirnames if not is_ignored(f"{dir_rel}/{d}")]
+                          for fname in filenames:
+                              f_path = Path(dirpath) / fname
+                              f_rel = f_path.relative_to(root).as_posix()
+                              if is_ignored(f_rel):
+                                  continue
+                              target = dest_root / f_path.relative_to(src_path)
+                              target.parent.mkdir(parents=True, exist_ok=True)
+                              shutil.copy2(f_path, target)
+                  else:
+                      dest_root.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(src_path, dest_root / src_path.name)
+
+          for required in ("Cargo.toml", "Cargo.lock", "README.md", "crates"):
+              if not (ctx / required).exists():
+                  raise SystemExit(f"Staged Dockerfile builder context missing required input: {required}")
+          PY
+          cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"
+
   # Runs instead of the build and test jobs when only documentation
   # changed. The README is the crate's rustdoc (crates/cupeler/src/lib.rs
   # includes it), so its doctests and links are still checked, and on main so

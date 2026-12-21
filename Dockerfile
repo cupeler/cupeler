@@ -13,7 +13,7 @@ FROM rust:1.100.1-bookworm AS builder
 
 WORKDIR /usr/src/cupeler
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols

@@ -4,16 +4,16 @@
 
 - **Phase:** 4 — Production Kubernetes manifests, least-privilege RBAC, hardened `Deployment`, example `Cupel` resources, multi-arch `Dockerfile`, and manifest/E2E verification suite
 - **Branch:** `antigravity/add-deploy-and-e2e`
-- **Stacked base:** `antigravity/add-controller-runtime` (`0c938d8`, PR #6 with round-1/2/3/4 Gemini and Astra fixes)
+- **Stacked base:** `antigravity/add-controller-runtime` (`364abea`, PR #6 with round-1/2/3/4 Gemini and Astra fixes)
 - **Prior PR references:**
-  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`f13b918`)
-  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `0c938d8`)
-  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `0c938d8`; commits `8655c0e`, `95db5b5`, `00aa085`, plus round-3 fixes)
+  - Phase 2b (`KubeClusterPort`): [`cupeler/cupeler#5`](https://github.com/cupeler/cupeler/pull/5) (`46fe349`)
+  - Phase 3 (`cupeler run` runtime): PR #6 (`antigravity/add-controller-runtime`, `364abea`)
+  - Phase 4 (this branch): `antigravity/add-deploy-and-e2e` (rebased onto `364abea`; commits `27a3024`, `8cad6d7`, `1c389b3`, `463141a`, plus round-4 fixes)
 
 ## Deliverables & Key Invariants
 
 1. **`deploy/crd.yaml`**
-   - Generated directly from `cargo run --offline --locked --bin cupeler -- crd` (901 lines).
+   - Generated directly from `cargo run --offline --locked --bin cupeler -- crd` (902 lines, reflecting `maximum: 3600` on `prodQuietPeriodSeconds` from PR #5 `46fe349`).
    - Byte-for-byte parity enforced by `deploy_crd_matches_generated_cupel_crd_exactly`.
 
 2. **`deploy/namespace.yaml`**
@@ -92,16 +92,24 @@
 1. **Astra P2 (`4993146617`, `deploy/rbac.yaml:39`) — Scoped opt-in namespaced `Secret` snapshot RBAC & footprint test:** Added `deploy/rbac-secret-snapshots-example.yaml` (not part of the default install) defining a namespaced `Role`/`RoleBinding` (`cupeler-controller-secret-snapshots` in `apps-system`) granting read-only `get`/`list` on `""/secrets` only inside approved input namespaces, referenced it from `deploy/rbac.yaml`, documented both opt-in manifests (`deploy/rbac-custom-crds-example.yaml` and `deploy/rbac-secret-snapshots-example.yaml`) in `README.md`, `docs/architecture.md`, and this note, and added `namespaced_secret_and_custom_crd_opt_in_rbac_matches_footprint` in `crates/cupeler/tests/live_e2e.rs` verifying default, opt-in, and combined RBAC scopes.
 2. **Astra P2 (`4993146618`, `crates/cupeler/tests/live_e2e.rs:1424`) — Synchronized mock watch subscriber & zero-error assertions:** Updated `runtime_drives_watch_reconcile_http_metrics_and_leadership_loss` to wait until `watch_tx.receiver_count() > 0` before emitting `ADDED`, assert `delivered >= 1`, and assert `cupeler_reconcile_errors_total == Some(0)` after `cupeler_reconciles_total >= 1`. Also asserted `cupeler_reconcile_errors_total == Some(0)` on both replicas and the surviving replica after failover in `ha_two_replica_readiness_and_rolling_restart_failover`.
 
+### Round-4 Astra P1 Fix & Builder-Input Verification
+
+1. **Astra P1 (`4995517554`, `Dockerfile:16`) — Copy `README.md` into builder stage:** Updated `COPY Cargo.toml Cargo.lock ./` to `COPY Cargo.toml Cargo.lock README.md ./` so `#![doc = include_str!("../../../README.md")]` in `crates/cupeler/src/lib.rs` resolves inside the Docker builder stage.
+2. **Regenerated `deploy/crd.yaml`:** Re-ran `cargo run --offline --locked --bin cupeler -- crd > deploy/crd.yaml` (902 lines) so `prodQuietPeriodSeconds` includes `maximum: 3600.0` (and updated description `` `1..=3600` ``) from PR #5 `46fe349`, keeping `deploy_crd_matches_generated_cupel_crd_exactly` passing byte-for-byte.
+3. **Builder-input test (`crates/cupeler/tests/live_e2e.rs`):** Added `dockerfile_builder_copies_all_required_compile_inputs`, which parses `.dockerignore` and `Dockerfile`'s builder-stage `COPY` instructions, asserts `Cargo.toml`, `Cargo.lock`, `README.md`, and `crates` are copied and not excluded, stages strictly the filtered builder inputs into a `tempfile::tempdir()`, walks every `.rs` file under `crates/` to verify all `include_str!` / `include_bytes!` targets exist in the staged context (including `README.md`), and runs `cargo metadata --offline --locked --no-deps --manifest-path <stage>/Cargo.toml`.
+4. **CI builder-stage verification (`.github/workflows/ci.yml`):** Added `"Verify Dockerfile builder stage inputs"` in the `rust` job (gated on `matrix.arch == 'x86_64' && hashFiles('Dockerfile') != ''`) right after `"Build docs"`. It stages strictly the `.dockerignore`-filtered `Dockerfile` builder `COPY` inputs into a temporary directory via `python3` (cleaned up on `EXIT` via `trap`) and runs `cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"` with no Docker Hub pull dependency.
+
 ## E2E & Manifest Verification Suite (`crates/cupeler/tests/live_e2e.rs`)
 
-Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `cupeler::cli::run_cli`, `cupeler_controller` public APIs including `run_controller_with_ports_and_bound_addr`, `InMemoryCluster`, `InMemorySandboxBackend`, `futures`, `serde_yaml_ng`, `serde_json`, and `tokio::net::{TcpListener, TcpStream}`).
+Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `cupeler::cli::run_cli`, `cupeler_controller` public APIs including `run_controller_with_ports_and_bound_addr`, `InMemoryCluster`, `InMemorySandboxBackend`, `futures`, `serde_yaml_ng`, `serde_json`, `tempfile`, and `tokio::net::{TcpListener, TcpStream}`).
 
-- **Manifest & RBAC matcher tests (5):**
+- **Manifest, RBAC matcher & Dockerfile builder tests (6):**
   - `deploy_crd_matches_generated_cupel_crd_exactly`
   - `deploy_examples_pass_cupeler_validate`
   - `deploy_manifests_satisfy_security_rbac_and_network_policy_invariants`
   - `rbac_matcher_evaluates_wildcards_and_subresources`
   - `namespaced_secret_and_custom_crd_opt_in_rbac_matches_footprint`
+  - `dockerfile_builder_copies_all_required_compile_inputs`
 - **Deterministic state-machine E2E tests (5):**
   - `e2e_audit_clean_converges`
   - `e2e_remediate_missing_child_bounces_and_reassays_to_converged`
@@ -114,17 +122,18 @@ Zero new dependencies or `Cargo.toml`/`Cargo.lock` changes were needed (reuses `
 
 ## Verification Results
 
-All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warnings:
+All 6 `AGENTS.md` checks passed offline with `--offline --locked` and zero warnings (plus the CI builder-stage script tested locally in an isolated temp dir):
 
 - `cargo fmt --all -- --check`: passed
 - `cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings`: passed
-- `cargo test --offline --workspace --all-targets --all-features --locked`: **302 passed, 0 failed**
+- `cargo test --offline --workspace --all-targets --all-features --locked`: **305 passed, 0 failed**
   - `cupeler` (lib): 9 passed (`bin`: 0)
-  - `cupeler` (`tests/live_e2e.rs`): 12 passed (5 manifest/RBAC + 5 state-machine E2E + 2 runtime/HA E2E)
-  - `cupeler-controller`: 165 passed (152 unit + 13 ESR model tests)
+  - `cupeler` (`tests/live_e2e.rs`): 13 passed (6 manifest/RBAC/Dockerfile + 5 state-machine E2E + 2 runtime/HA E2E)
+  - `cupeler-controller`: 167 passed (154 unit + 13 ESR model tests)
   - `cupeler-core`: 72 passed
   - `cupeler-sandbox`: 36 passed
   - `cupeler-types`: 8 passed
 - `cargo test --offline --workspace --doc --all-features --locked`: 0 passed, 0 failed
 - `RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features --locked`: passed
-- `cargo coverage --offline --locked`: **92.65% line coverage** (30,328 lines, 2,229 missed; gate `>= 85%`), 92.53% region coverage, 89.23% function coverage
+- `cargo coverage --offline --locked`: **92.65% line coverage** (30,354 lines, 2,230 missed; gate `>= 85%`), 92.53% region coverage (33,039 regions, 2,467 missed), 89.34% function coverage (2,064 functions, 220 missed)
+- CI builder-stage verification (`python3` staging + `cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"`): passed (1m 06s in clean temp dir)

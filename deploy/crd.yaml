@@ -300,8 +300,9 @@ spec:
                 type: object
               prodQuietPeriodSeconds:
                 default: 30
-                description: Required quiet window in prod before snapshotting inputs.
+                description: Required quiet window in prod before snapshotting inputs (`1..=3600`).
                 format: uint64
+                maximum: 3600.0
                 minimum: 1.0
                 type: integer
               remediation:

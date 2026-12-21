@@ -1902,3 +1902,528 @@ fn ha_two_replica_readiness_and_rolling_restart_failover() {
         let _ = api_task.await;
     });
 }
+
+struct DockerignoreRule {
+    negated: bool,
+    pattern: String,
+}
+
+fn parse_dockerignore(content: &str) -> Vec<DockerignoreRule> {
+    content
+        .lines()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, trimmed),
+            };
+            let cleaned = rest
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/');
+            if cleaned.is_empty() {
+                return None;
+            }
+            Some(DockerignoreRule {
+                negated,
+                pattern: cleaned.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn dockerignore_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+
+    fn inner(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        if pi == p.len() {
+            return ti == t.len();
+        }
+        if p[pi] == '*' && pi + 1 < p.len() && p[pi + 1] == '*' {
+            let mut next_pi = pi + 2;
+            if next_pi < p.len() && p[next_pi] == '/' {
+                next_pi += 1;
+                if inner(p, t, next_pi, ti) {
+                    return true;
+                }
+                for j in ti..t.len() {
+                    if t[j] == '/' && inner(p, t, next_pi, j + 1) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            for j in ti..=t.len() {
+                if inner(p, t, next_pi, j) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match p[pi] {
+            '*' => {
+                if inner(p, t, pi + 1, ti) {
+                    return true;
+                }
+                let mut j = ti;
+                while j < t.len() && t[j] != '/' {
+                    j += 1;
+                    if inner(p, t, pi + 1, j) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => ti < t.len() && t[ti] != '/' && inner(p, t, pi + 1, ti + 1),
+            c => ti < t.len() && t[ti] == c && inner(p, t, pi + 1, ti + 1),
+        }
+    }
+
+    inner(&p, &t, 0, 0)
+}
+
+fn dockerignore_excludes(rules: &[DockerignoreRule], rel_path: &str) -> bool {
+    let norm = rel_path.trim_start_matches("./").trim_start_matches('/');
+    let mut prefixes: Vec<&str> = Vec::new();
+    for (idx, ch) in norm.char_indices() {
+        if ch == '/' {
+            prefixes.push(&norm[..idx]);
+        }
+    }
+    prefixes.push(norm);
+
+    let mut excluded = false;
+    for rule in rules {
+        if prefixes
+            .iter()
+            .any(|candidate| dockerignore_glob_match(&rule.pattern, candidate))
+        {
+            excluded = !rule.negated;
+        }
+    }
+    excluded
+}
+
+fn join_dockerfile_lines(content: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    for raw in content.lines() {
+        let trimmed_start = raw.trim_start();
+        if trimmed_start.starts_with('#') || (current.is_empty() && trimmed_start.is_empty()) {
+            continue;
+        }
+        let trimmed_end = raw.trim_end();
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            current.push_str(without_slash.trim_end());
+            current.push(' ');
+        } else {
+            current.push_str(trimmed_end);
+            let done = std::mem::take(&mut current).trim().to_owned();
+            if !done.is_empty() {
+                logical.push(done);
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        logical.push(current.trim().to_owned());
+    }
+    logical
+}
+
+fn parse_builder_copy_instructions(dockerfile: &str) -> Vec<(Vec<String>, String)> {
+    let mut stages = 0usize;
+    let mut copies = Vec::new();
+    for line in join_dockerfile_lines(dockerfile) {
+        let mut parts = line.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            continue;
+        };
+        if cmd.eq_ignore_ascii_case("FROM") {
+            stages += 1;
+            if stages >= 2 {
+                break;
+            }
+            continue;
+        }
+        if stages == 1 && cmd.eq_ignore_ascii_case("COPY") {
+            let mut is_cross_stage = false;
+            let mut args = Vec::new();
+            for tok in parts {
+                if let Some(flag) = tok.strip_prefix("--") {
+                    if flag.starts_with("from=") {
+                        is_cross_stage = true;
+                    }
+                    continue;
+                }
+                args.push(tok.to_owned());
+            }
+            if is_cross_stage {
+                continue;
+            }
+            assert!(
+                args.len() >= 2,
+                "Dockerfile COPY instruction must have source and destination: {line:?}"
+            );
+            let dest = args.pop().expect("dest");
+            copies.push((args, dest));
+        }
+    }
+    copies
+}
+
+fn copy_filtered_dir(
+    repo_root: &std::path::Path,
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    rules: &[DockerignoreRule],
+) {
+    for entry in fs::read_dir(src_dir).unwrap_or_else(|e| panic!("read {}: {e}", src_dir.display()))
+    {
+        let entry = entry.expect("dir entry");
+        let src_path = entry.path();
+        let rel = src_path
+            .strip_prefix(repo_root)
+            .expect("relative to repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if dockerignore_excludes(rules, &rel) && !rules.iter().any(|r| r.negated) {
+            continue;
+        }
+        let dst_path = dst_dir.join(entry.file_name());
+        let file_type = entry.file_type().expect("file type");
+        if file_type.is_dir() {
+            copy_filtered_dir(repo_root, &src_path, &dst_path, rules);
+        } else if file_type.is_file() && !dockerignore_excludes(rules, &rel) {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::copy(&src_path, &dst_path).unwrap_or_else(|e| {
+                panic!("copy {} -> {}: {e}", src_path.display(), dst_path.display())
+            });
+        }
+    }
+}
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let file_type = entry.file_type().expect("file type");
+        if file_type.is_dir() {
+            collect_rs_files(&path, out);
+        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn read_rust_string_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) == Some(&b'"') {
+        let mut i = start + 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    let next = bytes[i + 1];
+                    match next {
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'\\' => out.push('\\'),
+                        b'"' => out.push('"'),
+                        b'\'' => out.push('\''),
+                        b'0' => out.push('\0'),
+                        other => out.push(other as char),
+                    }
+                    i += 2;
+                }
+                b'"' => return Some((out, i + 1)),
+                _ => {
+                    let ch = std::str::from_utf8(&bytes[i..]).ok()?.chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        return None;
+    }
+    if bytes.get(start) == Some(&b'r') {
+        let mut i = start + 1;
+        let mut hashes = 0usize;
+        while bytes.get(i) == Some(&b'#') {
+            hashes += 1;
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        i += 1;
+        let content_start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'"'
+                && i + hashes < bytes.len()
+                && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+            {
+                let content = std::str::from_utf8(&bytes[content_start..i]).ok()?;
+                return Some((content.to_owned(), i + 1 + hashes));
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn extract_include_macro_paths(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut found = Vec::new();
+
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < bytes.len() {
+        // Line comment
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (nested)
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`)
+        if (bytes[i] == b'r'
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && (bytes.get(i + 1) == Some(&b'"') || bytes.get(i + 1) == Some(&b'#')))
+            || (bytes[i] == b'b'
+                && bytes.get(i + 1) == Some(&b'r')
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+                && (bytes.get(i + 2) == Some(&b'"') || bytes.get(i + 2) == Some(&b'#')))
+        {
+            let r_pos = if bytes[i] == b'b' { i + 1 } else { i };
+            if let Some((_, end)) = read_rust_string_literal(bytes, r_pos) {
+                i = end;
+                continue;
+            }
+        }
+        // Normal string literal (`"..."` or `b"..."`)
+        if bytes[i] == b'"' {
+            if let Some((_, end)) = read_rust_string_literal(bytes, i) {
+                i = end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Char literal (avoid swallowing lifetimes like `'a`)
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                if let Some(rel_end) = bytes[i + 2..].iter().take(12).position(|&b| b == b'\'') {
+                    i += 2 + rel_end + 1;
+                    continue;
+                }
+            } else if let Some(ch) = std::str::from_utf8(&bytes[i + 1..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+            {
+                i += 1 + ch.len_utf8() + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Identifier -> check for `include_str!` or `include_bytes!`
+        if is_ident_char(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if ident == "include_str" || ident == "include_bytes" {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'!') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if let Some((literal, end)) = read_rust_string_literal(bytes, j) {
+                            found.push(literal);
+                            i = end;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    found
+}
+
+fn normalize_relative_path(path: &std::path::Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn dockerfile_builder_copies_all_required_compile_inputs() {
+    let root = repo_root();
+    let dockerignore = fs::read_to_string(root.join(".dockerignore")).expect("read .dockerignore");
+    let rules = parse_dockerignore(&dockerignore);
+    assert!(
+        !dockerignore_excludes(&rules, "README.md"),
+        ".dockerignore must keep README.md"
+    );
+    assert!(
+        dockerignore_excludes(&rules, "AGENTS.md"),
+        ".dockerignore should exclude AGENTS.md"
+    );
+    assert!(
+        dockerignore_excludes(&rules, "target/debug/cupeler"),
+        ".dockerignore should exclude target/"
+    );
+
+    let dockerfile = fs::read_to_string(root.join("Dockerfile")).expect("read Dockerfile");
+    let copies = parse_builder_copy_instructions(&dockerfile);
+    let copied_sources: Vec<&str> = copies
+        .iter()
+        .flat_map(|(srcs, _)| srcs.iter().map(String::as_str))
+        .collect();
+    for required in ["Cargo.toml", "Cargo.lock", "README.md", "crates"] {
+        assert!(
+            copied_sources.contains(&required),
+            "Dockerfile builder stage must COPY {required}; got {copied_sources:?}"
+        );
+        assert!(
+            !dockerignore_excludes(&rules, required),
+            ".dockerignore must not exclude required builder input {required}"
+        );
+    }
+
+    // Stage strictly the filtered builder COPY inputs into a clean temp dir.
+    let stage = tempfile::tempdir().expect("stage tempdir");
+    for (srcs, dest) in &copies {
+        let dest_rel = dest.trim_start_matches("./").trim_end_matches('/');
+        let dest_root = if dest_rel.is_empty() || dest_rel == "." {
+            stage.path().to_path_buf()
+        } else {
+            stage.path().join(dest_rel)
+        };
+        for src in srcs {
+            let src_rel = src.trim_start_matches("./").trim_end_matches('/');
+            if dockerignore_excludes(&rules, src_rel) {
+                continue;
+            }
+            let src_path = root.join(src_rel);
+            assert!(
+                src_path.exists(),
+                "Dockerfile COPY source does not exist: {src_rel}"
+            );
+            if src_path.is_dir() {
+                fs::create_dir_all(&dest_root).expect("create staged dir");
+                copy_filtered_dir(&root, &src_path, &dest_root, &rules);
+            } else {
+                fs::create_dir_all(&dest_root).expect("create staged parent");
+                let file_name = src_path.file_name().expect("file name");
+                fs::copy(&src_path, dest_root.join(file_name)).expect("copy staged file");
+            }
+        }
+    }
+
+    // Verify every include_str!/include_bytes! target under crates/ exists in the staged context.
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    rs_files.sort();
+    let mut checked_includes = Vec::new();
+    for rs_file in rs_files {
+        let content = fs::read_to_string(&rs_file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", rs_file.display()));
+        let parent = rs_file.parent().expect("source parent");
+        for inc_path in extract_include_macro_paths(&content) {
+            let joined = parent.join(&inc_path);
+            let rel_raw = joined
+                .strip_prefix(&root)
+                .unwrap_or_else(|_| panic!("include path escaped repo root: {}", joined.display()));
+            let rel = normalize_relative_path(rel_raw).unwrap_or_else(|| {
+                panic!(
+                    "include path {} in {} escapes repo root",
+                    inc_path,
+                    rs_file.display()
+                )
+            });
+            assert!(
+                stage.path().join(&rel).is_file(),
+                "include target {} (from {}) missing from staged Dockerfile builder context",
+                rel.display(),
+                rs_file.display()
+            );
+            checked_includes.push(rel);
+        }
+    }
+    assert!(
+        checked_includes.contains(&PathBuf::from("README.md")),
+        "expected README.md among discovered include_str!/include_bytes! targets, got {checked_includes:?}"
+    );
+
+    // Verify cargo metadata resolves the workspace strictly from staged inputs.
+    let manifest = stage.path().join("Cargo.toml");
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .expect("run cargo metadata on staged builder context");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed on staged Dockerfile builder context:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
