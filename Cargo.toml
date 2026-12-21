@@ -19,7 +19,7 @@ cupeler-types = { version = "0.1.0", path = "crates/cupeler-types" }
 cupeler-core = { version = "0.1.0", path = "crates/cupeler-core" }
 cupeler-sandbox = { version = "0.1.0", path = "crates/cupeler-sandbox" }
 cupeler-controller = { version = "0.1.0", path = "crates/cupeler-controller" }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hostname = "0.4"
