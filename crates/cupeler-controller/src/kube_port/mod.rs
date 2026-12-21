@@ -16,7 +16,10 @@ use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::snapshot::ClusterSnapshot;
 pub(super) use cupeler_sandbox::kube_backend::api_resource_for_gvr;
 use cupeler_sandbox::kube_backend::run_sync_on_handle;
-use cupeler_types::{Cupel, CupelStatus, GvrSelector, ObjectKey, StatusStripRule, TargetRef};
+use cupeler_types::{
+    Cupel, CupelStatus, GvrSelector, MAX_PROD_QUIET_PERIOD_SECONDS, ObjectKey, StatusStripRule,
+    TargetRef,
+};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
@@ -132,7 +135,8 @@ impl ObservationHistoryEntry {
         if self.sample_count >= 2 && self.observed_quiet_secs >= self.required_quiet_secs {
             return true;
         }
-        // 3. Bounded fallback for stalled / continuously-resetting scopes (<= 1800s).
+        // 3. Bounded fallback for stalled / continuously-resetting scopes
+        // (required_quiet_secs + protect_secs, up to 4500s).
         self.sample_count >= 2 && now_ts.saturating_sub(self.admitted_ts) >= self.max_residency_secs
     }
 }
@@ -192,12 +196,11 @@ impl ObservationHistoryCache {
         let required_quiet_secs = if quiet_period_secs == 0 {
             DEFAULT_ROTATION_QUIET_SECS
         } else {
-            quiet_period_secs.min(MAX_OBSERVATION_SCOPE_STALE_SECS)
+            quiet_period_secs.min(MAX_PROD_QUIET_PERIOD_SECONDS)
         };
-        let max_residency_secs = required_quiet_secs.saturating_mul(2).clamp(
-            OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS,
-            MAX_OBSERVATION_SCOPE_STALE_SECS,
-        );
+        let max_residency_secs = required_quiet_secs
+            .saturating_add(protect_secs)
+            .max(OBSERVATION_SCOPE_ONE_FRAME_PROTECT_SECS);
 
         if !self.entries.contains_key(&key) && self.entries.len() >= limit {
             self.waiting

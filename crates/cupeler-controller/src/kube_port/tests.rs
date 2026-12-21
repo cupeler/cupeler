@@ -4458,7 +4458,7 @@ fn observation_frames_duplicate_polls_respect_quiet_period_before_rotation() {
 fn observation_history_rotates_on_max_residency_and_churn_threshold() {
     let key = |s: &str| ("apps".into(), "op".into(), s.into());
 
-    // 1. Stalled/continuously-resetting scope rotates at max_residency_secs (120s for q=30).
+    // 1. Stalled/continuously-resetting scope rotates at max_residency_secs = required_quiet + protect (150s for q=30, p=120).
     let mut cache = super::ObservationHistoryCache::default();
     let cap = 1;
     let entry = cache
@@ -4474,52 +4474,108 @@ fn observation_history_rotates_on_max_residency_and_churn_threshold() {
     );
     assert!(
         cache
-            .get_or_admit_with_protect(key("waiter"), 1_119, cap, 120, 30)
+            .get_or_admit_with_protect(key("waiter"), 1_149, cap, 120, 30)
             .is_none(),
-        "stalled entry must remain until max_residency_secs (120s)"
+        "stalled entry must remain until max_residency_secs (150s)"
     );
     let evicted = cache
-        .get_or_admit_with_protect(key("waiter"), 1_120, cap, 120, 30)
-        .expect("waiter must rotate out stalled entry at max_residency_secs=120");
-    assert_eq!(evicted.admitted_ts, 1_120);
+        .get_or_admit_with_protect(key("waiter"), 1_150, cap, 120, 30)
+        .expect("waiter must rotate out stalled entry at max_residency_secs=150");
+    assert_eq!(evicted.admitted_ts, 1_150);
     assert!(cache.entries.contains_key(&key("waiter")));
     assert!(!cache.entries.contains_key(&key("stalled")));
 
-    // 2. Long quiet period (q=1800) caps max_residency_secs at 1800s (even while actively polled).
-    let mut long_cache = super::ObservationHistoryCache::default();
-    let long_entry = long_cache
-        .get_or_admit_with_protect(key("long-stalled"), 1_000, cap, 900, 1_800)
-        .expect("admitted");
-    long_entry.sample_count = 3;
-    long_entry.change_count = 0;
-    long_entry.observed_quiet_secs = 0;
-    assert!(
-        long_cache
-            .get_or_admit_with_protect(key("waiter"), 1_010, cap, 900, 30)
-            .is_none()
-    );
-    // Keep long-stalled actively polled (so stale_secs never triggers) while waiter stays fresh.
-    for ts in [1_600, 2_200, 2_700] {
-        let e = long_cache
-            .get_or_admit_with_protect(key("long-stalled"), ts, cap, 900, 1_800)
-            .expect("long-stalled still resident");
-        e.observed_quiet_secs = 0;
+    // 2. Long quiet periods (q=1800 -> 2700s, q=3600 -> 4500s) allow q + protect_secs while actively polled.
+    for (q, expected_residency) in [(1_800u64, 2_700u64), (3_600u64, 4_500u64)] {
+        let mut long_cache = super::ObservationHistoryCache::default();
+        let long_entry = long_cache
+            .get_or_admit_with_protect(key("long-stalled"), 1_000, cap, 900, q)
+            .expect("admitted");
+        assert_eq!(long_entry.required_quiet_secs, q);
+        assert_eq!(long_entry.max_residency_secs, expected_residency);
+        long_entry.sample_count = 3;
+        long_entry.change_count = 0;
+        long_entry.observed_quiet_secs = 0;
         assert!(
             long_cache
-                .get_or_admit_with_protect(key("waiter"), ts + 10, cap, 900, 30)
+                .get_or_admit_with_protect(key("waiter"), 1_010, cap, 900, 30)
                 .is_none()
         );
+        // Keep long-stalled actively polled (so stale_secs never triggers) while waiter stays fresh.
+        let mut ts = 1_600;
+        while ts < 1_000 + expected_residency {
+            let e = long_cache
+                .get_or_admit_with_protect(key("long-stalled"), ts, cap, 900, q)
+                .expect("long-stalled still resident");
+            e.observed_quiet_secs = 0;
+            assert!(
+                long_cache
+                    .get_or_admit_with_protect(key("waiter"), ts + 10, cap, 900, 30)
+                    .is_none()
+            );
+            ts += 600;
+        }
+        assert!(
+            long_cache
+                .get_or_admit_with_protect(
+                    key("waiter"),
+                    1_000 + expected_residency - 1,
+                    cap,
+                    900,
+                    30
+                )
+                .is_none(),
+            "long-stalled (q={q}) must remain resident before max_residency_secs={expected_residency}"
+        );
+        let evicted_long = long_cache
+            .get_or_admit_with_protect(key("waiter"), 1_000 + expected_residency, cap, 900, 30)
+            .expect("long-stalled must rotate at max_residency_secs = q + protect_secs");
+        assert_eq!(evicted_long.admitted_ts, 1_000 + expected_residency);
     }
+
+    // 2b. Idle multi-sample resident still evicts via stale_victim at <= 1800s,
+    // and 1-sample cold_victim / waiting contender still expire at <= 900s.
+    let mut idle_cache = super::ObservationHistoryCache::default();
+    let idle = idle_cache
+        .get_or_admit_with_protect(key("idle-multi"), 1_000, cap, 900, 3_600)
+        .expect("admitted idle-multi");
+    idle.sample_count = 3;
+    idle.observed_quiet_secs = 0;
     assert!(
-        long_cache
+        idle_cache
             .get_or_admit_with_protect(key("waiter"), 2_799, cap, 900, 30)
             .is_none(),
-        "long-stalled must remain resident before max_residency_secs=1800"
+        "idle multi-sample entry must stay until stale_secs=1800"
     );
-    let evicted_long = long_cache
+    let evicted_idle = idle_cache
         .get_or_admit_with_protect(key("waiter"), 2_800, cap, 900, 30)
-        .expect("long-stalled must rotate at bounded max_residency_secs=1800");
-    assert_eq!(evicted_long.admitted_ts, 2_800);
+        .expect("idle multi-sample entry must evict at stale_secs=1800");
+    assert_eq!(evicted_idle.admitted_ts, 2_800);
+
+    let mut cold_cache = super::ObservationHistoryCache::default();
+    let cold = cold_cache
+        .get_or_admit_with_protect(key("cold-one"), 1_000, cap, 900, 3_600)
+        .expect("admitted cold-one");
+    cold.sample_count = 1;
+    assert!(
+        cold_cache
+            .get_or_admit_with_protect(key("stale-waiter"), 1_000, cap, 900, 3_600)
+            .is_none()
+    );
+    assert!(
+        cold_cache
+            .get_or_admit_with_protect(key("fresh-waiter"), 1_899, cap, 900, 30)
+            .is_none(),
+        "1-sample entry must stay protected before protect_secs=900"
+    );
+    let evicted_cold = cold_cache
+        .get_or_admit_with_protect(key("fresh-waiter"), 1_900, cap, 900, 30)
+        .expect("1-sample cold entry must evict at protect_secs=900");
+    assert_eq!(evicted_cold.admitted_ts, 1_900);
+    assert!(
+        !cold_cache.waiting.contains_key(&key("stale-waiter")),
+        "waiting contender must expire at protect_secs=900"
+    );
 
     // 3. Faster Cupel sharing the same key cannot shorten required_quiet_secs or max_residency_secs.
     let mut shared_cache = super::ObservationHistoryCache::default();
@@ -4532,7 +4588,7 @@ fn observation_history_rotates_on_max_residency_and_churn_threshold() {
         .get_or_admit_with_protect(key("shared"), 1_060, cap, 120, 30)
         .expect("hit fast");
     assert_eq!(same.required_quiet_secs, 600);
-    assert_eq!(same.max_residency_secs, 1_200);
+    assert_eq!(same.max_residency_secs, 1_500);
     assert!(
         shared_cache
             .get_or_admit_with_protect(key("other"), 1_061, cap, 120, 30)
@@ -5520,29 +5576,50 @@ fn observation_frames_long_quiet_period_cap_plus_one_progresses() {
         ),
         100
     );
-    let scenarios: &[(usize, u64, u64, &str)] = &[
-        (4, 120, poll_step_for(120), "cap4-q120-poll"),
-        (4, 120, 125, "cap4-q120-full-plus-jitter"),
-        (4, 180, poll_step_for(180), "cap4-q180-poll"),
-        (4, 180, 190, "cap4-q180-full-plus-jitter"),
-        (256, 180, 190, "cap256-q180-full-plus-jitter"),
-        (4, 1_800, poll_step_for(1_800), "cap4-q1800-poll"),
+    let scenarios: &[(usize, usize, u64, u64, u64, &str)] = &[
+        (4, 5, 120, poll_step_for(120), 10, "cap4-q120-poll"),
+        (4, 5, 120, 125, 10, "cap4-q120-full-plus-jitter"),
+        (4, 5, 180, poll_step_for(180), 10, "cap4-q180-poll"),
+        (4, 5, 180, 190, 10, "cap4-q180-full-plus-jitter"),
+        (256, 257, 180, 190, 10, "cap256-q180-full-plus-jitter"),
+        (4, 5, 1_800, poll_step_for(1_800), 10, "cap4-q1800-poll"),
         (
             4,
+            5,
             1_800,
             poll_step_for(1_800) + 30,
+            10,
             "cap4-q1800-poll-plus-jitter",
         ),
         (
             256,
+            257,
             1_800,
             poll_step_for(1_800) + 30,
+            10,
             "cap256-q1800-poll-plus-jitter",
+        ),
+        (1, 2, 1_800, poll_step_for(1_800), 10, "cap1-2x-q1800-exact"),
+        (1, 2, 3_600, poll_step_for(3_600), 16, "cap1-2x-q3600-exact"),
+        (
+            4,
+            8,
+            1_800,
+            poll_step_for(1_800) + 30,
+            12,
+            "cap4-2x-q1800-jitter",
+        ),
+        (
+            4,
+            8,
+            3_600,
+            poll_step_for(3_600) + 30,
+            16,
+            "cap4-2x-q3600-jitter",
         ),
     ];
 
-    for &(cap, quiet_period, step_secs, label) in scenarios {
-        let total_scopes = cap + 1;
+    for &(cap, total_scopes, quiet_period, step_secs, max_passes, label) in scenarios {
         let now = Arc::new(AtomicU64::new(1_000));
         let state = Arc::new(Mutex::new(MockClusterState::new()));
         let clock: ClockFn = {
@@ -5571,7 +5648,7 @@ fn observation_frames_long_quiet_period_cap_plus_one_progresses() {
             .collect();
 
         let mut reached_quiescent = vec![false; total_scopes];
-        for pass in 0..10u64 {
+        for pass in 0..max_passes {
             now.store(1_000 + pass * step_secs, Ordering::SeqCst);
             for (idx, fp) in footprints.iter().enumerate() {
                 let frames = port

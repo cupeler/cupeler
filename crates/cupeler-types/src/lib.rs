@@ -25,6 +25,10 @@ fn default_schedule_interval_seconds() -> u64 {
     300
 }
 
+/// Maximum supported `spec.prodQuietPeriodSeconds` (1 hour), bounding active
+/// observation-cache residency while supporting long production quiet windows.
+pub const MAX_PROD_QUIET_PERIOD_SECONDS: u64 = 3_600;
+
 fn default_prod_quiet_period_seconds() -> u64 {
     30
 }
@@ -521,9 +525,9 @@ pub struct CupelSpec {
     /// Interval between periodic assays once converged.
     #[serde(default = "default_schedule_interval_seconds")]
     pub schedule_interval_seconds: u64,
-    /// Required quiet window in prod before snapshotting inputs.
+    /// Required quiet window in prod before snapshotting inputs (`1..=3600`).
     #[serde(default = "default_prod_quiet_period_seconds")]
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = 3600))]
     pub prod_quiet_period_seconds: u64,
     /// Required quiet window in the scratch apiserver before diffing.
     #[serde(default = "default_oracle_quiet_period_seconds")]
@@ -592,6 +596,10 @@ impl CupelSpec {
 
         if self.prod_quiet_period_seconds == 0 {
             errors.push("spec.prodQuietPeriodSeconds must be >= 1".into());
+        } else if self.prod_quiet_period_seconds > MAX_PROD_QUIET_PERIOD_SECONDS {
+            errors.push(format!(
+                "spec.prodQuietPeriodSeconds must be <= {MAX_PROD_QUIET_PERIOD_SECONDS}"
+            ));
         }
         if self.oracle_quiet_period_seconds == 0 {
             errors.push("spec.oracleQuietPeriodSeconds must be >= 1".into());
@@ -1084,6 +1092,13 @@ mod tests {
         let schema_json = serde_json::to_string(&crd).expect("CRD JSON serializes cleanly");
         assert!(schema_json.contains("SharedSliceByField"));
         assert!(schema_json.contains("additionalPrinterColumns"));
+        let crd_value = serde_json::to_value(&crd).expect("CRD JSON value serializes cleanly");
+        assert_eq!(
+            crd_value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+                ["prodQuietPeriodSeconds"]["maximum"]
+                .as_f64(),
+            Some(MAX_PROD_QUIET_PERIOD_SECONDS as f64)
+        );
     }
 
     #[test]
@@ -1416,6 +1431,18 @@ replayExternalStatus:
         spec.discovery.extra_child_selectors[0].gvr.version = "v1".into();
         spec.discovery.recovery_evidence[0].gvr.resource = "configmaps".into();
         spec.replay_external_status.rules[0].status_paths = vec![vec!["loadBalancer".into()]];
+        spec.prod_quiet_period_seconds = MAX_PROD_QUIET_PERIOD_SECONDS;
         assert!(spec.validate(Some("default")).is_ok());
+
+        spec.prod_quiet_period_seconds = MAX_PROD_QUIET_PERIOD_SECONDS + 1;
+        let max_errs = spec
+            .validate(Some("default"))
+            .expect_err("expected prodQuietPeriodSeconds upper-bound error");
+        assert!(
+            max_errs
+                .iter()
+                .any(|e| e == "spec.prodQuietPeriodSeconds must be <= 3600"),
+            "unexpected errors: {max_errs:?}"
+        );
     }
 }
