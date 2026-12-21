@@ -351,3 +351,67 @@ ESR explorer**:
 | **Reconcile Atomicity** | Each `reconcile_cupel` call runs atomically between modeled steps | `kube-runtime` serializes per-object reconciles | Keep controller state strictly in cluster objects |
 | **Sandbox Lifecycle** | `InMemorySandboxBackend::with_simulator` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` validates seed namespaces, emits `managedFields`, and settles, fails, or times out | Real `kine` (WAL) + `kube-apiserver` (webhooks/ResourceQuota disabled) + shadow Pod startup | Digest/target/quiescence invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
 | **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow timeouts, `RefiningFieldManagers`, `BounceTargetPods` + faults, and `ControllerRestart` faults | Unbounded cluster timeline | 12 targeted exhaustive scenarios + retry-bound + mutant tests in CI |
+
+---
+
+## 5. Production Runtime, Deployment & Security Hardening
+
+`cupeler` ships as a single static-friendly distroless binary (`Dockerfile`)
+paired with production manifests in `deploy/`:
+
+- **Controller Runtime (`cupeler run`):** Runs `kube::runtime::Controller` over
+  live `KubeClusterPort` and `KubeSandboxBackend` ports, executing synchronous
+  `reconcile_cupel` calls on `tokio::task::spawn_blocking` workers. Configurable
+  via CLI flags and env vars (`WATCH_NAMESPACE`, `POD_NAMESPACE`, `POD_NAME`,
+  `LEADER_ELECT`, `RUST_LOG`).
+- **Leader Election:** Uses `coordination.k8s.io/v1` `Lease` CAS semantics
+  (`cupeler-controller-leader` in `cupeler-system` by default) with immediate
+  step-down on `409`/`404` or `renewDeadline` expiry and best-effort release on
+  graceful shutdown (`SIGTERM`/`SIGINT`).
+- **Probes & Metrics:** Serves HTTP/1.1 on `--metrics-bind-addr` (default
+  `0.0.0.0:8080`) with `/healthz`, `/readyz` (`200` on the leader after initial
+  `Cupel` store `InitDone` sync and on healthy standbys monitoring the `Lease`),
+  and Prometheus `/metrics`, exposed via a headless `cupeler-metrics` `Service`
+  (`clusterIP: None`) so Prometheus scrapes each pod IP independently.
+- **Least-Privilege RBAC (`deploy/rbac.yaml`):** Contains zero `*` wildcards
+  in `apiGroups`, `resources`, or `verbs`. Grants `cupels/status` `update`
+  (matching `replace_status` HTTP `PUT`), `impersonate` on `serviceaccounts`
+  only (never `users` or `groups`; `KubeClusterPort` sends only
+  `Impersonate-User` so the apiserver derives SA groups automatically; because
+  `resourceNames` on a `ClusterRole` matches that SA name in every namespace,
+  multi-tenant clusters should move this rule into a namespaced
+  `Role`/`RoleBinding` with `resourceNames` in each approved target namespace),
+  explicit read-only
+  (`get`, `list`) snapshot rules across built-in Kubernetes and Gateway API
+  resources (omitting cluster-wide `secrets` `list`), with opt-in read-only
+  templates `deploy/rbac-custom-crds-example.yaml` (for custom CRDs) and
+  `deploy/rbac-secret-snapshots-example.yaml` (for namespaced `Secret` input
+  snapshots), and a namespaced `Role` scoped to `create` plus named `get`/`update`
+  on `cupeler-controller-leader`. Target object mutations always execute under
+  target-SA impersonation. No `pods/exec`, `pods/log`, `pods/attach`,
+  `pods/portforward`, `services/proxy`, or `nodes/proxy` permissions are
+  granted.
+- **Pod Security & NetworkPolicy Alignment (`deploy/namespace.yaml`,
+  `deploy/deployment.yaml`):** Runs `replicas: 2` with soft `podAntiAffinity`
+  across `kubernetes.io/hostname` in `cupeler-system` under Pod Security
+  Admission `restricted` (without `cupeler.org/managed-by: cupeler`), non-root
+  `65532:65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+  `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`, bounded
+  `256Mi` `emptyDir` at `/tmp` for `kine` SQLite seeding, and pod label
+  `app.kubernetes.io/name: cupeler` to satisfy `scratch-apiserver-lockdown`
+  ingress rules on TCP `6443`.
+- **Container Image (`Dockerfile`, `.dockerignore`):** Multi-stage build using
+  `rust:1.100.1-bookworm` (`CARGO_PROFILE_RELEASE_STRIP=symbols`) and
+  `gcr.io/distroless/cc-debian12:nonroot` targeting both `linux/amd64` and
+  `linux/arm64` so bundled SQLite (`rusqlite`) and `ring` link cleanly.
+- **Manifest, State-Machine & Runtime-Driven E2E Verification
+  (`crates/cupeler/tests/live_e2e.rs`):** Guards byte-for-byte parity between
+  `deploy/crd.yaml` and `cupeler crd`, validates all `deploy/examples/*.yaml`
+  via `cupeler validate`, enforces zero-wildcard RBAC invariants with a
+  wildcard- and subresource-aware matcher plus `Deployment`/`Service` checks,
+  retains deterministic state-machine E2E scenarios over `InMemoryCluster` and
+  `InMemorySandboxBackend`, and exercises real `run_controller_with_ports`
+  instances over a loopback HTTP/1.1 mock Kubernetes API server verifying live
+  watch-driven `/metrics`, leadership loss, simultaneous `2/2 Ready` HA
+  standbys, and rolling-restart failover.
+

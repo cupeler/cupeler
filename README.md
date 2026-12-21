@@ -28,7 +28,90 @@ and self-verification details.
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
 | `cupeler-sandbox` | Direct `k3s-io/kine` SQLite pre-seeder preserving parent `uid` and `generation`, pure-Rust ephemeral ECDSA P-256 PKI, default-deny `NetworkPolicy` and Service/Secret manifests, shadow `Pod` builder with `--leader-elect` overrides, external `.status` replay stub, and `SandboxBackend` + live `KubeSandboxBackend`. |
 | `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`), Tarjan-SCC ESR transition-graph checker, and bounded MIP-0003 model verifier with mutation checks. |
-| `cupeler` | CLI and controller binary (`cupeler crd`, `cupeler validate`, `cupeler version`). |
+| `cupeler` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`). |
+
+## Deployment Quickstart
+
+Install the CRD, namespace, least-privilege RBAC, and hardened controller
+`Deployment` from [`deploy/`](https://github.com/cupeler/cupeler/tree/main/deploy):
+
+```bash
+kubectl apply -f deploy/crd.yaml
+kubectl apply -f deploy/namespace.yaml
+kubectl apply -f deploy/rbac.yaml
+kubectl apply -f deploy/deployment.yaml
+```
+
+If an assayed operator watches custom CRDs or namespaced `Secret` inputs, also
+apply customized copies of the opt-in read-only templates (not part of the
+default install):
+
+- [`deploy/rbac-custom-crds-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-custom-crds-example.yaml) — scoped `get`/`list` `ClusterRole` for additional CRDs
+- [`deploy/rbac-secret-snapshots-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-secret-snapshots-example.yaml) — namespaced `get`/`list` `Role`/`RoleBinding` per approved `Secret` input namespace
+
+Then apply a `Cupel` resource from [`deploy/examples/`](https://github.com/cupeler/cupeler/tree/main/deploy/examples):
+
+```bash
+cupeler validate deploy/examples/minkgw-audit.yaml
+kubectl apply -f deploy/examples/minkgw-audit.yaml
+```
+
+### Runtime, Leader Election & Endpoints
+
+`cupeler run` runs the `kube::runtime::Controller` loop with
+`coordination.k8s.io/v1` `Lease` leader election (enabled by default, lease
+`cupeler-controller-leader` in `POD_NAMESPACE` / `cupeler-system`), structured
+JSON/text logging (`--log-format`, `--log-level` / `RUST_LOG`), and an HTTP/1.1
+server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
+
+- `/healthz` — liveness probe (`200 ok` while alive, `503` during shutdown)
+- `/readyz` — readiness probe (`200 ready` on the leader after initial `Cupel` store sync `InitDone` and on healthy standbys monitoring the `Lease`)
+- `/metrics` — Prometheus exposition format counters and gauges
+
+### Least-Privilege RBAC & Pod Security
+
+- `deploy/namespace.yaml` enforces Pod Security Admission `restricted` and
+  deliberately omits `cupeler.org/managed-by: cupeler` (reserved for ephemeral
+  `cupeler-assay-*` sandbox namespaces).
+- `deploy/rbac.yaml` avoids `*/*` wildcards completely: it grants explicit
+  read-only (`get`, `list`) snapshot rules across built-in Kubernetes and
+  Gateway API resources (omitting cluster-wide `secrets` `list`), with opt-in
+  read-only templates in
+  [`deploy/rbac-custom-crds-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-custom-crds-example.yaml)
+  (for additional custom CRDs) and
+  [`deploy/rbac-secret-snapshots-example.yaml`](https://github.com/cupeler/cupeler/blob/main/deploy/rbac-secret-snapshots-example.yaml)
+  (for namespaced `Secret` input snapshots). It also grants `cupels/status`
+  `update` for status replacement, `impersonate` on `serviceaccounts` only
+  (never `users` or `groups` — Kubernetes apiserver derives SA groups
+  automatically when no `Impersonate-Group` headers are sent; because
+  `resourceNames` on a `ClusterRole` matches that SA name in every namespace,
+  multi-tenant clusters should move this rule into a namespaced
+  `Role`/`RoleBinding` with `resourceNames` in each approved target namespace),
+  and a namespaced `Role` scoped to `create` plus named `get`/`update` on
+  `cupeler-controller-leader`. No `pods/exec`, `pods/log`, `pods/attach`,
+  `pods/portforward`, `services/proxy`, or `nodes/proxy` permissions are
+  requested.
+- `deploy/deployment.yaml` runs `replicas: 2` with soft `podAntiAffinity`
+  across `kubernetes.io/hostname`, a headless `cupeler-metrics` `Service`
+  (`clusterIP: None`) so Prometheus scrapes each pod IP independently, non-root
+  `65532:65532` with `readOnlyRootFilesystem: true`,
+  `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`,
+  `seccompProfile.type: RuntimeDefault`, pod label
+  `app.kubernetes.io/name: cupeler` (required by the
+  `scratch-apiserver-lockdown` `NetworkPolicy`), and a bounded `256Mi`
+  `emptyDir` mounted at `/tmp` for `kine` SQLite seeding.
+
+### Container Image
+
+Build a multi-arch (`linux/amd64`, `linux/arm64`) stripped distroless image
+using the root
+[`Dockerfile`](https://github.com/cupeler/cupeler/blob/main/Dockerfile) and
+`.dockerignore`:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/cupeler/cupeler:v0.1.0 --push .
+```
 
 ## Example `Cupel` Resource
 
