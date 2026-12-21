@@ -1,0 +1,35 @@
+# Opt-in example RBAC for custom CRDs outside `deploy/rbac.yaml`.
+#
+# `deploy/rbac.yaml` intentionally avoids `*/*` wildcards and grants read-only
+# snapshot access only to built-in Kubernetes resources and Gateway API types.
+# When assaying an operator that watches additional CustomResourceDefinitions,
+# copy and customize this manifest to grant scoped `get`/`list` access (never
+# mutating verbs — remediation always runs under target-SA impersonation).
+#
+# This file is NOT applied as part of the default install.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cupeler-controller-custom-crds
+  labels:
+    app.kubernetes.io/name: cupeler
+rules:
+  # Replace `example.org` and `widgets` with the target operator's CRD group and plural names.
+  - apiGroups: ["example.org"]
+    resources: ["widgets", "gadgets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cupeler-controller-custom-crds
+  labels:
+    app.kubernetes.io/name: cupeler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cupeler-controller-custom-crds
+subjects:
+  - kind: ServiceAccount
+    name: cupeler-controller
+    namespace: cupeler-system

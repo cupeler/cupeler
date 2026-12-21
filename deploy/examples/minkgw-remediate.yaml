@@ -1,0 +1,53 @@
+apiVersion: cupeler.org/v1alpha1
+kind: Cupel
+metadata:
+  name: minkgw-controller
+  namespace: minkgw-system
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: minkgw-controller
+    namespace: minkgw-system
+  mode: Remediate
+  scheduleIntervalSeconds: 300
+  prodQuietPeriodSeconds: 30
+  oracleQuietPeriodSeconds: 15
+  maxSettleTimeoutSeconds: 180
+  discovery:
+    autoRbac: true
+    controllerNames:
+      - minkgw.io/gateway-controller
+  statusStrip:
+    - kind: SharedSliceByField
+      gvr:
+        group: gateway.networking.k8s.io
+        version: v1
+        resource: tcproutes
+      slicePath: ["status", "parents"]
+      field: controllerName
+      value: minkgw.io/gateway-controller
+    - kind: SharedSliceByField
+      gvr:
+        group: gateway.networking.k8s.io
+        version: v1
+        resource: httproutes
+      slicePath: ["status", "parents"]
+      field: controllerName
+      value: minkgw.io/gateway-controller
+  replayExternalStatus:
+    enabled: true
+    rules:
+      - gvr:
+          group: ""
+          version: v1
+          resource: services
+        statusPaths:
+          - ["loadBalancer"]
+  podOverrides:
+    stripLeaderElectFlags: true
+  remediation:
+    pauseAnnotation: cupeler.org/paused
+    allowScaleToZeroCircuitBreak: true
+    maxRemediationAttempts: 1
+    maxScrubOps: 10
