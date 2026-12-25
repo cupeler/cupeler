@@ -1894,4 +1894,268 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn in_memory_cluster_enforces_rv_cas_watch_queue_and_owner_checks() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            name: "op".into(),
+            namespace: None,
+        };
+        let mut cluster = InMemoryCluster::default();
+        cluster.workloads.insert(
+            ("ns".into(), "op".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    rbac_rules: vec![RbacRule {
+                        api_groups: vec!["".into()],
+                        resources: vec!["services".into()],
+                        verbs: vec!["delete".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                uid: "u1".into(),
+                generation: 1,
+                replicas: 1,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::new(),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+                unavailable_replicas: 0,
+            },
+        );
+        let rev = |c: &InMemoryCluster| {
+            TargetExpectedRevision::from_status(
+                &c.target_workload_status("ns", &target_ref).unwrap(),
+            )
+        };
+
+        // Conflicting fence owner returns Conflict without overwriting fenced-by.
+        let r = rev(&cluster);
+        cluster
+            .apply_target_fence(
+                "ns",
+                &target_ref,
+                &r,
+                DEFAULT_PAUSE_ANNOTATION,
+                Some("ns/a"),
+                None,
+            )
+            .expect("fence");
+        let r = rev(&cluster);
+        assert!(matches!(
+            cluster.apply_target_fence(
+                "ns",
+                &target_ref,
+                &r,
+                DEFAULT_PAUSE_ANNOTATION,
+                Some("ns/b"),
+                None,
+            ),
+            Err(PortError::Conflict(_))
+        ));
+        assert_eq!(
+            cluster.workloads[&("ns".into(), "op".into())]
+                .annotations
+                .get(FENCED_BY_ANNOTATION)
+                .map(String::as_str),
+            Some("ns/a")
+        );
+
+        // Mismatched unfence owner is a safe no-op leaving replicas == 0.
+        cluster
+            .unfence_and_restart_target(
+                "ns",
+                &target_ref,
+                DEFAULT_PAUSE_ANNOTATION,
+                Some("ns/b"),
+                "tok-noop",
+            )
+            .expect("noop");
+        assert_eq!(cluster.workloads[&("ns".into(), "op".into())].replicas, 0);
+
+        // Unfence, circuit-break, then conflicting circuit-break owner returns Conflict.
+        cluster
+            .unfence_and_restart_target(
+                "ns",
+                &target_ref,
+                DEFAULT_PAUSE_ANNOTATION,
+                Some("ns/a"),
+                "tok-unfence",
+            )
+            .expect("unfence");
+        let r = rev(&cluster);
+        cluster
+            .circuit_break_target(
+                "ns",
+                &target_ref,
+                &r,
+                DEFAULT_PAUSE_ANNOTATION,
+                "ns/a",
+                1,
+                false,
+            )
+            .expect("cb");
+        let r = rev(&cluster);
+        assert!(matches!(
+            cluster.circuit_break_target(
+                "ns",
+                &target_ref,
+                &r,
+                DEFAULT_PAUSE_ANNOTATION,
+                "ns/b",
+                1,
+                false,
+            ),
+            Err(PortError::Conflict(_))
+        ));
+
+        // enqueue_initial_list, wrong-RV Conflict, and immediate delete without finalizers.
+        let cupel = Cupel {
+            metadata: ObjectMeta {
+                name: Some("cpl".into()),
+                namespace: Some("ns".into()),
+                ..Default::default()
+            },
+            spec: cupeler_types::CupelSpec {
+                target_ref,
+                mode: cupeler_types::AssayMode::Audit,
+                schedule_interval_seconds: 300,
+                prod_quiet_period_seconds: 30,
+                oracle_quiet_period_seconds: 15,
+                max_settle_timeout_seconds: 180,
+                discovery: Default::default(),
+                status_strip: Vec::new(),
+                replay_external_status: Default::default(),
+                pod_overrides: Default::default(),
+                sandbox: Default::default(),
+                diff: Default::default(),
+                remediation: Default::default(),
+            },
+            status: None,
+        };
+        cluster.upsert_cupel(cupel);
+        cluster.watch_queue.clear();
+        cluster.enqueue_initial_list();
+        assert_eq!(cluster.watch_queue.len(), 1);
+        assert!(matches!(
+            cluster.patch_cupel_finalizers("ns", "cpl", Some("wrong-rv"), vec![]),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            cluster.update_cupel_status("ns", "cpl", Some("wrong-rv"), CupelStatus::default()),
+            Err(PortError::Conflict(_))
+        ));
+        cluster.request_delete_cupel("ns", "cpl");
+        assert!(cluster.get_cupel("ns", "cpl").expect("get").is_none());
+    }
+
+    #[test]
+    fn delete_object_enforces_preconditions_and_target_rbac() {
+        let target_ref = TargetRef {
+            api_version: "apps/v1".into(),
+            kind: "Deployment".into(),
+            name: "op".into(),
+            namespace: None,
+        };
+        let mut cluster = InMemoryCluster::default();
+        cluster.workloads.insert(
+            ("ns".into(), "op".into()),
+            TargetWorkloadState {
+                info: ControllerTargetInfo {
+                    rbac_rules: vec![RbacRule {
+                        api_groups: vec!["".into()],
+                        resources: vec!["services".into()],
+                        verbs: vec!["delete".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                uid: "u1".into(),
+                generation: 1,
+                replicas: 0,
+                fence_drain_pending: false,
+                terminating_replicas: None,
+                annotations: BTreeMap::from([
+                    (FENCED_BY_ANNOTATION.into(), "ns/cpl".into()),
+                    (
+                        FENCE_PLAN_ANNOTATION.into(),
+                        r#"{"assayId":"a1","actions":[],"scrubCompleted":false,"generation":1,"fencedAtSecs":1}"#.into(),
+                    ),
+                ]),
+                template_annotations: BTreeMap::new(),
+                write_war_active: false,
+                contested_key: None,
+                rollout_pending: false,
+                surge_replicas: 0,
+                unavailable_replicas: 0,
+            },
+        );
+        let svc_key = ObjectKey::namespaced(GvrSelector::core("v1", "services"), "infra", "orphan");
+        cluster.objects.insert(StoredObject::new(
+            svc_key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "orphan",
+                    "namespace": "infra",
+                    "uid": "uid-1",
+                    "resourceVersion": "10"
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+        let guard = ScrubTargetGuard {
+            expected: TargetExpectedRevision::new("u1", 1),
+            fenced_by: "ns/cpl".into(),
+            assay_id: Some("a1".into()),
+        };
+
+        assert!(matches!(
+            cluster.delete_object(
+                "ns",
+                &target_ref,
+                &guard,
+                &svc_key,
+                &ObjectPreconditions {
+                    uid: Some("wrong-uid".into()),
+                    resource_version: Some("10".into()),
+                },
+            ),
+            Err(PortError::Conflict(_))
+        ));
+        assert!(matches!(
+            cluster.delete_object(
+                "ns",
+                &target_ref,
+                &guard,
+                &svc_key,
+                &ObjectPreconditions {
+                    uid: Some("uid-1".into()),
+                    resource_version: Some("999".into()),
+                },
+            ),
+            Err(PortError::Conflict(_))
+        ));
+        let sec_key = ObjectKey::namespaced(GvrSelector::core("v1", "secrets"), "infra", "sec");
+        assert!(matches!(
+            cluster.delete_object(
+                "ns",
+                &target_ref,
+                &guard,
+                &sec_key,
+                &ObjectPreconditions::default(),
+            ),
+            Err(PortError::Forbidden(_))
+        ));
+    }
 }
