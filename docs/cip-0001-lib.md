@@ -58,7 +58,7 @@ Two real verified Rust controllers—`cupeler/cupeler` and [`minkgw/minkgw`](htt
 | --- | --- | --- | --- |
 | **A. Sync domain port traits (`ClusterPort`-style)** | Fast execution; trivial `Clone` of in-memory state; zero async polling machinery. | Every controller defines a bespoke N-method trait (19 methods in `cupeler`), an in-memory clone, epoch/fault wrappers, and `run_sync_on_handle` / `block_in_place` / `spawn_blocking` bridges back to async `kube::Client`. | **Supported, not default.** `cupeler-esr` remains runtime-agnostic so existing sync reconcilers like [`reconcile_cupel`](../crates/cupeler-controller/src/reconciler/mod.rs) continue working without forced rewrites. |
 | **B. Pure sans-IO effect enum (`reconcile(snap) -> Vec<Effect>`)** | Completely deterministic and trivial to unit-test for single-step reconcilers. | Awkward for multi-step read-after-write flows, conflict retries, server-side apply merges, and pagination—drifts away from standard `kube-rs` idioms. | **Rejected** as primary API. |
-| **C. Native `async` `kube::Client` over a `tower::Service` in-memory API server** | Controllers use standard `kube::Api<T>`. The exact same `tower` slot hosts client-side epoch gating in production and `InMemoryApiServer` in ESR tests, supporting both `TransportMode::Atomic` and `TransportMode::Step` per-API-call interleaving (proven in `minkgw`). | Requires a paused single-threaded Tokio runtime (because `kube::Client::new` spawns a `tower::buffer::Buffer` worker), value-owned server state to avoid shallow `Clone` aliasing, `fieldsV1`/RV/GC fidelity modeling, and clear abstraction-gap documentation. | **Chosen primary path.** Best ergonomics and smallest gap between test and production code. |
+| **C. Native `async` `kube::Client` over a `tower::Service` in-memory API server** | Controllers use standard `kube::Api<T>`. The exact same `tower` slot hosts client-side epoch gating in production and `InMemoryApiServer` in ESR tests, supporting both `TransportMode::Atomic` and `TransportMode::Step` per-API-call interleaving (proven in `minkgw`). | Requires a `current_thread` Tokio runtime (because `kube::Client::new` spawns a `tower::buffer::Buffer` worker), value-owned server state to avoid shallow `Clone` aliasing, `fieldsV1`/RV/GC fidelity modeling, and clear abstraction-gap documentation. | **Chosen primary path.** Best ergonomics and smallest gap between test and production code. |
 
 ### 2.2 Crate Packaging & Dependency Graph
 
@@ -66,7 +66,7 @@ Two real verified Rust controllers—`cupeler/cupeler` and [`minkgw/minkgw`](htt
 | --- | --- | --- | --- |
 | **1. Monolithic `cupeler-sdk` crate** | Single dependency line in `Cargo.toml`. | Pulls `tokio`, `kube`, `rusqlite`, `ring`, and `k8s-openapi` into pure graph-checking or non-async consumers (`cupeler-core`, dataplane model checkers like MIP-0004). | **Rejected.** |
 | **2. Separate repository immediately** | Independent release cadence from day one. | High cross-repo churn and version skew while dogfooding APIs across `cupeler` and `minkgw`. | **Rejected for now.** Revisit after `0.1.0` dogfooding (Section 9, Q6). |
-| **3. Layered workspace crates with feature-gated adapters** | Clean dependency DAG; `cupeler-esr` stays `std`-only; `cupeler-k8s-model` keeps `kube-client` optional; `cupeler-types` keeps sole ownership of the `Cupel` CRD schema; each crate is independently publishable once stabilized. | Slightly more workspace plumbing (`Cargo.toml` entries and conversion impls). | **Chosen.** |
+| **3. Layered workspace crates with feature-gated adapters** | Clean dependency DAG; `cupeler-esr` stays `std`-only; `cupeler-k8s-model` keeps `test-harness` (and optional `paused-time`) dev-only; `cupeler-types` keeps sole ownership of the `Cupel` CRD schema; each crate is independently publishable once stabilized. | Slightly more workspace plumbing (`Cargo.toml` entries and conversion impls). | **Chosen.** |
 
 ### 2.3 Model-Checking Engine (`cupeler-esr` vs. Existing Rust Crates)
 
@@ -85,7 +85,7 @@ Because these crates target Rust controller authors beyond `cupeler`, we weighed
 ```mermaid
 flowchart TD
     ESR["cupeler-esr (std-only: graph, checker, explore, hash, scheduler)"]
-    K8SM["cupeler-k8s-model (K8s types, paths, canonicalization, InMemoryApiServer, opt. kube-client)"]
+    K8SM["cupeler-k8s-model (K8s types, paths, canonicalization, Clock; opt. test-harness / paused-time)"]
     RT["cupeler-kube-runtime (LeaseElector, epoch gate, probes/metrics, StatusPatcher, finalizer adapter)"]
     TYPES["cupeler-types (Cupel CRD schema owner; unchanged wire types)"]
     CORE["cupeler-core (discovery, quiescence, sanitize, diff, remediate; no async/TLS)"]
@@ -95,10 +95,10 @@ flowchart TD
     BIN["cupeler (CLI & controller binary)"]
 
     K8SM --> ESR
-    RT --> K8SM
+    RT -->|"no test-harness"| K8SM
     CORE --> ESR
     CORE --> TYPES
-    CORE -->|"no kube-client"| K8SM
+    CORE -->|"no test-harness"| K8SM
     SB --> CORE
     SB --> TYPES
     KINE -.->|"optional Phase 4"| K8SM
@@ -107,18 +107,20 @@ flowchart TD
     CTRL --> SB
     CTRL --> TYPES
     CTRL --> RT
-    CTRL -.->|"dev-dep: esr + k8s-model"| ESR
+    CTRL -.->|"dev-dep: esr + k8s-model/test-harness"| K8SM
+    CTRL -.->|"dev-dep"| ESR
     BIN --> CTRL
 ```
 
 Key boundary invariants:
 
 - **`cupeler-esr`** has **zero** external dependencies (`std` only) and enforces `#![forbid(unsafe_code)]`. It can be reused by both Kubernetes controllers and non-K8s state machines (such as dataplane or lease-protocol verifiers).
-- **`cupeler-k8s-model`** defaults to `serde`, `serde_json`, and `cupeler-esr` only (no `schemars` dependency needed). Its single optional feature is:
-  - `kube-client`: enables `kube` (`client`), `k8s-openapi`, `http`, `tower`, and `tokio` (`rt`, `sync`, `time`) to expose `InMemoryApiServer`, `KubeHarness`, and `TransportMode`. **`tokio` `rt`, `sync`, and `time` are all required** because `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)`, which spawns a background worker via `tokio::spawn` (`rt`), while `TransportMode::Step` uses `tokio::sync::Notify` (`sync`) and `start_paused(true)` (`time`).
+- **`cupeler-k8s-model`** defaults to `serde`, `serde_json`, and `cupeler-esr` only (production-safe, zero async/TLS deps, no `schemars`). Its optional features are strictly **dev-only**:
+  - `test-harness`: enables `InMemoryApiServer`, `KubeHarness`, `StepReplay`, and `TransportMode`, pulling in `kube` (`client`), `k8s-openapi`, `http`, `tower`, and `tokio` (`rt`, `sync`, `macros`). **`rt`** is required because `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)`, which spawns a background worker via `tokio::spawn`; **`sync`** and **`macros`** are required for `TransportMode::Step`'s `tokio::sync::Notify` and `tokio::select!`. **Invariant:** no production crate (`cupeler-kube-runtime`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, or `cupeler`) ever enables `test-harness` in `[dependencies]`—only in `[dev-dependencies]`.
+  - `paused-time` (implies `test-harness`, **off by default**): enables `tokio/test-util` solely for controllers that invoke `tokio::time::sleep`/`timeout` internally and explicitly opt into `Builder::start_paused(true)`. By default, `KubeHarness` uses a **plain `current_thread` Tokio runtime** (no `start_paused`, no `test-util`) because model time lives exclusively in `ManualClock`; paused time would silently auto-advance idle sleeps instead of surfacing them as explicit model timer steps.
 - **`cupeler-types`** has **no dependency on `cupeler-k8s-model`**. CRD-facing wire structs (`GvrSelector`, `ObjectKey`, `StatusStripRule`, `StatusStripKind`, `IgnorePathRule`) remain owned by `cupeler-types`, insulating the user-facing `cupeler.org/v1alpha1` OpenAPI schema from library changes. `cupeler-core` provides lightweight `From` conversions between `cupeler-types` and `cupeler-k8s-model` types, and `deploy_crd_matches_generated_cupel_crd_exactly` ([`live_e2e.rs`](../crates/cupeler/tests/live_e2e.rs)) guards schema stability across every release.
-- **`cupeler-core`** depends directly on `cupeler-esr` (allowing Phase 1 migration before `cupeler-k8s-model` exists), `cupeler-types`, and (in Phase 2) `cupeler-k8s-model` **without** `kube-client`—preserving its fast, zero-async, zero-TLS compilation profile.
-- **`cupeler-kube-runtime`** encapsulates `kube` (`runtime`, `client`), `k8s-openapi`, `tokio`, `tower`, `http`, `futures`, `hostname`, `tracing`, and `cupeler-k8s-model` (with `kube-client`). Its `LeaseElector` protocol state machine is verified in dev-tests using `cupeler-esr`.
+- **`cupeler-core`** depends directly on `cupeler-esr` (allowing Phase 1 migration before `cupeler-k8s-model` exists), `cupeler-types`, and (in Phase 2) `cupeler-k8s-model` **without** `test-harness`—preserving its fast, zero-async, zero-TLS compilation profile.
+- **`cupeler-kube-runtime`** encapsulates `kube` (`runtime`, `client`), `k8s-openapi`, `tokio`, `tower`, `http`, `futures`, `hostname`, `tracing`, and `cupeler-k8s-model` (**without** `test-harness` in `[dependencies]`, so `KubeHarness`, `InMemoryApiServer`, and `tokio/test-util` never leak into production binaries). Its `LeaseElector` protocol state machine is verified in `[dev-dependencies]` using `cupeler-esr` (and `cupeler-k8s-model/test-harness` if needed).
 
 ---
 
@@ -271,57 +273,87 @@ pub trait ReplayWorld: Sync {
 - **Optimistic concurrency, `generation` & subresource isolation:** Monotonic `resourceVersion` counter, deterministic UIDs and per-key incarnation tracking, and `409 Conflict` / `404 NotFound` / `409 AlreadyExists`. For resources with a `/status` subresource:
   - `metadata.generation` increments **only on changes outside `.metadata` and `.status`** (e.g., `.spec`, `.data`, `.rules`). Label, annotation, and finalizer patches never bump `generation`.
   - Main-resource writes ignore `.status` in the request payload (preserving existing `.status`), and `/status` writes ignore all non-`.status` fields (preserving `.spec` and `.metadata` other than `resourceVersion` CAS checks).
-- **REST operations & subresources:** `GET`, `LIST` (with label/field selector filtering and pagination tokens), `POST`, `PUT`, `PATCH` (MergePatch, **JSONPatch including RFC 6902 `test` preconditions** so `kube::runtime::finalizer::finalizer` runs unmodified, and Server-Side Apply with `managedFields` tracking), `DELETE` (with `uid` / `resourceVersion` preconditions), `/status`, and `/scale`.
+- **REST operations & subresources:** `GET`, `LIST` (with label/field selector filtering and pagination tokens), `POST`, `PUT`, `PATCH` (MergePatch, **JSONPatch including RFC 6902 `test` preconditions** so `kube::runtime::finalizer::finalizer` runs unmodified), `DELETE` (with `uid` / `resourceVersion` preconditions), `/status`, and `/scale`. For Server-Side Apply (`Patch::Apply`), see Section 9 Q5: if enabled in `0.1.0`, lists default to atomic with an explicit per-GVR list-map-key registry (`x-kubernetes-list-type`/`x-kubernetes-list-map-keys` or built-in overrides) and **fail loudly** on any SSA write touching an unregistered non-atomic list.
 - **Deletion & GC semantics:** Split foreground delete (`metadata.deletionTimestamp` set when finalizers are non-empty; immediate removal once finalizers clear) and an optional explicit `gc_orphaned_objects()` step modeling asynchronous ownerReference garbage collection.
 - **Watches & relists:** Per-GVR `VecDeque<WatchDelta>` streams with `enqueue_initial_list()` simulating controller restart relists.
 - **Impersonation / RBAC hook:** Optional `Impersonate-User` policy callback so tests can verify least-privilege or target-SA-bounded mutations (`403 Forbidden`).
-- **Write ledger & fault injection:** Records `last_writes: Vec<(ObjectKey, Option<String>)>` and `mutated_server: bool` per step. Supports pluggable `ApiFault` injection (`500 InternalError`, `429 TooManyRequests`, `409 Conflict`, `403 Forbidden`, Nth-write countdowns, and sticky faults).
-- **Rank-abstracted state digest:** `digest_with_rv_ranks(&mut DeterministicHasher, &RvRankTable)` collects all `resourceVersion` values present across server storage, pending watch queues, and caller caches per `ObjectKey`, hashes **relative ranks (`1..=k`)** instead of absolute counters, includes `managedFields` and watch queues, and **omits** `lastTransitionTime` so steady-state write loops close a resting cycle while staleness/`409 Conflict` states stay distinct (MIP-0003 §2.4).
+- **Write ledger, concurrency check & fault injection:** Records `last_writes: Vec<(ObjectKey, Option<String>)>` and `mutated_server: bool` per step. Tracks in-flight mutating requests so concurrent fan-out writes within a single reconcile are detected and reported (never silently dropped; Section 9 Q4). Supports pluggable `ApiFault` injection (`500 InternalError`, `429 TooManyRequests`, `409 Conflict`, `403 Forbidden`, Nth-write countdowns, and sticky faults).
+- **Rank-abstracted state digest:** `digest_with_rv_ranks(&mut DeterministicHasher, &RvRankTable)` collects all `resourceVersion` values present across server storage, pending watch queues, and caller caches per `ObjectKey`, hashes **relative ranks (`1..=k`)** instead of absolute counters, includes `managedFields` and watch queues, and **omits** `lastTransitionTime` so steady-state write loops close a resting cycle while staleness/`409 Conflict` states stay distinct (MIP-0003 §2.4). Cross-object `LIST`/`WATCH` RV comparisons are tracked as an open design question in Section 9 Q8.
 
-#### `kube::Client` Transport & Value-Ownership Rule (`kube-client` feature)
-Because `EsrModel::apply` operates on cloned states (`let mut next = states[id].clone(); next.apply(&mut ctx, &step)`), **model states must own `InMemoryApiServer` by value** and must **never** hold `Arc<Mutex<InMemoryApiServer>>` or a `kube::Client` bound to a shared slot inside the cloned state (otherwise `Clone` is shallow and mutating `next` silently corrupts every previously explored state).
+#### `kube::Client` Transport & Value-Ownership Rule (`test-harness` feature)
+Because `EsrModel::apply` operates on cloned states (`let mut next = states[id].clone(); next.apply(&mut ctx, &step)`), **model states must own both `InMemoryApiServer` and any `StepReplay` record by value** and must **never** hold `Arc<Mutex<InMemoryApiServer>>`, replay cursors, or a `kube::Client` bound to a shared slot inside the cloned state (otherwise `Clone` is shallow and mutating `next` silently corrupts every previously explored state).
 
 `cupeler-k8s-model` enforces this through a non-`Clone` `KubeHarness` passed as `EsrModel::Context`:
 
 ```rust
+/// Per-state record/replay log for `TransportMode::Step`.
+/// Owned by the cloned model state (and hashed into `digest()`), NEVER by `KubeHarness`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StepReplay {
+    pub recorded: Vec<RecordedResponse>,
+}
+
+pub enum StepRun<R> {
+    Finished(R),
+    /// Paused before sending the next unrecorded request after capturing one
+    /// live request/response (or before the first request). Caller stores
+    /// `next_replay` inside its cloned model state.
+    Paused(StepReplay),
+}
+
 pub enum TransportMode {
     /// Execute an entire async reconcile against the server as one model step.
     Atomic,
     /// Record/replay and pause at each individual HTTP request so the explorer
     /// can interleave competing watches, writes, restarts, or faults mid-reconcile.
-    Step { /* recorded responses, cursor, Notify pause handle */ },
+    Step { replay: StepReplay },
 }
 
-/// Non-`Clone` execution harness passed as `EsrModel::Context`.
-/// Owns a paused `current_thread` Tokio runtime (required by `kube::Client::new`'s
-/// internal `tower::buffer::Buffer` worker task).
+/// Non-`Clone` execution harness passed as `EsrModel::Context` (dev-only `test-harness` feature).
+/// Owns a plain `current_thread` Tokio runtime (`rt`, required by `kube::Client::new`'s
+/// internal `tower::buffer::Buffer` worker task). Paused time (`start_paused(true)`)
+/// is gated behind the separate opt-in `paused-time` feature (`tokio/test-util`).
 pub struct KubeHarness {
     rt: tokio::runtime::Runtime,
     slot: Arc<Mutex<Option<InMemoryApiServer>>>,
-    mode: Arc<Mutex<TransportMode>>,
+    mode: Arc<Mutex<ActiveTransport>>,
     client: kube::Client,
 }
 
 impl KubeHarness {
-    pub fn new(default_ns: impl Into<String>) -> Self { /* current_thread + start_paused(true) */ }
+    pub fn new(default_ns: impl Into<String>) -> Self { /* plain current_thread runtime */ }
 
-    /// Temporarily moves `server` into `self.slot` for the duration of `f` and
-    /// restores it via a `Drop` guard (even on panic). `debug_assert!`s the slot
-    /// is empty on entry and exit so state aliasing cannot occur silently.
-    pub fn run_with<F, Fut, R>(
-        &mut self,
-        server: &mut InMemoryApiServer,
-        mode: TransportMode,
-        f: F,
-    ) -> R
+    /// Moves `server` into `self.slot` for `f` in `Atomic` mode and restores it
+    /// via a `Drop` guard (even on panic). `debug_assert!`s an empty slot on
+    /// entry and exit so state aliasing cannot occur silently.
+    pub fn run_atomic<F, Fut, R>(&mut self, server: &mut InMemoryApiServer, f: F) -> R
     where
         F: FnOnce(kube::Client) -> Fut,
         Fut: std::future::Future<Output = R>,
     { /* std::mem::take -> block_on -> restore on drop */ }
+
+    /// Advances a reconcile by one HTTP boundary in `Step` mode: replays
+    /// `replay.recorded` without mutating `server`, executes the next request
+    /// live once and records its response, then fires `pause_notify.notify_one()`
+    /// on the following request. Inside `self.rt.block_on`, races `f` against
+    /// `pause_notify.notified()` with `tokio::select! { biased; ... }`: on
+    /// pause, `select!` **drops the reconcile future immediately**, the `Drop`
+    /// guard restores `server`, and `StepRun::Paused(next_replay)` is returned
+    /// so the caller persists it in its cloned model state.
+    pub fn run_step<F, Fut, R>(
+        &mut self,
+        server: &mut InMemoryApiServer,
+        replay: &StepReplay,
+        f: F,
+    ) -> StepRun<R>
+    where
+        F: FnOnce(kube::Client) -> Fut,
+        Fut: std::future::Future<Output = R>,
+    { /* std::mem::take -> block_on(select!) -> restore on drop */ }
 }
 ```
 
-**Determinism note for `tower::buffer::Buffer`:** `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)`. On a `current_thread` runtime with sequential `.await` calls, at most one request is in flight at a time, so `Buffer` acts as a strictly ordered 1-deep FIFO pass-through. If a reconciler issues concurrent in-flight calls (e.g., `tokio::join!`), request arrival order at the `Buffer` worker follows deterministic single-threaded poll order rather than enumerating all concurrent permutations (see Section 9, Q4).
+**Determinism note for `tower::buffer::Buffer`:** `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)`. On a `current_thread` runtime with sequential `.await` calls, at most one request is in flight at a time, so `Buffer` acts as a strictly ordered 1-deep FIFO pass-through. If a reconciler issues concurrent in-flight calls (e.g., `tokio::join!`), arrival order at the `Buffer` worker follows deterministic single-threaded poll order rather than enumerating all permutations; `InMemoryApiServer` flags concurrent in-flight mutating writes so that gap is never silent (see Section 9, Q4).
 
 Using the same `kube::Client` type in production and in ESR tests eliminates the need for handwritten domain port traits (`ClusterPort`) for new controllers. Note that in `cupeler` itself, `run_sync_on_handle` lives in [`crates/cupeler-sandbox/src/kube_backend.rs`](../crates/cupeler-sandbox/src/kube_backend.rs) and is shared by both `KubeSandboxBackend` (sync `SandboxBackend`) and `KubeClusterPort` (sync `ClusterPort`), so retiring `run_sync_on_handle` also requires deciding whether `SandboxBackend` becomes async (Section 9, Q2).
 
@@ -425,7 +457,7 @@ mod esr_tests {
 }
 ```
 
-In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `SystemClock`. In ESR tests, `KubeHarness::run_with` lends each state's owned `InMemoryApiServer` into the exact same `kube::Client` parameter slot—zero duplicate reconciler logic, zero shallow-`Clone` aliasing, and zero sync/async bridging.
+In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `SystemClock`. In ESR tests, `KubeHarness::run_atomic` (or `run_step` with per-state `StepReplay`) lends each state's owned `InMemoryApiServer` into the exact same `kube::Client` parameter slot—zero duplicate reconciler logic, zero shallow-`Clone` aliasing, and zero sync/async bridging.
 
 ---
 
@@ -433,8 +465,8 @@ In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `S
 
 | Component / Gap | Model Assumption (`cupeler-esr` + `cupeler-k8s-model`) | Production Reality (`kube-apiserver` + `kube-runtime` + `tokio`) | Mitigation |
 | --- | --- | --- | --- |
-| **API Server Semantics** | `InMemoryApiServer` enforces RV CAS, spec-only `generation` bumps, main/`/status` field isolation, split finalizers, JSON-Patch `test`, `fieldsV1` SSA conflicts, and optional ownerRef GC. | Real `kube-apiserver` adds admission webhooks, CEL validation/defaults, OpenAPI structural pruning, and etcd watch compaction. | Document exact modeled subset; keep integration tests + optional `cupeler-kine-harness` / live `cupeler run` oracle to catch webhook/CEL/schema gaps. |
-| **Reconcile Atomicity** | `TransportMode::Atomic` runs one `async` reconcile to completion between model steps; `TransportMode::Step` pauses sequentially at each request through `Buffer`. | Concurrent watches, user writes, or restarts interleave between HTTP calls inside a single reconcile; concurrent `tokio::join!` calls race on the wire. | Enable `TransportMode::Step` on high-risk multi-write flows; use RV/UID preconditions and `WriteAheadIntent`. |
+| **API Server Semantics** | `InMemoryApiServer` enforces RV CAS, spec-only `generation` bumps, main/`/status` field isolation, split finalizers, JSON-Patch `test`, optional fail-closed SSA (atomic lists by default + explicit per-GVR list-map keys; Section 9 Q5), and optional ownerRef GC. | Real `kube-apiserver` adds admission webhooks, CEL validation/defaults, OpenAPI structural pruning, and etcd watch compaction. | Document exact modeled subset; fail loudly on unregistered non-atomic SSA lists; keep integration tests + optional `cupeler-kine-harness` / live `cupeler run` oracle to catch webhook/CEL/schema gaps. |
+| **Reconcile Atomicity** | `TransportMode::Atomic` runs one `async` reconcile to completion between model steps; `TransportMode::Step` pauses sequentially at each request through `Buffer` (dropping the paused future via `select!` and keeping `StepReplay` in cloned state). | Concurrent watches, user writes, or restarts interleave between HTTP calls inside a single reconcile; concurrent `tokio::join!` calls race on the wire. | Enable `TransportMode::Step` on high-risk multi-write flows; flag concurrent in-flight mutating writes explicitly; use RV/UID preconditions and `WriteAheadIntent`. |
 | **Clock, Lease Expiry & Stale Leaders** | `ManualClock` advances only on explicit timer/expiry steps; `digest()` quotients time to relative deadline readiness. | Real nodes experience clock skew, GC/scheduling pauses, and network delays. A write passing `epoch_slot.is_active()` can still reach `kube-apiserver` after lease handover because the apiserver does not check lease epochs. | Enforce `lease > renew > retry` in `LeaderConfig::validate()`; treat `epoch_guarded_kube_client` strictly as client-side stale-window reduction; rely on **optimistic concurrency (`resourceVersion` / `uid` / `generation` preconditions)** as the real server-side defense. |
 | **Scheduler & Concurrency** | `WorkqueueScheduler` runs one key per step with deterministic FIFO/set deduplication and restart relists. | `kube::runtime::Controller` runs concurrent workers (`concurrency >= 1`), reflector bookmarks, and periodic relists. | Keep controller state strictly in cluster objects; test single-key and cross-key interference scenarios explicitly. |
 | **Bounded State Space** | Finite budgets (`user`, `restart`, `fault`, `timer`) and `max_states` cap. | Unbounded live cluster timeline. | Hitting `max_states` returns `EsrOutcome::Inconclusive` and fails CI loudly; pair with unit tests on unverified code and live runtime assays. |
@@ -448,9 +480,10 @@ In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `S
   - Workspace line coverage gate (`cargo coverage`, `>= 85%`).
   - `cargo test --workspace --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`.
 - **Downstream ESR suites stay coverage-friendly:** Scenario modules continue using `#[cfg(all(test, not(coverage)))]`, supporting both single-gate `cargo coverage` and the split `cargo coverage` / `cargo coverage-verified` workflow proposed in [`cupeler/cupeler#9`](https://github.com/cupeler/cupeler/pull/9) (following MIP-0003 §6.1).
-- **Mandatory mutation tests:**
+- **Mandatory mutation tests & collision checks:**
   - `cupeler-esr` tests each violation class directly on synthetic graphs and mutant models: `Livelock` (non-timer cycle and cycle with exit), `WriteLoop` (both synthetic graph **and** an end-to-end explorer run on `InMemoryApiServer` + `ManualClock` where a timestamp-only status rewrite closes a resting cycle and reports `WriteLoop` rather than `Inconclusive`), `UnstableRestingPlace`, `InvariantViolation`, `OracleDivergence` (including non-representative SCC members), `Inconclusive`, and `sleep_blocked` stub exclusion.
-  - `cupeler-k8s-model` tests RV/UID conflicts, **spec-only `generation` bumps** (label/annotation/finalizer patches leave `generation` unchanged), **main vs. `/status` endpoint field isolation**, split `deletionTimestamp` finalizers, **JSON-Patch `test` preconditions** (with `kube::runtime::finalizer::finalizer`), `eq_without_rv_and_managed` preserving `lastTransitionTime`, `digest_with_rv_ranks` closing rewrite cycles, watch relist replay, `ApiFault` countdowns, `TransportMode::Step` interleaving, and **state-isolation / aliasing checks** proving cloning a model and mutating the clone through `KubeHarness::run_with` never alters the original state's server or digest.
+  - Optional test/debug-mode **digest collision check** (Section 9 Q3): when two explored states share a digest, compare full `Debug`/serialized dumps (after declared abstractions) and panic if they differ, plus a mutation test that deliberately omits a state field from `digest()`.
+  - `cupeler-k8s-model` tests RV/UID conflicts, **spec-only `generation` bumps** (label/annotation/finalizer patches leave `generation` unchanged), **main vs. `/status` endpoint field isolation**, split `deletionTimestamp` finalizers, **JSON-Patch `test` preconditions** (with `kube::runtime::finalizer::finalizer`), `eq_without_rv_and_managed` preserving `lastTransitionTime`, `digest_with_rv_ranks` closing rewrite cycles, watch relist replay, `ApiFault` countdowns, `TransportMode::Step` interleaving (including `StepReplay` isolation across branches and `select!` future drop on pause), concurrent in-flight write detection, and **state-isolation / aliasing checks** proving cloning a model and mutating the clone through `KubeHarness::run_atomic` / `run_step` never alters the original state's server, replay record, or digest.
 
 ---
 
@@ -459,7 +492,7 @@ In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `S
 | Phase | Deliverable | Exit Criteria |
 | --- | --- | --- |
 | **Phase 1: `cupeler-esr`** | Create `crates/cupeler-esr` (`std`-only) containing `graph`, `checker` (adding `WriteLoop`, `EdgeRef`, `sleep_blocked`), `model` (`EsrModel` with `Context`, `ReplayWorld` with observable/oracle/invariants), `explore`, `hash` (primitive `DeterministicHasher` + new `std::hash::Hasher` impl), and `scheduler`. Add direct `cupeler-core -> cupeler-esr` dependency, re-export `cupeler_esr::hash::DeterministicHasher` from `cupeler-core::hash` (keeping `write_json`/`write_object_key` in a temporary `cupeler-core` extension trait until Phase 2), and migrate [`esr_model.rs`](../crates/cupeler-controller/src/esr_model.rs) (switching `Sim::digest` to relative RV ranks + deadline-relative clock quotienting for `WriteLoop`). | Zero lost ESR scenarios in `cupeler-controller`; `cupeler-esr` passes `>= 85%` coverage and mutation tests with zero external dependencies. |
-| **Phase 2: `cupeler-k8s-model`** | Create `crates/cupeler-k8s-model` with default lightweight features (library-owned `GvrSelector`, `ObjectKey`, `StoredObject`, `ClusterSnapshot`, `FieldPathSegment`, `StatusStripRule`, `StatusStripKind`, `IgnorePathRule`; `paths` split out of `ownership.rs`; `canonical` refactored to `CanonicalizeOptions`; `eq_without_rv_and_managed`; `DeterministicHasherExt`; `Clock`; `InMemoryApiServer` with spec-only `generation`, `/status` isolation, JSON-Patch `test`, and `digest_with_rv_ranks`) plus optional `kube-client` (`tokio` `rt`/`sync`/`time`, `KubeHarness`, `TransportMode::{Atomic, Step}`). Keep `cupeler-types` owning `Cupel` CRD wire types with `From` conversions in `cupeler-core`. | `cupeler-core` remains async/TLS-free; `cupeler-types` has zero dependency on `cupeler-k8s-model` and `deploy_crd_matches_generated_cupel_crd_exactly` stays green; `InMemoryApiServer` passes CAS/GC/SSA/JSON-Patch/aliasing/end-to-end `WriteLoop` tests and drives a real `kube::Api<T>` client. |
+| **Phase 2: `cupeler-k8s-model`** | Create `crates/cupeler-k8s-model` with production-safe default features (library-owned `GvrSelector`, `ObjectKey`, `StoredObject`, `ClusterSnapshot`, `FieldPathSegment`, `StatusStripRule`, `StatusStripKind`, `IgnorePathRule`; `paths` split out of `ownership.rs`; `canonical` refactored to `CanonicalizeOptions`; `eq_without_rv_and_managed`; `DeterministicHasherExt`; `Clock`) plus dev-only `test-harness` (`tokio` `rt`/`sync`/`macros`, `InMemoryApiServer` with spec-only `generation`, `/status` isolation, JSON-Patch `test`, concurrent-write detection, `digest_with_rv_ranks`, `KubeHarness`, `StepReplay`, `TransportMode::{Atomic, Step}`) and optional `paused-time` (`tokio/test-util`, off by default). Keep `cupeler-types` owning `Cupel` CRD wire types with `From` conversions in `cupeler-core`. | `cupeler-core` remains async/TLS-free; `cupeler-kube-runtime` never enables `test-harness` in `[dependencies]`; `cupeler-types` has zero dependency on `cupeler-k8s-model` and `deploy_crd_matches_generated_cupel_crd_exactly` stays green; `InMemoryApiServer` passes CAS/GC/JSON-Patch/`StepReplay`/aliasing/end-to-end `WriteLoop` tests and drives a real `kube::Api<T>` client. |
 | **Phase 3: `cupeler-kube-runtime`** | Create `crates/cupeler-kube-runtime` extracting `LeaseElector`, public API wrappers for `LeadershipEpoch` / `ActiveEpochSlot` / `epoch_guarded_kube_client` (currently `pub(crate)` in `runtime.rs`), `spawn_http_server`, `init_logging`, and `StrictYamlValidator`; add `run_finalizer` (wrapping `kube::runtime::finalizer::finalizer`), `StatusPatcher` (preserving `lastTransitionTime` on unchanged condition status), `WriteAheadIntent`, and `ControllerRunner`. Migrate [`runtime.rs`](../crates/cupeler-controller/src/runtime.rs), [`leader.rs`](../crates/cupeler-controller/src/leader.rs), and [`cli.rs`](../crates/cupeler/src/cli.rs). | `LeaseElector` protocol verified with `cupeler-esr` (closing MIP-0003 Gap 5); existing `live_e2e.rs` HA failover and probe/metrics tests pass unchanged. |
 | **Phase 4: Dogfooding, Tier-3 Harness & `0.1.0` Publication** | Decouple optional `cupeler-kine-harness` from `cupeler-sandbox`. Prototype adoption in `minkgw/minkgw` (retiring duplicate `minkgw-model-check` / `api_server.rs` / `leader_election` plumbing). Complete public API audit, semver docs, and publish `0.1.0` crates. | At least two distinct verified Rust controllers (`cupeler` and `minkgw`) share the crates cleanly with no forked ESR checker or in-memory K8s transport. |
 
@@ -467,12 +500,21 @@ In production, `ControllerRunner` supplies the epoch-gated `kube::Client` and `S
 
 ## 9. Open Questions & Decisions for Review
 
-1. **Crate naming:** Should the reusable crates carry the `cupeler-` prefix (`cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`), or neutral names (e.g., `kube-esr`, `kube-model-server`, `kube-ha-runtime`) to signal broader applicability beyond `cupeler`'s black-box oracle?
-2. **`cupeler-controller` long-term port strategy:** After Phase 3, should `reconcile_cupel` stay on its synchronous 19-method [`ClusterPort`](../crates/cupeler-controller/src/port.rs) (adopting `cupeler-esr` + `cupeler-kube-runtime` only), or migrate to `async` `kube::Api` over `cupeler-k8s-model` (retiring `InMemoryCluster` and `KubeClusterPort`)? Note that `run_sync_on_handle` lives in [`cupeler-sandbox/src/kube_backend.rs`](../crates/cupeler-sandbox/src/kube_backend.rs) and is also used by `KubeSandboxBackend`, so retiring the sync/async bridge completely would additionally require making `SandboxBackend` async.
-3. **State-digest ergonomics:** Is manual `DeterministicHasher` implementation acceptable for `EsrModel::digest`, or should we plan an optional `#[derive(EsrDigest)]` proc-macro crate (`cupeler-esr-derive`) to prevent accidentally omitting fields from state identity?
-4. **Concurrent in-flight requests inside one `async` reconcile:** Because `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)` (calling `tokio::spawn`), a hand-rolled no-op-waker loop cannot drive `kube::Client`—`KubeHarness` must use a paused `current_thread` Tokio runtime. Is deterministic single-threaded poll order sufficient for concurrent calls (e.g., `tokio::join!`), or should `cupeler-k8s-model` also offer a bufferless request-trait seam for controllers that want to explicitly enumerate all permutations of parallel in-flight requests?
-5. **SSA fidelity ceiling in `InMemoryApiServer`:** Is structural `fieldsV1` field-ownership tracking and conflict detection sufficient, or should we support opt-in schema-aware associative-list merge keys (e.g., `containers` by `name`, `ports` by `containerPort`/`protocol`)?
-6. **Repository lifecycle:** Should the crates stay inside `cupeler/cupeler` through `0.1.0` dogfooding on `cupeler` and `minkgw`, and only split `cupeler-esr` (or the whole family) into a dedicated repository if independent external governance becomes necessary?
+1. **Crate naming:** Should the reusable crates carry the `cupeler-` prefix (`cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`), or neutral names?
+   - *Current recommendation:* Keep `cupeler-*` while workspace-only (renaming is free before publish). Pick final names before `0.1.0` publication and **avoid bare `kube-*` prefixes** so they are not confused with official `kube-rs` crates (`kube-client`, `kube-runtime`, `kube-derive`).
+2. **`cupeler-controller` long-term port strategy:** Should `reconcile_cupel` stay on its synchronous 19-method [`ClusterPort`](../crates/cupeler-controller/src/port.rs) or migrate to `async` `kube::Api` over `cupeler-k8s-model` (retiring `InMemoryCluster` and `KubeClusterPort`)? Note that `run_sync_on_handle` lives in [`cupeler-sandbox/src/kube_backend.rs`](../crates/cupeler-sandbox/src/kube_backend.rs) and is also used by `KubeSandboxBackend`, so retiring the sync/async bridge completely would additionally require making `SandboxBackend` async.
+   - *Current recommendation:* Keep `reconcile_cupel` on `ClusterPort` for this CIP (adopting `cupeler-esr` and `cupeler-kube-runtime` only) and defer any staged async migration (`ClusterPort` + `SandboxBackend`) to a follow-up CIP after Phase 2 dogfooding.
+3. **State-digest ergonomics:** Is manual `DeterministicHasher` implementation acceptable for `EsrModel::digest`, or should we plan an optional `#[derive(EsrDigest)]` proc-macro crate (`cupeler-esr-derive`)?
+   - *Current recommendation:* Skip a proc-macro crate for `0.1.0`. Because `DeterministicHasher` implements `std::hash::Hasher`, plain-data state already works with `#[derive(Hash)]`, while abstracted fields (RV ranks, clock buckets) need manual handling regardless. Pair this with a test/debug-mode digest collision check and field-omission mutation tests (Section 7).
+4. **Concurrent in-flight requests inside one `async` reconcile:** Because `kube::Client::new` (`kube-client 5.3`) wraps the service in `tower::buffer::Buffer::new(service, 1024)` (calling `tokio::spawn`), a hand-rolled no-op-waker loop cannot drive `kube::Client`—`KubeHarness` uses a plain `current_thread` Tokio runtime (`test-harness` feature). Is deterministic single-threaded poll order sufficient for concurrent calls (e.g., `tokio::join!`)?
+   - *Current recommendation:* Single-threaded poll order is sufficient for `0.1.0`, and we should **not** add a bufferless request-trait seam. Verified against both repos: `cupeler`'s `kube_port` writes are sequential merge patches, and `minkgw/minkgw`'s `join!`/`try_join!` sites are in shutdown/prune/promotion/dataplane loops rather than concurrent mutating controller reconciles. `InMemoryApiServer` still detects and reports concurrent in-flight mutating requests so the gap is never silent; if permutation exploration is ever needed, `tower::buffer::Buffer` returns response futures polled by the caller, so permit-based ordering can live directly inside the in-memory `Service`.
+5. **SSA fidelity ceiling in `InMemoryApiServer`:** Should `0.1.0` omit Server-Side Apply (`Patch::Apply`), or support fail-closed SSA with per-GVR list-map keys?
+   - *Empirical note:* On `main`, `cupeler` uses `Patch::Merge` exclusively (no `Patch::Apply`), whereas **`minkgw/minkgw` *does* reconcile with `Patch::Apply` (SSA)** across `backend_tls_policy.rs`, `provisioner.rs`, `service_lifecycle.rs`, `status.rs`, and `tls_policy.rs`.
+   - *Options:* (a) Omit SSA in `0.1.0` and add it in Phase 4 when dogfooding `minkgw`, or (b) include fail-closed SSA from Phase 2: lists default to atomic, list-map keys come from an explicit per-GVR registry (`x-kubernetes-list-type`/`x-kubernetes-list-map-keys` or built-in overrides), and applying to an unregistered non-atomic list fails loudly.
+6. **Repository lifecycle:** Should the crates stay inside `cupeler/cupeler` through `0.1.0` dogfooding on `cupeler` and `minkgw`?
+   - *Current recommendation:* Yes—keep all crates in `cupeler/cupeler` through `0.1.0` so API changes, tests, and CI move in single atomic PRs. Split `cupeler-esr` out first if an external adopter later needs an independent release cadence or MSRV.
+7. **MSRV and semver policy for published library crates:** The workspace currently pins `rust-version = "1.100.1"` (Edition 2024). Before external adopters take dependencies, define the rolling MSRV support policy (e.g., `N` vs. `N-2` stable releases) and `0.x` semver expectations for `cupeler-esr`, `cupeler-k8s-model`, and `cupeler-kube-runtime`.
+8. **Cross-object `resourceVersion` ordering for `LIST`/`WATCH`:** Per-object RV rank abstraction (`digest_with_rv_ranks`) is sound for single-object optimistic concurrency (`409 Conflict`), whereas `LIST`/`WATCH` `resourceVersion` arguments compare *across* objects. Decide whether `InMemoryApiServer` needs global or per-GVR relative RV ordering for RV-filtered `LIST`/`WATCH`, or whether per-object ranks suffice when modeled watches consume per-GVR `WatchDelta` queues and `enqueue_initial_list`.
 
 ---
 
