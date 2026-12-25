@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/cupeler/cupeler/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
 [![Tests](https://github.com/cupeler/cupeler/raw/badges/main/tests.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
-[![Coverage](https://github.com/cupeler/cupeler/raw/badges/main/coverage.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
+[![Coverage (excludes reconciler/)](https://github.com/cupeler/cupeler/raw/badges/main/coverage.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain) *(unverified workspace coverage; `reconciler/` is gated separately by `cargo coverage-verified`)*
 
 A language-agnostic, zero-recompile runtime clean-start oracle and guarded
 auto-remediator for Kubernetes controllers and operators, written in Rust.
@@ -158,8 +158,14 @@ reconciler in `crates/cupeler-controller/src/reconciler/`, with
 `crates/cupeler-controller/src/esr_model.rs` gated by
 `#[cfg(all(test, not(coverage)))]`). `cargo coverage-verified -- esr_model:: reconciler::tests::`
 enforces `>= 85%` line coverage on `reconciler/` under `esr_model` plus the
-remaining non-ESR boundary tests so no reconciler branch goes unverified and
-untested.
+remaining non-ESR boundary tests so reconciler branches are executed by ESR
+exploration or boundary tests. Direct unit tests in `reconciler/tests.rs` are
+retained for status fields normalized away by `canonical_cupel_json` (such as
+`assayRunCounter`, `nextAssayAtSecs`, `lastRemediationAtSecs`, `runSeq`, and
+ID/namespace suffixes) and unmodeled behaviors (progressed-not-available
+deployments, surge rollouts, kubelet filtering, write-boundary swaps, late
+drain after abort receipt, and watch recovery after `TargetUnavailable`); see
+`AGENTS.md` for the full list.
 
 ## License
 

@@ -337,6 +337,7 @@ jobs:
           fi
 
       - name: Check verified reconciler coverage (ESR + boundary tests)
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           cargo llvm-cov clean --workspace --locked

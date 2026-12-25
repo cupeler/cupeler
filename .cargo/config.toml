@@ -14,6 +14,10 @@ coverage = [
 ]
 # Verified-code coverage gate: runs `esr_model` + remaining non-ESR boundary
 # tests against `crates/cupeler-controller/src/reconciler/` only.
+# NOTE: Rust's regex engine has no lookahead, so this uses an anchored denylist.
+# Keep this list in sync whenever adding a new module under
+# `crates/cupeler-controller/src/` so unverified code is never silently counted
+# in the verified gate.
 coverage-verified = [
   "llvm-cov",
   "--package",
@@ -21,7 +25,7 @@ coverage-verified = [
   "--lib",
   "--no-cfg-coverage",
   "--ignore-filename-regex",
-  "cupeler-controller/src/(esr_|http_server|kube_port/|leader|logging|port|runtime)",
+  "cupeler-controller/src/(esr_checker|esr_model|http_server|leader|lib|logging|port|runtime)\\.rs$|cupeler-controller/src/kube_port/",
   "--fail-under-lines",
   "85",
 ]

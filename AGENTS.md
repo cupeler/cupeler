@@ -38,15 +38,31 @@ Coverage uses a split gate configured in `.cargo/config.toml`:
 - `cargo coverage-verified -- esr_model:: reconciler::tests::` runs with
   `--no-cfg-coverage` and measures strictly
   `crates/cupeler-controller/src/reconciler/` under `esr_model` plus the
-  remaining non-ESR boundary tests, enforcing `>= 85%` line coverage so no
-  reconciler branch goes both unmodeled and untested. Running
+  remaining non-ESR boundary tests, enforcing `>= 85%` line coverage so
+  reconciler branches are executed by ESR exploration or boundary tests. Note
+  that line coverage tracks *execution*, not assertion strength: a branch hit
+  during exploration can still harbor a bug if the ESR oracle normalizes away
+  the affected field or never constructs that state. Running
   `cargo llvm-cov clean --workspace` first clears stale workspace binaries from
   `cargo coverage` so `llvm-cov` measures `reconciler/` strictly from the
   `--no-cfg-coverage` controller test binary.
 
 Prefer adding state-machine scenarios to `esr_model.rs` rather than adding
-redundant single-trace unit tests in `reconciler/tests.rs`; reserve
-`reconciler/tests.rs` for non-ESR boundary, security, budget-conservation, and
-I/O-count invariants. Always run
-`cargo test --workspace --all-targets --all-features` to verify both unit tests
-and ESR scenarios.
+redundant single-trace unit tests in `reconciler/tests.rs`; however, retain
+direct boundary unit tests in `reconciler/tests.rs` for:
+
+- **Status fields normalized away by `canonical_cupel_json` in `esr_model.rs`:**
+  `assayRunCounter`, `nextAssayAtSecs`, `lastRemediationAtSecs`,
+  `lastRemediationAssayId` run-seq suffix, `observedManagersTargetGeneration`,
+  `activeAssay.runSeq`, `activeAssay.targetGeneration`,
+  `activeAssay.sandboxNamespace` run-seq suffix, and `lastAssay.assayId`
+  run-seq suffix.
+- **Unmodeled behaviors / boundaries:** progressed-not-available deployments,
+  surge rollouts (`surge_replicas > 0`), kubelet quiescence filtering,
+  write-boundary swaps, late pod drain completing after an abort receipt, and
+  watch recovery after `TargetUnavailable`.
+- **Non-ESR invariants:** security, RBAC, budget-conservation, and I/O-count
+  invariants.
+
+Always run `cargo test --workspace --all-targets --all-features` to verify both
+unit tests and ESR scenarios.
