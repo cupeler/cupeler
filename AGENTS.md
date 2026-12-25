@@ -59,10 +59,16 @@ direct boundary unit tests in `reconciler/tests.rs` for:
   run-seq suffix.
 - **Unmodeled behaviors / boundaries:** progressed-not-available deployments,
   surge rollouts (`surge_replicas > 0`), kubelet quiescence filtering,
-  write-boundary swaps, late pod drain completing after an abort receipt, and
-  watch recovery after `TargetUnavailable`.
-- **Non-ESR invariants:** security, RBAC, budget-conservation, and I/O-count
-  invariants.
+  write-boundary swaps, late pod drain completing after an abort receipt,
+  watch recovery after `TargetUnavailable`, stale status stripping and
+  resuming a partly executed scrub plan (the clean-start oracle starts from
+  current objects and inherits a missed strip), spec edits that stay in
+  `Remediate` mode mid-drain (generation-change fence cancellation),
+  `ShadowTimedOut` verdict mapping, and invalid/unsupported `targetRef`
+  finalizer cleanup.
+- **Non-ESR invariants:** security, RBAC (including pre-fence target-SA
+  `delete` and status-`patch` permission checks), budget-conservation, and
+  I/O-count invariants.
 
 Always run `cargo test --workspace --all-targets --all-features` to verify both
 unit tests and ESR scenarios.
