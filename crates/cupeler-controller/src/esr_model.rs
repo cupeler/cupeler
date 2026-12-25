@@ -59,6 +59,7 @@ enum UserAction {
     SwitchToRemediate,
     InjectInvalidSpec,
     RetargetMissingDeployment,
+    MutateProdGateway,
     DeleteCupel,
 }
 
@@ -67,22 +68,32 @@ enum Step {
     User(UserAction),
     InjectWriteFault(u8),
     ControllerRestart,
+    ExternalTargetBump,
+    SiblingAcquireFence,
     WatchCupel,
     ReconcileCupel,
     SandboxAdvance,
     DrainFencedPods,
+    CompleteRollout,
+    SiblingReleaseFence,
     TimerRequeue,
 }
 
 impl Step {
     fn edge_kind(&self) -> EdgeKind {
         match self {
-            Self::User(_) | Self::InjectWriteFault(_) | Self::ControllerRestart => EdgeKind::User,
+            Self::User(_)
+            | Self::InjectWriteFault(_)
+            | Self::ControllerRestart
+            | Self::ExternalTargetBump
+            | Self::SiblingAcquireFence => EdgeKind::User,
             Self::TimerRequeue => EdgeKind::SystemTimer,
             Self::WatchCupel
             | Self::ReconcileCupel
             | Self::SandboxAdvance
-            | Self::DrainFencedPods => EdgeKind::System,
+            | Self::DrainFencedPods
+            | Self::CompleteRollout
+            | Self::SiblingReleaseFence => EdgeKind::System,
         }
     }
 }
@@ -242,6 +253,7 @@ struct ModelClusterPort {
     fail_on_write_nth: Option<u8>,
     sticky_scrub_fault: Option<StickyScrubFault>,
     drain_on_fence: bool,
+    hot_loop_active: bool,
     heal_on_bounce: Option<(ObjectKey, StoredObject)>,
     mutant: MutantMode,
 }
@@ -331,6 +343,30 @@ impl ClusterPort for ModelClusterPort {
         footprint: &DiscoveredFootprint,
         since_ts: Option<u64>,
     ) -> Result<Vec<ObservationFrame>, PortError> {
+        if self.hot_loop_active {
+            let route_key = ObjectKey::namespaced(
+                GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
+                "apps",
+                "r",
+            );
+            let base_ts = since_ts.unwrap_or(self.inner.now_secs);
+            return Ok([0u64, 5, 10, 15]
+                .into_iter()
+                .enumerate()
+                .map(|(i, offset)| ObservationFrame {
+                    timestamp_secs: base_ts.saturating_add(offset),
+                    versions: BTreeMap::from([(
+                        route_key.clone(),
+                        cupeler_core::quiescence::ObjectVersionSample {
+                            generation: Some(1),
+                            resource_version: format!("{}", i + 1),
+                            last_manager: Some(TEST_TARGET.into()),
+                            field_owners: BTreeMap::new(),
+                        },
+                    )]),
+                })
+                .collect());
+        }
         self.inner
             .observation_frames(ns, target_ref, footprint, since_ts)
     }
@@ -513,6 +549,8 @@ struct ControllerState {
     last_wait_advance_sig: Option<(CupelPhase, String)>,
 }
 
+const SIBLING_OWNER: &str = "other/sibling";
+
 #[derive(Clone)]
 struct Sim {
     cluster: ModelClusterPort,
@@ -520,14 +558,21 @@ struct Sim {
     controller: ControllerState,
     allowed_actions: Vec<UserAction>,
     initial_replicas: i32,
+    allow_scale_to_zero_circuit_break: bool,
+    max_scrub_ops: usize,
+    max_remediation_attempts: u32,
     user_budget: u8,
     restart_budget: u8,
     fault_budget: u8,
+    target_bump_budget: u8,
+    sibling_budget: u8,
     schedule_ticks_remaining: u8,
     shadow_poll_budget: u8,
     drain_poll_budget: u8,
     sticky_shadow_timeout: bool,
     sticky_drain_stall: bool,
+    sticky_rollout_stall: bool,
+    sticky_sibling_breaker: bool,
 }
 
 fn strip_run_seq_suffix(s: &str) -> String {
@@ -609,8 +654,12 @@ impl Sim {
             Some(StickyScrubFault::Conflict) => 2,
         });
         h.write_bool(self.cluster.drain_on_fence);
+        h.write_bool(self.cluster.hot_loop_active);
         h.write_bool(self.cluster.heal_on_bounce.is_some());
         h.write_i32(self.initial_replicas);
+        h.write_bool(self.allow_scale_to_zero_circuit_break);
+        h.write_usize(self.max_scrub_ops);
+        h.write_u64(u64::from(self.max_remediation_attempts));
 
         for ((ns, name), cupel) in &self.cluster.inner.cupels {
             h.write_str(ns);
@@ -724,11 +773,15 @@ impl Sim {
         h.write_u8(self.user_budget);
         h.write_u8(self.restart_budget);
         h.write_u8(self.fault_budget);
+        h.write_u8(self.target_bump_budget);
+        h.write_u8(self.sibling_budget);
         h.write_u8(self.schedule_ticks_remaining);
         h.write_u8(self.shadow_poll_budget);
         h.write_u8(self.drain_poll_budget);
         h.write_bool(self.sticky_shadow_timeout);
         h.write_bool(self.sticky_drain_stall);
+        h.write_bool(self.sticky_rollout_stall);
+        h.write_bool(self.sticky_sibling_breaker);
 
         h.finish_u128()
     }
@@ -782,6 +835,23 @@ impl Sim {
                 ));
             }
             for ((ns, name), w) in &self.cluster.inner.workloads {
+                if self.sticky_sibling_breaker {
+                    if w.annotations
+                        .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+                        .map(String::as_str)
+                        != Some(SIBLING_OWNER)
+                        || w.annotations
+                            .get(CIRCUIT_BROKEN_ANNOTATION)
+                            .map(String::as_str)
+                            != Some("true")
+                    {
+                        return Some(format!(
+                            "workload {ns}/{name} sibling breaker latch altered after Cupel deletion: anns={:?}",
+                            w.annotations
+                        ));
+                    }
+                    continue;
+                }
                 let has_ctrl_ann = w.annotations.contains_key(FENCED_BY_ANNOTATION)
                     || w.annotations.contains_key(PRE_FENCE_REPLICAS_ANNOTATION)
                     || w.annotations.contains_key(FENCE_PLAN_ANNOTATION)
@@ -856,6 +926,27 @@ impl Sim {
                     ));
                 }
             }
+        } else if self.sticky_sibling_breaker {
+            for ((ns, name), w) in &self.cluster.inner.workloads {
+                if w.annotations
+                    .get(CIRCUIT_BROKEN_BY_ANNOTATION)
+                    .map(String::as_str)
+                    != Some(SIBLING_OWNER)
+                {
+                    return Some(format!(
+                        "workload {ns}/{name} sibling breaker owner overwritten: anns={:?}",
+                        w.annotations
+                    ));
+                }
+            }
+            if cupel
+                .status
+                .as_ref()
+                .and_then(|s| s.active_target_lock.as_ref())
+                .is_some()
+            {
+                return Some("non-owning Cupel claimed activeTargetLock on sibling breaker".into());
+            }
         }
         None
     }
@@ -886,6 +977,19 @@ impl Sim {
                         c.metadata.deletion_timestamp.is_none()
                             && c.spec.target_ref.name != "missing-controller"
                     }),
+                    UserAction::MutateProdGateway => {
+                        live.is_some_and(|c| c.metadata.deletion_timestamp.is_none())
+                            && self
+                                .cluster
+                                .inner
+                                .objects
+                                .get(&ObjectKey::namespaced(
+                                    GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+                                    "infra",
+                                    "gw",
+                                ))
+                                .is_some_and(|gw| gw.generation() == Some(1))
+                    }
                     UserAction::DeleteCupel => {
                         live.is_some_and(|c| c.metadata.deletion_timestamp.is_none())
                     }
@@ -913,6 +1017,27 @@ impl Sim {
             steps.push(Step::ControllerRestart);
         }
 
+        let owner_tag = format!("{TEST_NS}/{TEST_CUPEL}");
+        if self.target_bump_budget > 0
+            && self.cluster.inner.workloads.values().any(|w| {
+                w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str)
+                    == Some(owner_tag.as_str())
+                    && w.fence_drain_pending
+            })
+        {
+            steps.push(Step::ExternalTargetBump);
+        }
+
+        if self.sibling_budget > 0
+            && !self.cluster.inner.cupels.is_empty()
+            && self.cluster.inner.workloads.values().any(|w| {
+                !w.annotations.contains_key(FENCED_BY_ANNOTATION)
+                    && !w.annotations.contains_key(CIRCUIT_BROKEN_ANNOTATION)
+            })
+        {
+            steps.push(Step::SiblingAcquireFence);
+        }
+
         if !self.cluster.inner.watch_queue.is_empty() {
             steps.push(Step::WatchCupel);
         }
@@ -930,20 +1055,46 @@ impl Sim {
         if has_draining_pods && !self.sticky_drain_stall {
             steps.push(Step::DrainFencedPods);
         }
+        let has_rollout_pending = self
+            .cluster
+            .inner
+            .workloads
+            .values()
+            .any(|w| w.rollout_pending);
+        if has_rollout_pending && !self.sticky_rollout_stall {
+            steps.push(Step::CompleteRollout);
+        }
+        let has_sibling_fence = self.cluster.inner.workloads.values().any(|w| {
+            w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str) == Some(SIBLING_OWNER)
+        });
+        if has_sibling_fence {
+            steps.push(Step::SiblingReleaseFence);
+        }
 
         let watch_or_reconcile_ready =
             !self.cluster.inner.watch_queue.is_empty() || self.controller.queued;
         let timer_allowed = !watch_or_reconcile_ready
             && self.controller.timer_pending.is_some()
-            && ((!has_settling_sandbox && !has_draining_pods)
+            && !has_sibling_fence
+            && ((!has_settling_sandbox && !has_draining_pods && !has_rollout_pending)
                 || (has_settling_sandbox
                     && (self.shadow_poll_budget > 0 || self.sticky_shadow_timeout))
-                || (has_draining_pods && (self.drain_poll_budget > 0 || self.sticky_drain_stall)));
+                || (has_draining_pods && (self.drain_poll_budget > 0 || self.sticky_drain_stall))
+                || (has_rollout_pending && self.sticky_rollout_stall));
         if timer_allowed {
             steps.push(Step::TimerRequeue);
         }
 
         steps
+    }
+
+    fn make_cupel_for_sim(&self, mode: AssayMode) -> Cupel {
+        let mut c = make_cupel(mode);
+        c.spec.remediation.allow_scale_to_zero_circuit_break =
+            self.allow_scale_to_zero_circuit_break;
+        c.spec.remediation.max_scrub_ops = self.max_scrub_ops;
+        c.spec.remediation.max_remediation_attempts = self.max_remediation_attempts;
+        c
     }
 
     fn apply(&mut self, step: &Step) {
@@ -952,24 +1103,20 @@ impl Sim {
                 self.user_budget -= 1;
                 match action {
                     UserAction::CreateAudit => {
-                        self.cluster
-                            .inner
-                            .upsert_cupel(make_cupel(AssayMode::Audit));
+                        let c = self.make_cupel_for_sim(AssayMode::Audit);
+                        self.cluster.inner.upsert_cupel(c);
                     }
                     UserAction::CreateRemediate => {
-                        self.cluster
-                            .inner
-                            .upsert_cupel(make_cupel(AssayMode::Remediate));
+                        let c = self.make_cupel_for_sim(AssayMode::Remediate);
+                        self.cluster.inner.upsert_cupel(c);
                     }
                     UserAction::SwitchToAudit => {
-                        self.cluster
-                            .inner
-                            .upsert_cupel(make_cupel(AssayMode::Audit));
+                        let c = self.make_cupel_for_sim(AssayMode::Audit);
+                        self.cluster.inner.upsert_cupel(c);
                     }
                     UserAction::SwitchToRemediate => {
-                        self.cluster
-                            .inner
-                            .upsert_cupel(make_cupel(AssayMode::Remediate));
+                        let c = self.make_cupel_for_sim(AssayMode::Remediate);
+                        self.cluster.inner.upsert_cupel(c);
                     }
                     UserAction::InjectInvalidSpec => {
                         let mut c = self
@@ -978,7 +1125,7 @@ impl Sim {
                             .cupels
                             .get(&(TEST_NS.into(), TEST_CUPEL.into()))
                             .cloned()
-                            .unwrap_or_else(|| make_cupel(AssayMode::Remediate));
+                            .unwrap_or_else(|| self.make_cupel_for_sim(AssayMode::Remediate));
                         c.spec.status_strip[0].slice_path = vec!["status".into()];
                         self.cluster.inner.upsert_cupel(c);
                     }
@@ -989,9 +1136,31 @@ impl Sim {
                             .cupels
                             .get(&(TEST_NS.into(), TEST_CUPEL.into()))
                             .cloned()
-                            .unwrap_or_else(|| make_cupel(AssayMode::Remediate));
+                            .unwrap_or_else(|| self.make_cupel_for_sim(AssayMode::Remediate));
                         c.spec.target_ref.name = "missing-controller".into();
                         self.cluster.inner.upsert_cupel(c);
+                    }
+                    UserAction::MutateProdGateway => {
+                        let gw_key = ObjectKey::namespaced(
+                            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+                            "infra",
+                            "gw",
+                        );
+                        self.cluster.inner.objects.insert(StoredObject::new(
+                            gw_key,
+                            json!({
+                                "apiVersion": "gateway.networking.k8s.io/v1",
+                                "kind": "Gateway",
+                                "metadata": {
+                                    "name": "gw",
+                                    "namespace": "infra",
+                                    "uid": "gw-uid-1",
+                                    "generation": 2,
+                                    "resourceVersion": "2"
+                                },
+                                "spec": {"gatewayClassName": "minkgw-v2"}
+                            }),
+                        ));
                     }
                     UserAction::DeleteCupel => {
                         self.cluster.inner.request_delete_cupel(TEST_NS, TEST_CUPEL);
@@ -1006,6 +1175,52 @@ impl Sim {
                 self.restart_budget -= 1;
                 self.controller = ControllerState::default();
                 self.cluster.inner.enqueue_initial_list();
+            }
+            Step::ExternalTargetBump => {
+                self.target_bump_budget -= 1;
+                let owner_tag = format!("{TEST_NS}/{TEST_CUPEL}");
+                for w in self.cluster.inner.workloads.values_mut() {
+                    if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str)
+                        == Some(owner_tag.as_str())
+                    {
+                        w.generation = w.generation.saturating_add(1);
+                    }
+                }
+            }
+            Step::SiblingAcquireFence => {
+                self.sibling_budget -= 1;
+                for w in self.cluster.inner.workloads.values_mut() {
+                    if !w.annotations.contains_key(FENCED_BY_ANNOTATION)
+                        && !w.annotations.contains_key(CIRCUIT_BROKEN_ANNOTATION)
+                    {
+                        w.annotations
+                            .insert(PRE_FENCE_REPLICAS_ANNOTATION.into(), w.replicas.to_string());
+                        w.annotations
+                            .insert(FENCED_BY_ANNOTATION.into(), SIBLING_OWNER.into());
+                        w.annotations
+                            .insert(DEFAULT_PAUSE_ANNOTATION.into(), "true".into());
+                        w.replicas = 0;
+                        w.generation = w.generation.saturating_add(1);
+                    }
+                }
+            }
+            Step::SiblingReleaseFence => {
+                for w in self.cluster.inner.workloads.values_mut() {
+                    if w.annotations.get(FENCED_BY_ANNOTATION).map(String::as_str)
+                        == Some(SIBLING_OWNER)
+                    {
+                        let restore = w
+                            .annotations
+                            .remove(PRE_FENCE_REPLICAS_ANNOTATION)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(self.initial_replicas);
+                        w.annotations.remove(FENCED_BY_ANNOTATION);
+                        w.annotations.remove(DEFAULT_PAUSE_ANNOTATION);
+                        w.replicas = restore;
+                        w.generation = w.generation.saturating_add(1);
+                    }
+                }
+                self.controller.queued = true;
             }
             Step::WatchCupel => {
                 if let Some(delta) = self.cluster.inner.watch_queue.pop_front() {
@@ -1078,6 +1293,12 @@ impl Sim {
                 }
                 self.controller.queued = true;
             }
+            Step::CompleteRollout => {
+                for w in self.cluster.inner.workloads.values_mut() {
+                    w.rollout_pending = false;
+                }
+                self.controller.queued = true;
+            }
             Step::TimerRequeue => {
                 let due_hint = self.controller.timer_pending.take();
                 let is_error_retry = std::mem::take(&mut self.controller.error_retry_pending);
@@ -1086,6 +1307,12 @@ impl Sim {
                     w.replicas == 0
                         && (w.fence_drain_pending || w.terminating_replicas.is_some_and(|t| t > 0))
                 });
+                let has_rollout = self
+                    .cluster
+                    .inner
+                    .workloads
+                    .values()
+                    .any(|w| w.rollout_pending);
                 let current_wait_sig = self
                     .cluster
                     .inner
@@ -1139,6 +1366,40 @@ impl Sim {
                     } else if self.drain_poll_budget > 0 {
                         self.drain_poll_budget -= 1;
                         self.cluster.inner.now_secs = self.cluster.inner.now_secs.saturating_add(2);
+                    }
+                } else if has_rollout && self.sticky_rollout_stall {
+                    if let Some(c) = self
+                        .cluster
+                        .inner
+                        .cupels
+                        .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                    {
+                        let wait_started = c
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.rollout_wait_started_at_secs)
+                            .unwrap_or(self.cluster.inner.now_secs);
+                        let timeout_ts =
+                            wait_started.saturating_add(c.spec.max_settle_timeout_seconds.max(1));
+                        let target_ts = due_hint.map_or(timeout_ts, |d| d.max(timeout_ts));
+                        if self.cluster.inner.now_secs < target_ts
+                            && current_wait_sig.as_ref().is_some_and(|(p, r)| {
+                                *p == CupelPhase::WaitingProdQuiescent
+                                    && (r == "WaitingTargetRollout"
+                                        || r == "WaitingPostRemediationRollout")
+                            })
+                        {
+                            self.cluster.inner.now_secs = target_ts;
+                        } else if current_wait_sig.is_none()
+                            || self.controller.last_wait_advance_sig != current_wait_sig
+                        {
+                            self.controller.last_wait_advance_sig = current_wait_sig;
+                            if let Some(due) = due_hint
+                                && due > self.cluster.inner.now_secs
+                            {
+                                self.cluster.inner.now_secs = due;
+                            }
+                        }
                     }
                 } else if let Some(c) = self
                     .cluster
@@ -1214,6 +1475,8 @@ impl Sim {
         fresh.user_budget = 0;
         fresh.restart_budget = 0;
         fresh.fault_budget = 0;
+        fresh.target_bump_budget = 0;
+        fresh.sibling_budget = 0;
         fresh.schedule_ticks_remaining = 0;
         fresh.shadow_poll_budget = 0;
         fresh.drain_poll_budget = 0;
@@ -1237,9 +1500,6 @@ impl Sim {
             cupel.status = None;
         }
         for w in fresh.cluster.inner.workloads.values_mut() {
-            w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
-            w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
-            w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
             w.annotations.remove(FENCED_BY_ANNOTATION);
             w.annotations.remove(PRE_FENCE_REPLICAS_ANNOTATION);
             w.annotations.remove(FENCE_PLAN_ANNOTATION);
@@ -1247,11 +1507,24 @@ impl Sim {
             for pause in &custom_pauses {
                 w.annotations.remove(pause);
             }
+            if fresh.sticky_sibling_breaker {
+                w.annotations
+                    .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into());
+                w.annotations
+                    .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), SIBLING_OWNER.into());
+                w.annotations
+                    .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), "1".into());
+                w.replicas = 0;
+            } else {
+                w.annotations.remove(CIRCUIT_BROKEN_ANNOTATION);
+                w.annotations.remove(CIRCUIT_BROKEN_BY_ANNOTATION);
+                w.annotations.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
+                w.replicas = fresh.initial_replicas;
+            }
             w.fence_drain_pending = false;
             w.terminating_replicas = None;
-            w.rollout_pending = false;
+            w.rollout_pending = fresh.sticky_rollout_stall;
             w.surge_replicas = 0;
-            w.replicas = fresh.initial_replicas;
         }
         fresh.cluster.inner.enqueue_initial_list();
         fresh
@@ -1411,6 +1684,7 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
         fail_on_write_nth: None,
         sticky_scrub_fault: None,
         drain_on_fence: false,
+        hot_loop_active: false,
         heal_on_bounce: None,
         mutant: MutantMode::None,
     }
@@ -1560,14 +1834,21 @@ fn esr_clean_target_converges() {
                 UserAction::DeleteCupel,
             ],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 1,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         15_000,
     );
@@ -1633,14 +1914,21 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
                 UserAction::CreateRemediate,
             ],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         15_000,
     );
@@ -1671,14 +1959,21 @@ fn esr_oscillating_target_circuit_breaks_and_cleans_up_on_delete() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         10_000,
     );
@@ -1699,14 +1994,21 @@ fn esr_delete_cupel_mid_assay_leaves_zero_sandboxes() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 1,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         10_000,
     );
@@ -1729,14 +2031,21 @@ fn esr_mutation_leaked_sandbox_detected() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 0,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         10_000,
     );
@@ -1783,14 +2092,21 @@ fn esr_mutation_ephemeral_memory_detected() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateRemediate],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 1,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         10_000,
     );
@@ -1853,14 +2169,21 @@ fn esr_generalized_port_fault_and_non_unit_replicas_converges() {
                 controller: ControllerState::default(),
                 allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
                 initial_replicas,
+                allow_scale_to_zero_circuit_break: true,
+                max_scrub_ops: 10,
+                max_remediation_attempts: 1,
                 user_budget: 2,
                 restart_budget: 1,
                 fault_budget: 1,
+                target_bump_budget: 0,
+                sibling_budget: 0,
                 schedule_ticks_remaining: 0,
                 shadow_poll_budget: 0,
                 drain_poll_budget: 0,
                 sticky_shadow_timeout: false,
                 sticky_drain_stall: false,
+                sticky_rollout_stall: false,
+                sticky_sibling_breaker: false,
             },
             30_000,
         );
@@ -1934,14 +2257,21 @@ fn esr_persistent_spec_mismatch_terminates_and_converges() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         25_000,
     );
@@ -2012,14 +2342,21 @@ fn esr_periodic_timer_reassay_converges() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 1,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         15_000,
     );
@@ -2098,14 +2435,21 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
                     UserAction::DeleteCupel,
                 ],
                 initial_replicas: 3,
+                allow_scale_to_zero_circuit_break: true,
+                max_scrub_ops: 10,
+                max_remediation_attempts: 1,
                 user_budget: 2,
                 restart_budget: 1,
                 fault_budget: 0,
+                target_bump_budget: 0,
+                sibling_budget: 0,
                 schedule_ticks_remaining: 0,
                 shadow_poll_budget: 0,
                 drain_poll_budget: 0,
                 sticky_shadow_timeout: false,
                 sticky_drain_stall: false,
+                sticky_rollout_stall: false,
+                sticky_sibling_breaker: false,
             },
             20_000,
         );
@@ -2138,14 +2482,21 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
                 UserAction::DeleteCupel,
             ],
             initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 3,
             restart_budget: 1,
             fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         35_000,
     );
@@ -2203,14 +2554,21 @@ fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
                 UserAction::DeleteCupel,
             ],
             initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 1,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         20_000,
     );
@@ -2244,14 +2602,21 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: true,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         10_000,
     );
@@ -2311,14 +2676,21 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
             initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: true,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         15_000,
     );
@@ -2438,16 +2810,23 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
             controller: ControllerState::default(),
             allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
-            fault_budget: 0,
+            fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 1,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
-        15_000,
+        25_000,
     );
     assert!(
         refine_report.violations.is_empty(),
@@ -2533,14 +2912,21 @@ fn esr_missed_event_bounce_with_faults_converges() {
                 UserAction::DeleteCupel,
             ],
             initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
             user_budget: 2,
             restart_budget: 1,
             fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 0,
             schedule_ticks_remaining: 0,
             shadow_poll_budget: 0,
             drain_poll_budget: 0,
             sticky_shadow_timeout: false,
             sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
         },
         30_000,
     );
@@ -2571,5 +2957,790 @@ fn esr_missed_event_bounce_with_faults_converges() {
                     .is_some_and(|st| st.phase == CupelPhase::Converged)
         }),
         "expected BounceTargetPods remediation to heal missing child and converge"
+    );
+}
+
+fn states_have_ready_reason(states: &[Sim], reason: &str) -> bool {
+    states.iter().any(|s| {
+        s.cluster
+            .inner
+            .cupels
+            .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+            .and_then(|c| c.status.as_ref())
+            .is_some_and(|st| {
+                st.conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.reason == reason)
+            })
+    })
+}
+
+fn insert_clean_gw_world(cluster: &mut ModelClusterPort) {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1, "resourceVersion": "1"},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]},
+            "status": {"parents": [{
+                "controllerName": "minkgw.io/gw",
+                "parentRef": {"name": "gw", "namespace": "infra"},
+                "conditions": [{"type": "Accepted", "status": "True"}]
+            }]}
+        }),
+    ));
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(svc_gvr, "infra", "gw-svc"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "gw-svc",
+                "namespace": "infra",
+                "uid": "svc-uid-1",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": "gw",
+                    "uid": "gw-uid-1",
+                    "controller": true
+                }]
+            },
+            "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+        }),
+    ));
+}
+
+fn insert_diverged_orphan_world(cluster: &mut ModelClusterPort, orphan_count: usize) {
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+    let svc_gvr = GvrSelector::core("v1", "services");
+    cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]},
+            "status": {"parents": [{
+                "controllerName": "minkgw.io/gw",
+                "parentRef": {"name": "gw", "namespace": "infra"},
+                "conditions": [{"type": "Accepted", "status": "True"}]
+            }]}
+        }),
+    ));
+    for i in 0..orphan_count {
+        let name = if i == 0 {
+            "leaked".to_string()
+        } else {
+            format!("leaked-{i}")
+        };
+        cluster.inner.objects.insert(StoredObject::new(
+            ObjectKey::namespaced(svc_gvr.clone(), "infra", &name),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": name,
+                    "namespace": "infra",
+                    "uid": format!("svc-leaked-{i}"),
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "name": "gw",
+                        "uid": "deleted-gw-uid",
+                        "controller": true
+                    }]
+                },
+                "spec": {"type": "ClusterIP"}
+            }),
+        ));
+    }
+}
+
+#[test]
+fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
+    let route_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+
+    // Part A: Write-war Audit -> Remediate -> SwitchToAudit re-arms breaker cleanly.
+    let mut war_cluster = base_cluster_with(true, 3);
+    war_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr.clone(), "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
+        }),
+    ));
+    let (a_report, a_states) = explore_with_states(
+        Sim {
+            cluster: war_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateAudit,
+                UserAction::CreateRemediate,
+                UserAction::SwitchToAudit,
+                UserAction::SwitchToRemediate,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        20_000,
+    );
+    assert!(
+        a_report.violations.is_empty(),
+        "ESR violations for write-war audit/rearm: {:#?}",
+        a_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "Oscillating"),
+        "expected Audit write war to traverse Oscillating"
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "CircuitBreakerRearmed"),
+        "expected SwitchToAudit from CircuitBroken to traverse CircuitBreakerRearmed"
+    );
+
+    // Part B: Pause-only breaker (allow_scale_to_zero_circuit_break = false) leaves replicas == 3.
+    let mut pause_cluster = base_cluster_with(true, 3);
+    pause_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr.clone(), "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
+        }),
+    ));
+    let (b_report, b_states) = explore_with_states(
+        Sim {
+            cluster: pause_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateRemediate,
+                UserAction::SwitchToAudit,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: false,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        b_report.violations.is_empty(),
+        "ESR violations for pause-only breaker: {:#?}",
+        b_report.violations
+    );
+    assert!(
+        b_states.iter().any(|s| {
+            let broken = s
+                .cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .is_some_and(|st| st.phase == CupelPhase::CircuitBroken);
+            let replicas = s
+                .cluster
+                .inner
+                .workloads
+                .get(&(TEST_NS.into(), TEST_TARGET.into()))
+                .map(|w| w.replicas);
+            broken && replicas == Some(3)
+        }),
+        "expected pause-only CircuitBroken to retain 3 replicas"
+    );
+
+    // Part C: SingleControllerHotLoop reports Oscillating with None action and never scales to 0.
+    let mut hot_cluster = base_cluster_with(false, 3);
+    hot_cluster.hot_loop_active = true;
+    hot_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(route_gvr, "apps", "r"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TCPRoute",
+            "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
+        }),
+    ));
+    let (c_report, c_states) = explore_with_states(
+        Sim {
+            cluster: hot_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateAudit,
+                UserAction::CreateRemediate,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        c_report.violations.is_empty(),
+        "ESR violations for SingleControllerHotLoop: {:#?}",
+        c_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&c_states, "SingleControllerHotLoop"),
+        "expected SingleControllerHotLoop exploration"
+    );
+}
+
+#[test]
+fn esr_interrupted_abort_on_drain_timeout_and_scrub_fault_converges() {
+    // Part A: Interrupted drain-timeout abort with write faults exercises AbortingScrub,
+    // already_aborted retry, and finish_interrupted_abort.
+    let mut abort_cluster = base_cluster_with(false, 3);
+    abort_cluster.drain_on_fence = true;
+    insert_diverged_orphan_world(&mut abort_cluster, 1);
+    let (a_report, a_states) = explore_with_states(
+        Sim {
+            cluster: abort_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: true,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        25_000,
+    );
+    assert!(
+        a_report.violations.is_empty(),
+        "ESR violations for interrupted drain-timeout abort: {:#?}",
+        a_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "AbortingScrub"),
+        "expected fault injection to hit AbortingScrub receipt"
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "ScrubAbandoned"),
+        "expected drain timeout to complete via ScrubAbandoned"
+    );
+
+    // Part B: External target generation bump while fenced & draining aborts without deleting orphan.
+    let mut bump_cluster = base_cluster_with(false, 3);
+    bump_cluster.drain_on_fence = true;
+    insert_diverged_orphan_world(&mut bump_cluster, 1);
+    let (b_report, b_states) = explore_with_states(
+        Sim {
+            cluster: bump_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 2,
+            user_budget: 1,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 1,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 1,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        20_000,
+    );
+    assert!(
+        b_report.violations.is_empty(),
+        "ESR violations for external target bump during drain: {:#?}",
+        b_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b_states, "ScrubAbandoned"),
+        "expected external target generation bump while draining to abort via ScrubAbandoned"
+    );
+}
+
+#[test]
+fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
+    // Part A: Transient mid-shadow prod Gateway edit triggers SnapshotChanged invalidation and converges.
+    let mut inv_cluster = base_cluster(false);
+    insert_clean_gw_world(&mut inv_cluster);
+    let (a_report, a_states) = explore_with_states(
+        Sim {
+            cluster: inv_cluster,
+            sandboxes: ModelSandboxBackend::new(true),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateAudit,
+                UserAction::MutateProdGateway,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 1,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        20_000,
+    );
+    assert!(
+        a_report.violations.is_empty(),
+        "ESR violations for mid-shadow invalidation: {:#?}",
+        a_report.violations
+    );
+    assert!(
+        a_states.iter().any(|s| {
+            s.cluster
+                .inner
+                .cupels
+                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+                .and_then(|c| c.status.as_ref())
+                .is_some_and(|st| {
+                    st.conditions
+                        .iter()
+                        .any(|c| c.type_ == "SnapshotChanged" && c.reason == "SnapshotInvalidated")
+                })
+        }),
+        "expected mid-shadow prod mutation to traverse SnapshotChanged/SnapshotInvalidated"
+    );
+
+    // Part B1: Transient rollout wait finishes and converges.
+    let mut rollout_cluster = base_cluster(false);
+    insert_clean_gw_world(&mut rollout_cluster);
+    rollout_cluster
+        .inner
+        .workloads
+        .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
+        .expect("target")
+        .rollout_pending = true;
+    let (b1_report, b1_states) = explore_with_states(
+        Sim {
+            cluster: rollout_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        b1_report.violations.is_empty(),
+        "ESR violations for transient target rollout: {:#?}",
+        b1_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b1_states, "WaitingTargetRollout"),
+        "expected transient rollout to traverse WaitingTargetRollout"
+    );
+
+    // Part B2: Sticky rollout stall hits maxSettleTimeoutSeconds -> TargetUnavailable.
+    let mut stall_cluster = base_cluster(false);
+    insert_clean_gw_world(&mut stall_cluster);
+    stall_cluster
+        .inner
+        .workloads
+        .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
+        .expect("target")
+        .rollout_pending = true;
+    let (b2_report, b2_states) = explore_with_states(
+        Sim {
+            cluster: stall_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: true,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        b2_report.violations.is_empty(),
+        "ESR violations for sticky rollout stall: {:#?}",
+        b2_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b2_states, "TargetUnavailable"),
+        "expected sticky rollout stall to reach TargetUnavailable"
+    );
+}
+
+#[test]
+fn esr_sandbox_failure_and_prefence_guards_converge() {
+    // Part A: ShadowPollStatus::Failed -> Inconclusive / SandboxFailed.
+    let mut fail_cluster = base_cluster(false);
+    insert_clean_gw_world(&mut fail_cluster);
+    let fail_sb = ModelSandboxBackend::with_simulator(true, |_| ShadowPollStatus::Failed {
+        reason: "apiserver crashed".into(),
+    });
+    let (a_report, a_states) = explore_with_states(
+        Sim {
+            cluster: fail_cluster,
+            sandboxes: fail_sb,
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit, UserAction::DeleteCupel],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        10_000,
+    );
+    assert!(
+        a_report.violations.is_empty(),
+        "ESR violations for SandboxFailed: {:#?}",
+        a_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "SandboxFailed"),
+        "expected failed shadow sandbox to record SandboxFailed"
+    );
+
+    // Part B1: MaxScrubOpsExceeded prevents fencing when orphan count exceeds max_scrub_ops.
+    let mut cap_cluster = base_cluster_with(false, 3);
+    insert_diverged_orphan_world(&mut cap_cluster, 2);
+    let (b1_report, b1_states) = explore_with_states(
+        Sim {
+            cluster: cap_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 1,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        b1_report.violations.is_empty(),
+        "ESR violations for MaxScrubOpsExceeded: {:#?}",
+        b1_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b1_states, "MaxScrubOpsExceeded"),
+        "expected MaxScrubOpsExceeded pre-fence guard"
+    );
+
+    // Part B2: ScrubUnauthorizedByTargetRbac prevents fencing when target SA lacks delete verb.
+    let mut rbac_cluster = base_cluster_with(false, 3);
+    insert_diverged_orphan_world(&mut rbac_cluster, 1);
+    for rule in &mut rbac_cluster
+        .inner
+        .workloads
+        .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
+        .expect("target")
+        .info
+        .rbac_rules
+    {
+        if rule.resources.iter().any(|r| r == "services") {
+            rule.verbs.retain(|v| v != "delete");
+        }
+    }
+    let (b2_report, b2_states) = explore_with_states(
+        Sim {
+            cluster: rbac_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate, UserAction::DeleteCupel],
+            initial_replicas: 3,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        15_000,
+    );
+    assert!(
+        b2_report.violations.is_empty(),
+        "ESR violations for ScrubUnauthorizedByTargetRbac: {:#?}",
+        b2_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b2_states, "ScrubUnauthorizedByTargetRbac"),
+        "expected ScrubUnauthorizedByTargetRbac pre-fence guard"
+    );
+}
+
+#[test]
+fn esr_sibling_target_control_exclusion_converges() {
+    let gw_gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways");
+    let svc_gvr = GvrSelector::core("v1", "services");
+
+    // Part A: Transient sibling fence colliding with missed-event bounce + write fault.
+    let mut sib_cluster = base_cluster(false);
+    sib_cluster.inner.objects.insert(StoredObject::new(
+        ObjectKey::namespaced(gw_gvr, "infra", "gw"),
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw"}
+        }),
+    ));
+    let svc_key = ObjectKey::namespaced(svc_gvr, "infra", "gw-svc");
+    sib_cluster.heal_on_bounce = Some((
+        svc_key.clone(),
+        StoredObject::new(
+            svc_key,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "gw-svc",
+                    "namespace": "infra",
+                    "uid": "svc-uid-healed",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "name": "gw",
+                        "uid": "gw-uid-1",
+                        "controller": true
+                    }],
+                    "managedFields": [{
+                        "manager": TEST_TARGET,
+                        "operation": "Apply",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:spec": {"f:type": {}, "f:ports": {}}}
+                    }]
+                },
+                "spec": {"type": "ClusterIP", "ports": [{"port": 9000}]}
+            }),
+        ),
+    ));
+    let (a_report, a_states) = explore_with_states(
+        Sim {
+            cluster: sib_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateRemediate],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 2,
+            user_budget: 1,
+            restart_budget: 1,
+            fault_budget: 1,
+            target_bump_budget: 0,
+            sibling_budget: 1,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        25_000,
+    );
+    assert!(
+        a_report.violations.is_empty(),
+        "ESR violations for sibling fence exclusion: {:#?}",
+        a_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&a_states, "WaitingSiblingFenceRelease")
+            || states_have_ready_reason(&a_states, "WaitingSiblingTargetControl"),
+        "expected sibling contention to traverse WaitingSibling* wait state"
+    );
+
+    // Part B: Sticky sibling circuit breaker is observed without claiming lock or clearing latch.
+    let mut sticky_cluster = base_cluster_with(false, 0);
+    insert_clean_gw_world(&mut sticky_cluster);
+    {
+        let w = sticky_cluster
+            .inner
+            .workloads
+            .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
+            .expect("target");
+        w.annotations
+            .insert(CIRCUIT_BROKEN_ANNOTATION.into(), "true".into());
+        w.annotations
+            .insert(CIRCUIT_BROKEN_BY_ANNOTATION.into(), SIBLING_OWNER.into());
+        w.annotations
+            .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), "1".into());
+    }
+    let (b_report, b_states) = explore_with_states(
+        Sim {
+            cluster: sticky_cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![
+                UserAction::CreateAudit,
+                UserAction::CreateRemediate,
+                UserAction::DeleteCupel,
+            ],
+            initial_replicas: 0,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 2,
+            restart_budget: 1,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: true,
+        },
+        15_000,
+    );
+    assert!(
+        b_report.violations.is_empty(),
+        "ESR violations for sticky sibling breaker: {:#?}",
+        b_report.violations
+    );
+    assert!(
+        states_have_ready_reason(&b_states, "CircuitBroken"),
+        "expected non-owning Cupel to report CircuitBroken on sibling breaker"
     );
 }

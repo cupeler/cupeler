@@ -450,11 +450,11 @@ fn abort_fence_scrub(
     receipt_assay_id: &str,
     restart_token: &str,
     summary_detail: String,
-    ready_msg: String,
     next_attempts: u32,
     cluster: &mut impl ClusterPort,
     sandboxes: &mut impl SandboxBackend,
 ) -> Result<ReconcileOutcome, PortError> {
+    let ready_msg = format!("{summary_detail}; unfenced target and scheduled fresh assessment");
     let updated_assay = ctx.last_assay().map(|mut summary| {
         summary.message = Some(summary_detail);
         summary
@@ -977,8 +977,7 @@ pub(super) fn drive_active_fence(
             carried_fence_managers.clone(),
             &receipt_assay_id,
             &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
-            detail.clone(),
-            format!("scrub aborted ({detail}); unfenced target and scheduled fresh assessment"),
+            detail,
             next_attempts,
             cluster,
             sandboxes,
@@ -1001,7 +1000,6 @@ pub(super) fn drive_active_fence(
             &format!("corrupt-plan-g{}-r{}", ctx.generation, ctx.prev_counter),
             "aborted scrub plan because cupeler.org/fence-plan annotation was missing, malformed, or incomplete"
                 .into(),
-            "fence-plan annotation missing, malformed, or missing required fields (assayId/generation/fencedAtSecs/targetUid/targetGeneration); unfenced target without scrubbing and scheduled fresh assessment".into(),
             next_attempts,
             cluster,
             sandboxes,
@@ -1021,7 +1019,6 @@ pub(super) fn drive_active_fence(
                 "aborted scrub plan because target workload identity or generation changed during fence (expected uid={expected_target_uid} gen={expected_target_gen}, actual uid={} gen={})",
                 target_st.uid, target_st.generation
             ),
-            "target workload mutated or replaced while fenced before scrub completed; unfenced target without scrubbing and scheduled fresh assessment".into(),
             next_attempts,
             cluster,
             sandboxes,
@@ -1040,7 +1037,6 @@ pub(super) fn drive_active_fence(
                 &receipt_assay_id,
                 &format!("drain-timeout-g{}-r{}", ctx.generation, ctx.prev_counter),
                 "aborted scrub plan after pod termination drain timeout".into(),
-                "timed out waiting for fenced target pods to terminate; unfenced target and scheduled fresh assessment".into(),
                 next_attempts,
                 cluster,
                 sandboxes,
@@ -1100,9 +1096,6 @@ pub(super) fn drive_active_fence(
                         &receipt_assay_id,
                         &format!("abort-g{}-r{}", ctx.generation, ctx.prev_counter),
                         format!("aborted scrub plan and restored target: {msg}"),
-                        format!(
-                            "scrub aborted ({msg}); unfenced target and scheduled fresh assessment"
-                        ),
                         next_attempts,
                         cluster,
                         sandboxes,
