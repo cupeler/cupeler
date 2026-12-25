@@ -350,7 +350,7 @@ ESR explorer**:
 | **ClusterPort** | Atomic per-step operations with `resourceVersion`/`uid`/target-revision CAS checks, target-SA RBAC enforcement, `NotFound` eviction, sticky scrub faults, and multi-write transient transport fault countdowns | Concurrent HTTP/TLS calls over `kube::Client` | Single-key controller queue, CAS + `TargetExpectedRevision` preconditions, write-ahead locks, durable `lastRemediationAssayId` receipts, 2-phase drain (`DrainFencedPods` / `terminatingReplicas`), and target-SA impersonation |
 | **Reconcile Atomicity** | Each `reconcile_cupel` call runs atomically between modeled steps | `kube-runtime` serializes per-object reconciles | Keep controller state strictly in cluster objects |
 | **Sandbox Lifecycle** | `InMemorySandboxBackend::with_simulator` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` validates seed namespaces, emits `managedFields`, and settles, fails, or times out | Real `kine` (WAL) + `kube-apiserver` (webhooks/ResourceQuota disabled) + shadow Pod startup | Digest/target/quiescence invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
-| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow timeouts, `RefiningFieldManagers`, `BounceTargetPods` + faults, and `ControllerRestart` faults | Unbounded cluster timeline | 12 targeted exhaustive scenarios + retry-bound + mutant tests in CI |
+| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, `MutateProdGateway`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow/rollout timeouts, `ExternalTargetBump`, sibling fence/breaker contention, `RefiningFieldManagers`, `BounceTargetPods` + faults, pause-only breaker, `SingleControllerHotLoop`, pre-fence guards (`MaxScrubOpsExceeded`, `ScrubUnauthorizedByTargetRbac`), and `ControllerRestart` faults | Unbounded cluster timeline | 18 targeted exhaustive scenarios + retry-bound + mutant tests in CI, paired with split coverage gates (`cargo coverage` for unverified code; `cargo coverage-verified` for `reconciler/` under ESR + boundary tests) |
 
 ---
 
@@ -404,14 +404,13 @@ paired with production manifests in `deploy/`:
   `rust:1.100.1-bookworm` (`CARGO_PROFILE_RELEASE_STRIP=symbols`) and
   `gcr.io/distroless/cc-debian12:nonroot` targeting both `linux/amd64` and
   `linux/arm64` so bundled SQLite (`rusqlite`) and `ring` link cleanly.
-- **Manifest, State-Machine & Runtime-Driven E2E Verification
+- **Manifest & Runtime-Driven E2E Verification
   (`crates/cupeler/tests/live_e2e.rs`):** Guards byte-for-byte parity between
   `deploy/crd.yaml` and `cupeler crd`, validates all `deploy/examples/*.yaml`
   via `cupeler validate`, enforces zero-wildcard RBAC invariants with a
   wildcard- and subresource-aware matcher plus `Deployment`/`Service` checks,
-  retains deterministic state-machine E2E scenarios over `InMemoryCluster` and
-  `InMemorySandboxBackend`, and exercises real `run_controller_with_ports`
-  instances over a loopback HTTP/1.1 mock Kubernetes API server verifying live
-  watch-driven `/metrics`, leadership loss, simultaneous `2/2 Ready` HA
-  standbys, and rolling-restart failover.
+  and exercises real `run_controller_with_ports` instances over a loopback
+  HTTP/1.1 mock Kubernetes API server verifying live watch-driven `/metrics`,
+  leadership loss, simultaneous `2/2 Ready` HA standbys, and rolling-restart
+  failover.
 

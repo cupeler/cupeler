@@ -314,7 +314,7 @@ jobs:
 
       - name: Coverage summary
         if: always()
-        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+        run: cargo llvm-cov report --summary-only --ignore-filename-regex 'cupeler-controller/src/reconciler/' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage reports
         if: always()
@@ -335,6 +335,21 @@ jobs:
             ! grep -q '^test result: FAILED' target/coverage/coverage.log; then
             echo complete=true >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check verified reconciler coverage (ESR + boundary tests)
+        run: |
+          set -o pipefail
+          cargo llvm-cov clean --workspace --locked
+          {
+            echo ""
+            echo "### Verified Reconciler Coverage (ESR + boundary tests)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          cargo coverage-verified --locked --summary-only -- esr_model:: reconciler::tests:: \
+            | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   # Publishes the coverage and test-count badges for the pushed branch to
   # the `badges` branch (path `<branch>/`) as SVG files; the README embeds

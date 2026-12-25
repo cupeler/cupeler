@@ -1,5 +1,27 @@
 [alias]
-# Line coverage gate: `cargo coverage` fails if line coverage is below the
-# threshold. CI runs the same alias. Requires `cargo-llvm-cov` and the
-# `llvm-tools-preview` rustup component.
-coverage = "llvm-cov --workspace --all-features --fail-under-lines 85"
+# Unverified-code line coverage gate: excludes the ESR-verified reconciler
+# state machine (`crates/cupeler-controller/src/reconciler/`) so removing
+# redundant unit tests for verified code cannot weaken enforcement on
+# unverified crates and adapters (`esr_model.rs` stays gated by `not(coverage)`).
+coverage = [
+  "llvm-cov",
+  "--workspace",
+  "--all-features",
+  "--ignore-filename-regex",
+  "cupeler-controller/src/reconciler/",
+  "--fail-under-lines",
+  "85",
+]
+# Verified-code coverage gate: runs `esr_model` + remaining non-ESR boundary
+# tests against `crates/cupeler-controller/src/reconciler/` only.
+coverage-verified = [
+  "llvm-cov",
+  "--package",
+  "cupeler-controller",
+  "--lib",
+  "--no-cfg-coverage",
+  "--ignore-filename-regex",
+  "cupeler-controller/src/(esr_|http_server|kube_port/|leader|logging|port|runtime)",
+  "--fail-under-lines",
+  "85",
+]

@@ -148,13 +148,18 @@ cargo test --workspace --all-targets --all-features
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo coverage
+cargo llvm-cov clean --workspace
+cargo coverage-verified -- esr_model:: reconciler::tests::
 ```
 
-`cargo coverage` is an alias in `.cargo/config.toml` that fails if workspace
-line coverage drops below 85%. Exhaustive ESR schedule exploration in
-`crates/cupeler-controller/src/esr_model.rs` is gated with
-`#[cfg(all(test, not(coverage)))]` so coverage measures direct unit tests
-without instrumenting state-space searches.
+Both aliases live in `.cargo/config.toml`. `cargo coverage` enforces `>= 85%`
+line coverage strictly on **unverified code** (excluding the ESR-verified
+reconciler in `crates/cupeler-controller/src/reconciler/`, with
+`crates/cupeler-controller/src/esr_model.rs` gated by
+`#[cfg(all(test, not(coverage)))]`). `cargo coverage-verified -- esr_model:: reconciler::tests::`
+enforces `>= 85%` line coverage on `reconciler/` under `esr_model` plus the
+remaining non-ESR boundary tests so no reconciler branch goes unverified and
+untested.
 
 ## License
 
