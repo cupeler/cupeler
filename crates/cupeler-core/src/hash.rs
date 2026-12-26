@@ -1,15 +1,14 @@
 //! Shared deterministic 128-bit FNV-1a hasher re-exported from
-//! [`cupeler_esr::hash`], plus temporary JSON and [`ObjectKey`] extension
-//! helpers (scheduled to move to `cupeler-k8s-model` in CIP-0001 Phase 2).
+//! [`cupeler_k8s_model`], plus [`cupeler_types::ObjectKey`] and JSON extension
+//! helpers delegating to [`cupeler_k8s_model::DeterministicHasherExt`].
 
 use cupeler_types::ObjectKey;
 use serde_json::Value;
 
-pub use cupeler_esr::hash::{DeterministicBuildHasher, DeterministicHasher};
+pub use cupeler_k8s_model::{DeterministicBuildHasher, DeterministicHasher};
 
-/// Extension helpers feeding Kubernetes object keys and canonical JSON values
-/// into [`DeterministicHasher`] without coupling `cupeler-esr` to `serde_json`
-/// or `cupeler-types`.
+/// Extension helpers feeding [`cupeler_types::ObjectKey`] and canonical JSON
+/// values into [`DeterministicHasher`] while keeping callers on `cupeler-types`.
 pub trait DeterministicHasherExt {
     /// Feeds all components of an [`ObjectKey`] with delimiters.
     fn write_object_key(&mut self, key: &ObjectKey);
@@ -21,16 +20,12 @@ pub trait DeterministicHasherExt {
 
 impl DeterministicHasherExt for DeterministicHasher {
     fn write_object_key(&mut self, key: &ObjectKey) {
-        self.write_str(&key.gvr.group);
-        self.write_str(&key.gvr.version);
-        self.write_str(&key.gvr.resource);
-        self.write_str(key.namespace.as_deref().unwrap_or(""));
-        self.write_str(&key.name);
+        let model_key = crate::model_conv::to_model_object_key(key);
+        cupeler_k8s_model::DeterministicHasherExt::write_object_key(self, &model_key);
     }
 
     fn write_json(&mut self, val: &Value) {
-        let _ = serde_json::to_writer(&mut *self, val);
-        self.write_separator();
+        cupeler_k8s_model::DeterministicHasherExt::write_json(self, val);
     }
 }
 

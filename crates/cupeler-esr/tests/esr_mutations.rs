@@ -1370,7 +1370,7 @@ fn inconclusive_model_errors_propagate_everywhere() {
 }
 
 // ---------------------------------------------------------------------------
-// 11. sleep_blocked POR stub exclusion + explore_model_with_sleep_set
+// 11. sleep_blocked POR stub exclusion + Jobs resting-invariant check
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2191,7 +2191,6 @@ fn merged_key_clean_start_mismatch_panics_under_bisimulation() {
     );
 }
 
-#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "observables differ")]
 fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
@@ -2245,7 +2244,6 @@ fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
     let _ = explore_replay_world(&BadObsReplay);
 }
 
-#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "resting invariant differs")]
 fn replay_world_merged_key_resting_mismatch_panics_in_debug() {
@@ -2579,6 +2577,119 @@ fn checker_reports_exact_traces_and_non_timer_cycle_edges_in_mixed_scc() {
                 vs.as_slice(),
                 [EsrViolation::OracleDivergence { trace, .. }]
                     if trace == &vec!["enter".to_owned()]
+            )
+    ));
+}
+
+#[test]
+fn cap_state_safety_violation_is_preserved_at_max_states() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct UnsafeAtCap(usize);
+
+    impl EsrModel for UnsafeAtCap {
+        type Context = ();
+        type Step = &'static str;
+        type StateKey = usize;
+        type Observable = &'static str;
+
+        fn state_key(&self) -> Result<usize, Inconclusive> {
+            Ok(self.0)
+        }
+        fn observable(&self) -> &'static str {
+            "ok"
+        }
+        fn enabled(&self) -> Vec<&'static str> {
+            vec!["step"]
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn apply(
+            &mut self,
+            _ctx: &mut (),
+            _step: &&'static str,
+        ) -> Result<StepOutcome, Inconclusive> {
+            self.0 += 1;
+            Ok(StepOutcome::no_op())
+        }
+        fn prepare_clean_start(&self) -> Self {
+            self.clone()
+        }
+        fn check_safety_invariant(&self) -> Option<String> {
+            (self.0 == 1).then(|| "unsafe at cap".to_owned())
+        }
+    }
+
+    let model_r = explore_model(
+        UnsafeAtCap(0),
+        ExploreConfig {
+            max_states: 1,
+            ..ExploreConfig::default()
+        },
+    );
+    assert!(matches!(
+        model_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::InvariantViolation { trace, detail }]
+                    if trace == &vec!["\"step\"".to_owned()] && detail == "unsafe at cap"
+            )
+    ));
+
+    struct UnsafeAtCapReplay;
+    impl ReplayWorld for UnsafeAtCapReplay {
+        type Harness = usize;
+        type Key = usize;
+        type Step = &'static str;
+        type Effect = StepOutcome;
+        type Observable = &'static str;
+
+        fn name(&self) -> &'static str {
+            "unsafe-at-cap-replay"
+        }
+        fn max_states(&self) -> usize {
+            1
+        }
+        fn start(&self) -> Result<usize, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &usize) -> usize {
+            *h
+        }
+        fn observable(_h: &usize) -> &'static str {
+            "ok"
+        }
+        fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+            *h += 1;
+            Ok(StepOutcome::no_op())
+        }
+        fn enabled(
+            &self,
+            _prefix: &[&'static str],
+            _key: &usize,
+        ) -> Result<Vec<&'static str>, Inconclusive> {
+            Ok(vec!["step"])
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn mutated_server(effect: &StepOutcome) -> bool {
+            effect.mutated_server
+        }
+        fn check_safety_invariant(h: &usize) -> Option<String> {
+            (*h == 1).then(|| "replay unsafe at cap".to_owned())
+        }
+    }
+
+    let replay_r = explore_replay_world(&UnsafeAtCapReplay);
+    assert!(matches!(
+        replay_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::InvariantViolation { trace, detail }]
+                    if trace == &vec!["\"step\"".to_owned()] && detail == "replay unsafe at cap"
             )
     ));
 }

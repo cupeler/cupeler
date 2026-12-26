@@ -88,6 +88,26 @@ jobs:
       - name: Run examples
         run: cargo run -p cupeler-esr --example job_lease --locked
 
+      - name: Check dev-only feature isolation
+        if: matrix.arch == 'x86_64'
+        run: |
+          for pkg in cupeler cupeler-core cupeler-controller; do
+            tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
+            if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
+              echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
+              exit 1
+            fi
+            if grep -qE 'tokio feature "test-util"' <<< "$tree"; then
+              echo "ERROR: $pkg enables tokio test-util in normal deps" >&2
+              exit 1
+            fi
+          done
+          model_tree="$(cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked)"
+          if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower) v' <<< "$model_tree"; then
+            echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
+            exit 1
+          fi
+
       - name: Build docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:

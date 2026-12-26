@@ -64,7 +64,7 @@
    - `graph`: `EdgeKind`, `EdgeRef`, `StepOutcome`, `CheckEdge`, `CheckNode`, `CheckGraph`, `ShortestPaths`, `Components`, iterative Tarjan SCC.
    - `checker`: `Inconclusive`, `InconclusiveReason`, `EsrViolation` (including `WriteLoop`), `EsrOutcome`, `EsrReport`, `PeriodicWriteRule`, `PeriodicWriteCheck`, `verify_check_graph`, `verify_check_graph_with_hooks`.
    - `model`: `EsrModel` (with non-`Clone` `Context`, typed `StateKey`, fallible `state_key`/`apply`) and `ReplayWorld`.
-   - `explore`: `ExploreConfig` (with debug-mode `check_bisimulation`), `ReductionMode`, `explore_model`, `explore_model_with_context`, `explore_model_with_sleep_set`, `explore_replay_world`, `explore_replay_world_with_threads`.
+   - `explore`: `ExploreConfig` (with debug-mode `check_bisimulation`), `explore_model`, `explore_model_with_context`, `explore_replay_world`, `explore_replay_world_with_threads`.
    - `hash`: primitive `DeterministicHasher` (adding `std::hash::Hasher`) and `DeterministicBuildHasher`.
    - `projection`: `RankTable<T>`, `SmallDiffBucket`, `DeadlineRelation`, `TimestampRelation`.
    - `scheduler`: `SchedulerBudgets`, `WorkqueueScheduler`.

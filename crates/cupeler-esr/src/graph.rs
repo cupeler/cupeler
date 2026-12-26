@@ -92,9 +92,15 @@ pub struct CheckEdge<E = StepOutcome> {
 pub struct CheckNode<E = StepOutcome> {
     /// Outgoing directed edges from this node.
     pub edges: Vec<CheckEdge<E>>,
-    /// Whether partial-order reduction (POR) pruned at least one enabled edge
-    /// from this node, marking it as a stub that must not be treated as a
-    /// resting place.
+    /// Whether a sound graph-level partial-order reduction (POR) builder
+    /// marked this node as a stub whose resting checks are verified elsewhere.
+    ///
+    /// # Soundness precondition
+    ///
+    /// Only set this flag when the builder guarantees every skipped resting
+    /// state is checked elsewhere and no pruned system edge can hide a
+    /// `Livelock` or `WriteLoop`. Never set it for pruned [`EdgeKind::User`]
+    /// edges (a pruned user edge does not make a state non-resting).
     pub sleep_blocked: bool,
 }
 
@@ -156,7 +162,10 @@ impl<E> CheckGraph<E> {
         (from, idx)
     }
 
-    /// Marks or clears whether `node` had enabled transitions pruned by POR.
+    /// Marks or clears whether `node` is a sound graph-level POR stub whose
+    /// resting checks are verified elsewhere.
+    ///
+    /// See [`CheckNode::sleep_blocked`] for the soundness precondition.
     pub fn set_sleep_blocked(&mut self, node: usize, blocked: bool) {
         self.nodes[node].sleep_blocked = blocked;
     }

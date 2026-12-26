@@ -1,0 +1,123 @@
+# `cupeler-k8s-model`
+
+Reusable Kubernetes model types, JSON/`FieldsV1` path helpers, observable
+canonicalization, injectable clock, clean-start oracle sanitization, and a
+dev-only value-owned in-memory Kubernetes API server harness behind
+`kube::Client` for bounded ESR verification (`cupeler-esr`).
+
+## Feature Flags & Dev-Only Isolation
+
+| Feature | Dependencies added | Intended use |
+| --- | --- | --- |
+| `default` (`[]`) | `cupeler-esr`, `serde`, `serde_json` | Production library crates (`cupeler-core`). Zero async, TLS, or HTTP dependencies. |
+| `test-harness` | `http`, `http-body-util`, `kube` (`client`), `tokio` (`rt`, `sync`), `tower` (`util`) | `[dev-dependencies]` only. Enables `api_server` and `harness`. |
+| `paused-time` | `test-harness`, `tokio/test-util` | `[dev-dependencies]` only. Enables `KubeHarness::new_paused` for controllers that await `tokio::time` timers. |
+
+Keep `test-harness` and `paused-time` strictly in `[dev-dependencies]`. CI
+verifies that production dependency trees (`cupeler`, `cupeler-core`,
+`cupeler-controller`) never enable `test-harness`, `paused-time`, or
+`tokio/test-util`, and that `cupeler-k8s-model --no-default-features` pulls no
+async or HTTP crates.
+
+`KubeHarness::new(default_ns)` always constructs a plain `current_thread` Tokio
+runtime (never `start_paused`), even when the `paused-time` feature is enabled.
+Call `KubeHarness::new_paused(default_ns)` explicitly when paused Tokio timers
+are required.
+
+## Modules
+
+### Always available (default features)
+
+- `types`: `GvrSelector`, `ObjectKey`, `StatusStripKind`, `StatusStripRule`,
+  `IgnorePathRule`, `ListKeyScalar`, `FieldPathSegment`, `OwnerRefSummary`,
+  `StoredObject`, and `ClusterSnapshot` (wire-compatible with `cupeler-types`
+  without depending on `schemars` or `cupeler-types`).
+- `hash_ext`: Re-exports `DeterministicBuildHasher` and `DeterministicHasher`
+  from `cupeler-esr` and adds `DeterministicHasherExt` (`write_object_key`,
+  `write_json`).
+- `paths`: `FieldsV1` and JSON path helpers (`get_path`, `get_managed_path`,
+  `parse_ignore_path`, `remove_ignored_path`, `match_ignore_path`,
+  `ParsedIgnorePathRule`, `parse_ignore_rules`).
+- `canonical`: `CanonicalizeOptions`, `canonicalize_value`,
+  `canonicalize_value_for_gvr`, `canonicalize_status`,
+  `canonicalize_status_in_conditions`, and `eq_without_rv_and_managed` (ignores
+  only top-level `/metadata/resourceVersion` and `/metadata/managedFields`,
+  preserving `lastTransitionTime` and user payload keys).
+- `oracle`: `OracleSanitizeConfig`, `RecoveryEvidence`,
+  `apply_status_strip_rule`, and `clean_cluster_for_oracle`.
+- `clock`: `Clock`, `SystemClock`, value-owned `ManualClock(u64)` (no
+  `Arc`/`Mutex`), and pure-`std` `format_unix_secs_rfc3339`.
+
+### Behind `test-harness` (dev-only)
+
+- `api_server`: Value-owned `InMemoryApiServer`, `ResourceRegistry` /
+  `ResourceRegistration`, `GenerationStrategy`, `ListTopology`, `ApiFault`,
+  `RbacRequest` / `RbacPolicyFn`, `WatchDelta`, `RvValue`, `RvDomainTable`,
+  `CounterDomainTable`, `TimeRelationSpec`, `TimeRelations`, and
+  `ServerStateKey`.
+- `harness`: Non-`Clone` `KubeHarness`, `TransportMode`, `StepReplay`,
+  `StepRun`, `CapturedRequest`, `RecordedResponse`, `RecordedExchange`,
+  `ClockSample`, projected `*Key` types, `ReplayBodyProjector`, and
+  `JsonBodyProjector`.
+
+## Fail-Closed `InMemoryApiServer` / `KubeHarness` Contract
+
+- **Value-owned model state:** Cloned ESR model states own `InMemoryApiServer`,
+  `ManualClock`, and `StepReplay<I>` by value (no `Arc<Mutex<_>>` aliasing).
+  `KubeHarness` temporarily moves the server into its internal slot using
+  `std::mem::take` and restores it via a `Drop` guard even on panic.
+  `StepReplay<I>` requires only `I: Clone`, allowing typed `k8s-openapi` /
+  `kube` objects with non-`Eq`/non-`Hash` `ObjectMeta` to be projected into a
+  comparable `StepReplayKey`.
+- **Fail-closed modeling gaps:** Any unmodeled operation latches
+  `modeling_gap = Some(Inconclusive(...))` on `InMemoryApiServer` and returns
+  HTTP `500`. Both `KubeHarness::run_atomic` and `KubeHarness::run_step` check
+  `take_modeling_gap()` before returning (ahead of replay errors) and surface
+  `Err(Inconclusive)` even when the reconciler swallows HTTP errors and returns
+  `Ok(())`. Latched gaps include:
+  - unregistered GVRs (including unregistered built-ins such as `batch/v1/jobs`
+    or `v1/pods`),
+  - unknown Server-Side Apply list topologies (every array encountered during
+    SSA validation, extraction, conflict detection, merge, or pruning must be
+    registered as `Atomic`, `MapByKeys`, or `Set`),
+  - `application/strategic-merge-patch+json`, non-JSON or non-object SSA bodies,
+  - streaming watch queries (`?watch=true`),
+  - concurrent in-flight mutating HTTP overlap detected synchronously at
+    `Service::call` (before returning the async future).
+- **Per-resource `generation` and graceful deletion:** `CrdWithStatusSubresource`
+  bumps `generation` only on changes outside `.metadata` and `.status`;
+  `AppsV1Deployment` bumps on `.spec` or `.metadata.annotations` changes (never
+  on identical repeats); `NoGeneration` never bumps on non-deletion updates.
+  Universally, the **first** `DELETE` that sets `metadata.deletionTimestamp` on
+  a finalized object increments `metadata.generation` by 1 when `generation > 0`;
+  repeated `DELETE` calls while `deletionTimestamp` is set are no-ops.
+- **Endpoint isolation & diff ledger:** When `has_status_subresource` is `true`,
+  main-resource writes ignore `.status` and `/status` writes ignore non-`.status`
+  fields. `/scale` reads and writes `spec.replicas` / `status.replicas` for
+  resources with `has_scale_subresource`. `last_changed_paths()` records RFC 6901
+  JSON pointers (ignoring only `/metadata/resourceVersion` and
+  `/metadata/managedFields`, preserving `lastTransitionTime`) so
+  `cupeler_esr::PeriodicWriteRule` allowlists can be checked directly.
+- **Revision, counter, and time-relation projections:** `RvDomainTable` and
+  `CounterDomainTable` map absent values to `0` and present values (including
+  `"0"` / `0`) to 1-based ranks (`>= 1`). `TimeRelations` and condition
+  timestamps project into bounded `DeadlineRelation` / `TimestampRelation`
+  values so timestamp-only write loops cannot hide behind collapsed raw
+  timestamps.
+- **`TransportMode::Step` record/replay:** `KubeHarness::run_step` replays
+  `clock_reads`, `exchanges`, and `pending_request` strictly (divergences and
+  clock-read count mismatches return `Err(Inconclusive)`), then switches to the
+  live `ManualClock` and pauses at the next HTTP request via biased
+  `std::future::poll_fn` polling `pause_notify.notified()` before the reconcile
+  future (no `tokio/macros` required). `JsonBodyProjector` projects empty
+  bodies to `JsonBodyKey::Empty`, projects valid JSON canonically, and fails
+  closed with `Err(Inconclusive)` on non-empty non-JSON bodies.
+
+## Tests
+
+Run both default and all-features test suites:
+
+```bash
+cargo test -p cupeler-k8s-model
+cargo test -p cupeler-k8s-model --all-features
+```

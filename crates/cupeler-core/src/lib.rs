@@ -7,6 +7,7 @@ pub mod canonical;
 pub mod diff;
 pub mod discovery;
 pub mod hash;
+pub mod model_conv;
 pub mod ownership;
 pub mod quiescence;
 pub mod remediate;
