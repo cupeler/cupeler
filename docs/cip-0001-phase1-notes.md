@@ -2,7 +2,35 @@
 
 - **Branch:** `antigravity/cip-0001-phase1-cupeler-esr`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** Verified locally; opening Phase 1 PR.
+- **Status:** PR #11 open; Round 1 review fixes (Astra `6511295667`) verified locally.
+
+## Round 1 Review Fixes (PR #11)
+
+1. **`crates/cupeler-esr/src/hash.rs` (`PRRT_kwDOWTgljc7JAXRs`):**
+   - Overrode all 12 stable typed `std::hash::Hasher` integer methods (`write_u8`..`write_isize`) with canonical little-endian byte order and fixed 64-bit `usize`/`isize` encoding (`as u64`/`as i64`). Documented that `Hasher::write_str` is unstable (`hasher_prefixfree_extras`) on Rust 1.100.1 while stable `str::hash` delegates to `write` + `write_u8(0xff)`, matching `DeterministicHasher::write_delimited`.
+   - Strengthened `typed_hasher_overrides_use_canonical_little_endian_and_fixed_width` with explicit LE byte literals and `usize`/`u64`, `isize`/`i64`, `str::hash` parity, and added `derived_hash_composite_matches_canonical_le_golden` freezing canonical golden digests (`h_one = 997_995_913_261_147_841`, `hex = "1c39f13d4ddd6ae688f03361ca72c613"`).
+
+2. **`crates/cupeler-esr/src/explore.rs` (`PRRT_kwDOWTgljc7JAXRm`):**
+   - Added `SafetyOrigin::{Node, Incoming { from, label }}` and tracked `safety_invariants: Vec<Option<String>>` per node in both `explore_model_with_sleep_set` and `explore_replay_world_with_threads`.
+   - Evaluated `check_safety_invariant()` on the concrete incoming successor **before** `visited.get(...)` deduplication so a merged `StateKey` can never hide a reached safety violation or drop the violating incoming edge trace.
+   - Extended `check_one_step_bisimulation` to compare safety and resting invariant pass/fail status (`is_some()`), catching every `None` vs `Some(_)` mismatch without false-panicking on projected-out diagnostic formatting.
+   - Added collision/bisimulation regression tests in `crates/cupeler-esr/tests/esr_mutations.rs` for `EsrModel` (`check_bisimulation: false` and `true`), resting-invariant bisimulation mismatch, and `ReplayWorld` (1- and 2-thread parity).
+
+3. **`crates/cupeler-esr/README.md` & `examples/job_lease.rs` (`PRRT_kwDOWTgljc7JAXRp`):**
+   - Replaced the non-convergent `JobModel` README example with a genuinely convergent version (`ExpireLease` modeled as a bounded `EdgeKind::User` fault with `expiry_budget`, `IdleTick` as `EdgeKind::SystemTimer`, and `Reconcile` acquiring/renewing or completing the job without cyclic system SCC exits).
+   - Added runnable `crates/cupeler-esr/examples/job_lease.rs` matching the README snippet verbatim, `readme_job_lease_example_stays_in_sync` (using `std::fs::read_to_string`, not `include_str!`), and CI checks in both the `rust` and `docs` jobs in `.github/workflows/ci.yml`.
+
+## Verification Results (all `--offline --locked`)
+
+- `cargo fmt --all -- --check`: PASS
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`: PASS
+- `cargo tree -p cupeler-esr`: PASS (zero external dependencies)
+- `cargo run -p cupeler-esr --example job_lease`: PASS (converges under `ExploreConfig::default()`)
+- `cargo test --workspace --all-targets --all-features`: PASS (**337 passed, 0 failed**: `cupeler-esr` lib 24, `esr_mutations` 28, `cupeler-controller` lib 150 incl. all 19 `esr_model::` tests with `check_bisimulation: true`, `cupeler-core` 74, `cupeler-sandbox` 36, `cupeler-types` 8, `cupeler` lib 9, `live_e2e` 8)
+- `cargo test --workspace --doc --all-features`: PASS (0 failed)
+- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`: PASS
+- `cargo llvm-cov clean --workspace && cargo coverage --summary-only`: PASS (**93.00%**, `26,893 / 28,918` lines; `cupeler-esr` **91.25%** — `hash.rs`/`projection.rs`/`scheduler.rs` 100%, `graph.rs` 98.77%, `checker.rs` 83.33%, `explore.rs` 83.20%, `model.rs` 66.67%)
+- `cargo llvm-cov clean --workspace && cargo coverage-verified --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05%**, `2,871 / 3,119` lines, `98.22%` functions, `53.02s` with `check_bisimulation: true`)
 
 ## Summary of Changes
 
@@ -42,14 +70,3 @@
 - **`Step::TimerRequeue` (`EdgeKind::SystemTimer`):** when settled at `next_assay_at_secs == Some(deadline)`, fires an early pre-deadline wake-up (`now` stays `< deadline`) so `ReconcileCupel` performs zero writes and closes a quiet resting SCC. Bounded retryable `ScrubAbandoned` states (`remediation_attempts < max_remediation_attempts` in `Remediate` mode) are excluded from `is_settled_for_schedule` and advance `now_secs = next_deadline` via `TimerRequeue` as transient retry backoff.
 - **Pre/post write diff on `Step::ReconcileCupel`:** captures `(cupels, workloads, objects)` before and after `reconcile_cupel`, returning `StepOutcome::mutated()` iff any changed.
 - **`MutantMode::RewriteStatusAtRest`:** simulates a controller ignoring its own status-only watch event while bumping `assay_run_counter` on every settled timer requeue, verifying `EsrViolation::WriteLoop` detection (not `Livelock`).
-
-## Verification Results (all `--offline --locked`)
-
-- `cargo fmt --all -- --check`: PASS
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings`: PASS
-- `cargo tree -p cupeler-esr`: PASS (zero external dependencies)
-- `cargo test --workspace --all-targets --all-features`: PASS (**330 passed, 0 failed**: `cupeler-esr` lib 22, `esr_mutations` 23, `cupeler-controller` lib 150 incl. all 19 `esr_model::` tests with `check_bisimulation: true`, `cupeler-core` 74, `cupeler-sandbox` 36, `cupeler-types` 8, `cupeler` lib 9, `live_e2e` 8)
-- `cargo test --workspace --doc --all-features`: PASS (0 failed)
-- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`: PASS
-- `cargo llvm-cov clean --workspace && cargo coverage --summary-only`: PASS (**93.03%**, `26,732 / 28,736` lines; `cupeler-esr` **91.67%** — `hash.rs`/`projection.rs`/`scheduler.rs` 100%, `graph.rs` 98.77%, `explore.rs` 87.61%, `checker.rs` 83.33%; `cupeler-core/src/hash.rs` 100%)
-- `cargo llvm-cov clean --workspace && cargo coverage-verified --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05%**, `2,871 / 3,119` lines, `98.22%` functions, `53.95s` with `check_bisimulation: true`)

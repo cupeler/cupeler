@@ -74,27 +74,26 @@ an explicit `InconclusiveReason` instead of panicking or falsely converging.
 
 ```rust
 use cupeler_esr::{
-    DeadlineRelation, EdgeKind, EsrModel, ExploreConfig, Inconclusive,
-    StepOutcome, explore_model,
+    DeadlineRelation, EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct JobModel {
     job_requested: bool,
-    lease_held: bool,
     job_done: bool,
     now_secs: u64,
     lease_expires_at: Option<u64>,
     request_budget: u8,
+    expiry_budget: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct JobKey {
     job_requested: bool,
-    lease_held: bool,
     job_done: bool,
     lease_rel: Option<DeadlineRelation>,
     request_budget: u8,
+    expiry_budget: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +101,7 @@ enum JobStep {
     SubmitJob,
     Reconcile,
     ExpireLease,
+    IdleTick,
 }
 
 impl EsrModel for JobModel {
@@ -113,12 +113,12 @@ impl EsrModel for JobModel {
     fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
         Ok(JobKey {
             job_requested: self.job_requested,
-            lease_held: self.lease_held,
             job_done: self.job_done,
             lease_rel: self
                 .lease_expires_at
                 .map(|d| DeadlineRelation::from_now_and_deadline(self.now_secs, d)),
             request_budget: self.request_budget,
+            expiry_budget: self.expiry_budget,
         })
     }
 
@@ -134,17 +134,23 @@ impl EsrModel for JobModel {
         if self.job_requested && !self.job_done {
             steps.push(JobStep::Reconcile);
         }
-        if self.lease_held && !self.job_done {
+        if self.lease_expires_at.is_some_and(|d| self.now_secs < d)
+            && !self.job_done
+            && self.expiry_budget > 0
+        {
             steps.push(JobStep::ExpireLease);
+        }
+        if !self.job_requested || self.job_done {
+            steps.push(JobStep::IdleTick);
         }
         steps
     }
 
     fn edge_kind(step: &Self::Step) -> EdgeKind {
         match step {
-            JobStep::SubmitJob => EdgeKind::User,
+            JobStep::SubmitJob | JobStep::ExpireLease => EdgeKind::User,
             JobStep::Reconcile => EdgeKind::System,
-            JobStep::ExpireLease => EdgeKind::SystemTimer,
+            JobStep::IdleTick => EdgeKind::SystemTimer,
         }
     }
 
@@ -156,20 +162,24 @@ impl EsrModel for JobModel {
                 Ok(StepOutcome::no_op())
             }
             JobStep::Reconcile => {
-                if !self.lease_held {
-                    self.lease_held = true;
+                let needs_lease = self.lease_expires_at.is_none_or(|d| self.now_secs >= d);
+                if needs_lease {
                     self.lease_expires_at = Some(self.now_secs + 30);
                 } else {
                     self.job_done = true;
-                    self.lease_held = false;
                     self.lease_expires_at = None;
                 }
                 Ok(StepOutcome::mutated())
             }
             JobStep::ExpireLease => {
-                self.lease_held = false;
-                self.now_secs = self.lease_expires_at.unwrap_or(self.now_secs);
-                self.lease_expires_at = None;
+                if let Some(deadline) = self.lease_expires_at {
+                    self.now_secs = deadline;
+                }
+                self.expiry_budget -= 1;
+                Ok(StepOutcome::no_op())
+            }
+            JobStep::IdleTick => {
+                self.now_secs += 30;
                 Ok(StepOutcome::no_op())
             }
         }
@@ -178,25 +188,27 @@ impl EsrModel for JobModel {
     fn prepare_clean_start(&self) -> Self {
         Self {
             job_requested: self.job_requested,
-            lease_held: false,
             job_done: false,
             now_secs: 0,
             lease_expires_at: None,
             request_budget: 0,
+            expiry_budget: 0,
         }
     }
 }
 
-let report = explore_model(
-    JobModel {
-        job_requested: false,
-        lease_held: false,
-        job_done: false,
-        now_secs: 0,
-        lease_expires_at: None,
-        request_budget: 1,
-    },
-    ExploreConfig::default(),
-);
-report.assert_converges();
+fn main() {
+    let report = explore_model(
+        JobModel {
+            job_requested: false,
+            job_done: false,
+            now_secs: 0,
+            lease_expires_at: None,
+            request_budget: 1,
+            expiry_budget: 1,
+        },
+        ExploreConfig::default(),
+    );
+    report.assert_converges();
+}
 ```

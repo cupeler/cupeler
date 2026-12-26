@@ -123,6 +123,13 @@ impl io::Write for DeterministicHasher {
     }
 }
 
+/// Platform-independent `Hasher` implementation: all stable typed integer
+/// methods encode values in little-endian byte order, and `usize`/`isize` are
+/// canonicalized as little-endian 64-bit (`u64`/`i64`, supporting up to 64-bit
+/// targets) so digests do not depend on host endianness or pointer width.
+/// (`Hasher::write_str` is unstable under `hasher_prefixfree_extras`; stable
+/// `str::hash` delegates to `write` and `write_u8(0xff)`, matching
+/// [`DeterministicHasher::write_delimited`].)
 impl Hasher for DeterministicHasher {
     fn finish(&self) -> u64 {
         self.h1 ^ self.h2.rotate_left(1)
@@ -130,6 +137,54 @@ impl Hasher for DeterministicHasher {
 
     fn write(&mut self, bytes: &[u8]) {
         self.write_bytes(bytes);
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.write_bytes(&[i]);
+    }
+
+    fn write_u16(&mut self, i: u16) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, i: u128) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.write_bytes(&(i as u64).to_le_bytes());
+    }
+
+    fn write_i8(&mut self, i: i8) {
+        self.write_bytes(&[i as u8]);
+    }
+
+    fn write_i16(&mut self, i: i16) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, i: i128) {
+        self.write_bytes(&i.to_le_bytes());
+    }
+
+    fn write_isize(&mut self, i: isize) {
+        self.write_bytes(&(i as i64).to_le_bytes());
     }
 }
 
@@ -245,5 +300,131 @@ mod tests {
         let u = h.finish_u128();
         assert_eq!(h.finish_hex(), format!("{u:032x}"));
         assert_eq!(h.finish_hex64(), format!("{:016x}", u >> 64));
+    }
+
+    #[test]
+    fn typed_hasher_overrides_use_canonical_little_endian_and_fixed_width() {
+        let mut typed = DeterministicHasher::new();
+        Hasher::write_u8(&mut typed, 0x11);
+        Hasher::write_u16(&mut typed, 0x2233);
+        Hasher::write_u32(&mut typed, 0x4455_6677);
+        Hasher::write_u64(&mut typed, 0x0102_0304_0506_0708);
+        Hasher::write_u128(&mut typed, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        Hasher::write_usize(&mut typed, 0x1234_5678);
+        Hasher::write_i8(&mut typed, -2);
+        Hasher::write_i16(&mut typed, -300);
+        Hasher::write_i32(&mut typed, -70_000);
+        Hasher::write_i64(&mut typed, -9_000_000_000);
+        Hasher::write_i128(&mut typed, -123_456_789_012_345_678_901);
+        Hasher::write_isize(&mut typed, -42);
+
+        let mut manual = DeterministicHasher::new();
+        manual.write_bytes(&[0x11]);
+        manual.write_bytes(&[0x33, 0x22]);
+        manual.write_bytes(&[0x77, 0x66, 0x55, 0x44]);
+        manual.write_bytes(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        manual.write_bytes(&[
+            0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03,
+            0x02, 0x01,
+        ]);
+        manual.write_bytes(&[0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00]);
+        manual.write_bytes(&[0xfe]);
+        manual.write_bytes(&[0xd4, 0xfe]);
+        manual.write_bytes(&[0x90, 0xee, 0xfe, 0xff]);
+        manual.write_bytes(&(-9_000_000_000i64).to_le_bytes());
+        manual.write_bytes(&(-123_456_789_012_345_678_901i128).to_le_bytes());
+        manual.write_bytes(&[0xd6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+
+        assert_eq!(typed.finish_u128(), manual.finish_u128());
+        assert_eq!(typed.finish(), manual.finish());
+
+        let mut h_usize = DeterministicHasher::new();
+        Hasher::write_usize(&mut h_usize, 0x1234_5678);
+        let mut h_u64 = DeterministicHasher::new();
+        Hasher::write_u64(&mut h_u64, 0x1234_5678);
+        assert_eq!(h_usize.finish_u128(), h_u64.finish_u128());
+
+        let mut h_isize = DeterministicHasher::new();
+        Hasher::write_isize(&mut h_isize, -42);
+        let mut h_i64 = DeterministicHasher::new();
+        Hasher::write_i64(&mut h_i64, -42);
+        assert_eq!(h_isize.finish_u128(), h_i64.finish_u128());
+
+        let mut h_str_trait = DeterministicHasher::new();
+        std::hash::Hash::hash("cupel", &mut h_str_trait);
+        let mut h_str_inherent = DeterministicHasher::new();
+        h_str_inherent.write_str("cupel");
+        assert_eq!(h_str_trait.finish_u128(), h_str_inherent.finish_u128());
+    }
+
+    #[test]
+    fn derived_hash_composite_matches_canonical_le_golden() {
+        use std::hash::Hash;
+
+        #[derive(Hash)]
+        struct Composite<'a> {
+            a: u8,
+            b: u16,
+            c: u32,
+            d: u64,
+            e: u128,
+            f: usize,
+            g: i8,
+            h: i16,
+            i: i32,
+            j: i64,
+            k: i128,
+            l: isize,
+            m: bool,
+            n: &'a str,
+            o: &'a [u8],
+        }
+
+        let sample = Composite {
+            a: 0x01,
+            b: 0x0203,
+            c: 0x0405_0607,
+            d: 0x0809_0a0b_0c0d_0e0f,
+            e: 0x1011_1213_1415_1617_1819_1a1b_1c1d_1e1f,
+            f: 0x2021_2223,
+            g: -5,
+            h: -300,
+            i: -70_000,
+            j: -9_000_000_000,
+            k: -123_456_789_012_345_678_901,
+            l: -42,
+            m: true,
+            n: "cupel",
+            o: &[0xde, 0xad, 0xbe, 0xef],
+        };
+
+        let mut derived = DeterministicHasher::new();
+        sample.hash(&mut derived);
+
+        let mut manual = DeterministicHasher::new();
+        manual.write_bytes(&[0x01]);
+        manual.write_bytes(&0x0203u16.to_le_bytes());
+        manual.write_bytes(&0x0405_0607u32.to_le_bytes());
+        manual.write_bytes(&0x0809_0a0b_0c0d_0e0fu64.to_le_bytes());
+        manual.write_bytes(&0x1011_1213_1415_1617_1819_1a1b_1c1d_1e1fu128.to_le_bytes());
+        manual.write_bytes(&0x2021_2223u64.to_le_bytes());
+        manual.write_bytes(&[(-5i8) as u8]);
+        manual.write_bytes(&(-300i16).to_le_bytes());
+        manual.write_bytes(&(-70_000i32).to_le_bytes());
+        manual.write_bytes(&(-9_000_000_000i64).to_le_bytes());
+        manual.write_bytes(&(-123_456_789_012_345_678_901i128).to_le_bytes());
+        manual.write_bytes(&(-42i64).to_le_bytes());
+        manual.write_bytes(&[1u8]);
+        manual.write_delimited(b"cupel");
+        // std::hash::Hash for &[u8] writes length prefix (usize -> u64 LE) then bytes.
+        manual.write_bytes(&4u64.to_le_bytes());
+        manual.write_bytes(&[0xde, 0xad, 0xbe, 0xef]);
+
+        assert_eq!(derived.finish_u128(), manual.finish_u128());
+        let h_one = DeterministicBuildHasher.hash_one(&sample);
+        assert_eq!(h_one, manual.finish());
+        assert_eq!(derived.finish_hex(), manual.finish_hex());
+        assert_eq!(h_one, 997_995_913_261_147_841);
+        assert_eq!(derived.finish_hex(), "1c39f13d4ddd6ae688f03361ca72c613");
     }
 }

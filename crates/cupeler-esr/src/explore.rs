@@ -46,8 +46,9 @@ pub struct ExploreConfig {
     /// Partial-order reduction mode.
     pub reduction: ReductionMode,
     /// When `true`, whenever a newly reached state merges with an existing
-    /// `StateKey`, compare both states on `enabled()`, `observable()`, and
-    /// every enabled step's full [`StepOutcome`] and successor `StateKey`.
+    /// `StateKey`, compare both states on `enabled()`, `observable()`, safety
+    /// and resting invariant pass/fail status (`is_some()`), and every enabled
+    /// step's full [`StepOutcome`] and successor `StateKey`.
     pub check_bisimulation: bool,
 }
 
@@ -117,8 +118,9 @@ where
         HashMap::with_hasher(DeterministicBuildHasher);
     let mut states: Vec<M> = Vec::new();
     let mut observables: Vec<String> = Vec::new();
+    let mut safety_invariants: Vec<Option<String>> = Vec::new();
     let mut graph: CheckGraph<StepOutcome> = CheckGraph::new(0);
-    let mut safety_violations: Vec<(usize, String)> = Vec::new();
+    let mut safety_violations: Vec<(SafetyOrigin, String)> = Vec::new();
     let mut sleep_sets: Vec<Vec<M::Step>> = Vec::new();
     let mut emitted_steps: Vec<Vec<bool>> = Vec::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -127,9 +129,11 @@ where
     let init_id = graph.add_node();
     visited.insert(init_key, init_id);
     observables.push(initial.observable().to_string());
-    if let Some(detail) = initial.check_safety_invariant() {
-        safety_violations.push((init_id, detail));
+    let init_safety = initial.check_safety_invariant();
+    if let Some(detail) = init_safety.clone() {
+        safety_violations.push((SafetyOrigin::Node(init_id), detail));
     }
+    safety_invariants.push(init_safety);
     let init_enabled = initial.enabled();
     emitted_steps.push(vec![false; init_enabled.len()]);
     sleep_sets.push(Vec::new());
@@ -200,6 +204,12 @@ where
                 }
             };
 
+            let step_label = format!("{step:?}");
+            // Evaluate safety invariant on the concrete incoming successor
+            // before StateKey deduplication so a merged key can never hide a
+            // reached safety violation or lose the violating incoming edge.
+            let next_safety = next.check_safety_invariant();
+
             let child_sleep: Vec<M::Step> = if use_sleep {
                 local_sleep
                     .iter()
@@ -216,6 +226,18 @@ where
                         check_one_step_bisimulation(&next, &states[existing_id], existing_id, ctx)
                 {
                     return inconclusive_report(graph.nodes.len(), graph.edge_count(), reason);
+                }
+
+                if let Some(detail) = next_safety
+                    && safety_invariants[existing_id].as_deref() != Some(detail.as_str())
+                {
+                    safety_violations.push((
+                        SafetyOrigin::Incoming {
+                            from: u,
+                            label: step_label.clone(),
+                        },
+                        detail,
+                    ));
                 }
 
                 if use_sleep {
@@ -243,9 +265,16 @@ where
                 let id = graph.add_node();
                 visited.insert(next_key, id);
                 observables.push(next.observable().to_string());
-                if let Some(detail) = next.check_safety_invariant() {
-                    safety_violations.push((id, detail));
+                if let Some(detail) = next_safety.clone() {
+                    safety_violations.push((
+                        SafetyOrigin::Incoming {
+                            from: u,
+                            label: step_label.clone(),
+                        },
+                        detail,
+                    ));
                 }
+                safety_invariants.push(next_safety);
                 let next_enabled_len = next.enabled().len();
                 emitted_steps.push(vec![false; next_enabled_len]);
                 sleep_sets.push(child_sleep);
@@ -255,7 +284,7 @@ where
                 id
             };
 
-            graph.add_edge(u, next_id, format!("{step:?}"), M::edge_kind(step), outcome);
+            graph.add_edge(u, next_id, step_label, M::edge_kind(step), outcome);
             emitted_steps[u][step_idx] = true;
 
             if use_sleep && !local_sleep.contains(step) {
@@ -311,6 +340,26 @@ fn check_one_step_bisimulation<M: EsrModel>(
         next_obs == rep_obs,
         "StateKey bisimulation violation at node {existing_id}: observables differ \
          (new={next_obs:?}, representative={rep_obs:?})"
+    );
+
+    // Compare pass/fail status (`is_some()`) rather than exact diagnostic text so
+    // transient states whose failure strings format projected-out counters or
+    // timestamps do not trigger spurious panics while every None vs Some(_)
+    // mismatch is still caught.
+    let next_safety = next.check_safety_invariant();
+    let rep_safety = rep.check_safety_invariant();
+    assert!(
+        next_safety.is_some() == rep_safety.is_some(),
+        "StateKey bisimulation violation at node {existing_id}: safety invariant differs \
+         (new={next_safety:?}, representative={rep_safety:?})"
+    );
+
+    let next_resting = next.check_resting_invariant();
+    let rep_resting = rep.check_resting_invariant();
+    assert!(
+        next_resting.is_some() == rep_resting.is_some(),
+        "StateKey bisimulation violation at node {existing_id}: resting invariant differs \
+         (new={next_resting:?}, representative={rep_resting:?})"
     );
 
     for step in &next_enabled {
@@ -457,7 +506,8 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
     let mut prefixes: Vec<Vec<W::Step>> = Vec::new();
     let mut observables: Vec<String> = Vec::new();
     let mut resting_invariants: Vec<Option<String>> = Vec::new();
-    let mut safety_violations: Vec<(usize, String)> = Vec::new();
+    let mut safety_invariants: Vec<Option<String>> = Vec::new();
+    let mut safety_violations: Vec<(SafetyOrigin, String)> = Vec::new();
     let mut graph: CheckGraph<W::Effect> = CheckGraph::new(0);
 
     let init_id = graph.add_node();
@@ -466,9 +516,11 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
     prefixes.push(Vec::new());
     observables.push(W::observable(&init_harness).to_string());
     resting_invariants.push(W::check_resting_invariant(&init_harness));
-    if let Some(detail) = W::check_safety_invariant(&init_harness) {
-        safety_violations.push((init_id, detail));
+    let init_safety = W::check_safety_invariant(&init_harness);
+    if let Some(detail) = init_safety.clone() {
+        safety_violations.push((SafetyOrigin::Node(init_id), detail));
     }
+    safety_invariants.push(init_safety);
 
     let worker_count = threads.max(1);
     let mut frontier: Vec<usize> = vec![init_id];
@@ -535,7 +587,21 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
                 }
             };
 
+            let step_label = format!("{step:?}");
+            let out_safety = out.safety_invariant;
+
             let to_id = if let Some(&existing_id) = visited.get(&out.key) {
+                if let Some(detail) = out_safety
+                    && safety_invariants[existing_id].as_deref() != Some(detail.as_str())
+                {
+                    safety_violations.push((
+                        SafetyOrigin::Incoming {
+                            from: from_id,
+                            label: step_label.clone(),
+                        },
+                        detail,
+                    ));
+                }
                 existing_id
             } else {
                 if graph.nodes.len() >= max_states {
@@ -553,20 +619,21 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
                 prefixes.push(next_prefix);
                 observables.push(out.observable);
                 resting_invariants.push(out.resting_invariant);
-                if let Some(detail) = out.safety_invariant {
-                    safety_violations.push((id, detail));
+                if let Some(detail) = out_safety.clone() {
+                    safety_violations.push((
+                        SafetyOrigin::Incoming {
+                            from: from_id,
+                            label: step_label.clone(),
+                        },
+                        detail,
+                    ));
                 }
+                safety_invariants.push(out_safety);
                 next_frontier.push(id);
                 id
             };
 
-            graph.add_edge(
-                from_id,
-                to_id,
-                format!("{step:?}"),
-                W::edge_kind(&step),
-                out.effect,
-            );
+            graph.add_edge(from_id, to_id, step_label, W::edge_kind(&step), out.effect);
         }
 
         frontier = next_frontier;
@@ -589,6 +656,11 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
     );
 
     merge_safety_violations(&graph, report, safety_violations)
+}
+
+enum SafetyOrigin {
+    Node(usize),
+    Incoming { from: usize, label: String },
 }
 
 struct ReplayOutcome<W: ReplayWorld> {
@@ -621,7 +693,7 @@ fn replay_step<W: ReplayWorld>(
 fn merge_safety_violations<E>(
     graph: &CheckGraph<E>,
     report: EsrReport,
-    safety_violations: Vec<(usize, String)>,
+    safety_violations: Vec<(SafetyOrigin, String)>,
 ) -> EsrReport {
     if safety_violations.is_empty() {
         return report;
@@ -630,12 +702,23 @@ fn merge_safety_violations<E>(
     let paths = graph.shortest_paths();
     let mut merged: Vec<EsrViolation> = safety_violations
         .into_iter()
-        .map(|(node, detail)| {
-            let trace = graph
-                .labels(&paths.path_to(node))
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+        .map(|(origin, detail)| {
+            let trace = match origin {
+                SafetyOrigin::Node(node) => graph
+                    .labels(&paths.path_to(node))
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                SafetyOrigin::Incoming { from, label } => {
+                    let mut trace: Vec<String> = graph
+                        .labels(&paths.path_to(from))
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    trace.push(label);
+                    trace
+                }
+            };
             EsrViolation::InvariantViolation { trace, detail }
         })
         .collect();

@@ -1718,3 +1718,241 @@ fn replay_world_covers_all_outcomes_and_multithreaded_determinism() {
         } if msg == "replay boom"
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 11. Merged-key safety collisions, bisimulation invariants, & README sync
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollidingInvariantModel {
+    done: bool,
+    violated: bool,
+    resting_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CollidingStep {
+    Good,
+    Bad,
+}
+
+impl EsrModel for CollidingInvariantModel {
+    type Context = ();
+    type Step = CollidingStep;
+    type StateKey = bool;
+    type Observable = &'static str;
+
+    fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+        Ok(self.done)
+    }
+
+    fn observable(&self) -> Self::Observable {
+        "ok"
+    }
+
+    fn enabled(&self) -> Vec<Self::Step> {
+        if self.done {
+            Vec::new()
+        } else {
+            vec![CollidingStep::Good, CollidingStep::Bad]
+        }
+    }
+
+    fn edge_kind(_step: &Self::Step) -> EdgeKind {
+        EdgeKind::User
+    }
+
+    fn apply(&mut self, _ctx: &mut (), step: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+        self.done = true;
+        self.violated = matches!(step, CollidingStep::Bad);
+        Ok(StepOutcome::no_op())
+    }
+
+    fn prepare_clean_start(&self) -> Self {
+        Self {
+            done: true,
+            violated: false,
+            resting_mode: self.resting_mode,
+        }
+    }
+
+    fn check_safety_invariant(&self) -> Option<String> {
+        (!self.resting_mode && self.violated).then(|| "bad safety".to_owned())
+    }
+
+    fn check_resting_invariant(&self) -> Option<String> {
+        (self.resting_mode && self.violated).then(|| "bad resting".to_owned())
+    }
+}
+
+#[test]
+fn merged_key_safety_violation_reported_with_incoming_trace_for_esr_model() {
+    let report = explore_model(
+        CollidingInvariantModel {
+            done: false,
+            violated: false,
+            resting_mode: false,
+        },
+        ExploreConfig {
+            check_bisimulation: false,
+            ..ExploreConfig::default()
+        },
+    );
+    match report.outcome {
+        EsrOutcome::Violations(vs) => {
+            assert!(
+                vs.iter().any(|v| matches!(
+                    v,
+                    EsrViolation::InvariantViolation { trace, detail }
+                        if trace == &vec!["Bad".to_owned()] && detail == "bad safety"
+                )),
+                "expected InvariantViolation with trace [\"Bad\"], got {vs:?}"
+            );
+        }
+        other => panic!("expected InvariantViolation, got {other:?}"),
+    }
+}
+
+#[test]
+#[should_panic(expected = "safety invariant differs")]
+fn merged_key_safety_mismatch_panics_under_bisimulation() {
+    let _ = explore_model(
+        CollidingInvariantModel {
+            done: false,
+            violated: false,
+            resting_mode: false,
+        },
+        ExploreConfig {
+            check_bisimulation: true,
+            ..ExploreConfig::default()
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "resting invariant differs")]
+fn merged_key_resting_mismatch_panics_under_bisimulation() {
+    let _ = explore_model(
+        CollidingInvariantModel {
+            done: false,
+            violated: false,
+            resting_mode: true,
+        },
+        ExploreConfig {
+            check_bisimulation: true,
+            ..ExploreConfig::default()
+        },
+    );
+}
+
+struct CollidingReplayHarness {
+    done: bool,
+    violated: bool,
+}
+
+struct CollidingReplayWorld;
+
+impl ReplayWorld for CollidingReplayWorld {
+    type Harness = CollidingReplayHarness;
+    type Key = bool;
+    type Step = CollidingStep;
+    type Effect = StepOutcome;
+    type Observable = &'static str;
+
+    fn name(&self) -> &'static str {
+        "colliding-replay-world"
+    }
+
+    fn max_states(&self) -> usize {
+        16
+    }
+
+    fn start(&self) -> Result<Self::Harness, Inconclusive> {
+        Ok(CollidingReplayHarness {
+            done: false,
+            violated: false,
+        })
+    }
+
+    fn key(harness: &Self::Harness) -> Self::Key {
+        harness.done
+    }
+
+    fn observable(_harness: &Self::Harness) -> Self::Observable {
+        "ok"
+    }
+
+    fn apply(harness: &mut Self::Harness, step: &Self::Step) -> Result<Self::Effect, Inconclusive> {
+        harness.done = true;
+        harness.violated = matches!(step, CollidingStep::Bad);
+        Ok(StepOutcome::no_op())
+    }
+
+    fn enabled(
+        &self,
+        _prefix: &[Self::Step],
+        key: &Self::Key,
+    ) -> Result<Vec<Self::Step>, Inconclusive> {
+        Ok(if *key {
+            Vec::new()
+        } else {
+            vec![CollidingStep::Good, CollidingStep::Bad]
+        })
+    }
+
+    fn edge_kind(_step: &Self::Step) -> EdgeKind {
+        EdgeKind::User
+    }
+
+    fn mutated_server(effect: &Self::Effect) -> bool {
+        effect.mutated_server
+    }
+
+    fn check_safety_invariant(harness: &Self::Harness) -> Option<String> {
+        harness.violated.then(|| "replay bad safety".to_owned())
+    }
+}
+
+#[test]
+fn merged_key_safety_violation_reported_with_incoming_trace_for_replay_world() {
+    let single = explore_replay_world(&CollidingReplayWorld);
+    let multi = explore_replay_world_with_threads(&CollidingReplayWorld, 2);
+    assert_eq!(single, multi);
+    match single.outcome {
+        EsrOutcome::Violations(vs) => {
+            assert!(
+                vs.iter().any(|v| matches!(
+                    v,
+                    EsrViolation::InvariantViolation { trace, detail }
+                        if trace == &vec!["Bad".to_owned()] && detail == "replay bad safety"
+                )),
+                "expected InvariantViolation with trace [\"Bad\"], got {vs:?}"
+            );
+        }
+        other => panic!("expected InvariantViolation, got {other:?}"),
+    }
+}
+
+#[test]
+fn readme_job_lease_example_stays_in_sync() {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(crate_dir.join("README.md")).expect("read README.md");
+    let example = std::fs::read_to_string(crate_dir.join("examples/job_lease.rs"))
+        .expect("read examples/job_lease.rs");
+
+    let start = readme
+        .find("```rust\n")
+        .expect("README.md must contain a ```rust fenced block")
+        + "```rust\n".len();
+    let rest = &readme[start..];
+    let end = rest
+        .find("\n```")
+        .expect("README.md ```rust fenced block must be closed");
+    let snippet = rest[..end].trim();
+
+    assert_eq!(
+        snippet,
+        example.trim(),
+        "crates/cupeler-esr/README.md rust snippet must match examples/job_lease.rs verbatim"
+    );
+}
