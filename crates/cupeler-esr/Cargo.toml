@@ -1,0 +1,12 @@
+[package]
+name = "cupeler-esr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Generic std-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier and explorer."
+
+[lints]
+workspace = true

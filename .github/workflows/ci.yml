@@ -85,6 +85,9 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc --all-features --locked
 
+      - name: Run examples
+        run: cargo run -p cupeler-esr --example job_lease --locked
+
       - name: Build docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:
@@ -268,6 +271,11 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+      - name: Verify crate README examples
+        run: |
+          cargo test -p cupeler-esr --test esr_mutations readme_job_lease_example_stays_in_sync --locked
+          cargo run -p cupeler-esr --example job_lease --locked
 
       # A docs-only push to main publishes no badges but may have changed
       # the README that embeds them, so check that it still renders the

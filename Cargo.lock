@@ -223,6 +223,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cupeler-core",
+ "cupeler-esr",
  "cupeler-sandbox",
  "cupeler-types",
  "futures",
@@ -243,10 +244,15 @@ dependencies = [
 name = "cupeler-core"
 version = "0.1.0"
 dependencies = [
+ "cupeler-esr",
  "cupeler-types",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "cupeler-esr"
+version = "0.1.0"
 
 [[package]]
 name = "cupeler-sandbox"

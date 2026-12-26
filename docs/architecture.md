@@ -323,24 +323,28 @@ ESR explorer**:
   invalid spec edits, and retargeting recover without leaking sandboxes,
   leaving targets fenced or circuit-broken after deletion/retarget, or losing
   pre-fence replica counts.
-- **ESR Properties Checked (`esr_checker.rs` & `esr_model.rs`):**
+- **ESR Properties Checked (`cupeler-esr` & `esr_model.rs`):**
   1. **Termination (no fairness assumption):** Every cycle of system steps lies
      inside a closed strongly connected component (Tarjan SCC) and contains a
-     `Timer` step.
-  2. **Stability:** All states inside a closed resting component share the same
+     `SystemTimer` step.
+  2. **Quietness:** No disallowed server-mutating system edge occurs inside a
+     closed resting SCC, catching steady-state write loops even when the
+     canonical observable stays constant.
+  3. **Stability:** All states inside a closed resting component share the same
      canonical observable.
-  3. **Declarative Resting Invariants:** Closed resting states must have zero
+  4. **Declarative Resting Invariants:** Closed resting states must have zero
      leaked sandboxes, zero stuck-terminating `Cupel`s, no transient
      `RunningShadow`/`Remediating` phases at rest, zero leaked
      `activeTargetLock` entries or fence/pause/circuit-breaker annotations on
      deletion or non-remediating/non-broken rest, preserved built-in
      subcontroller children (e.g., `EndpointSlice`), and restored replica
      counts.
-  4. **Clean-Start Convergence:** Every member of every reachable closed
+  5. **Clean-Start Convergence:** Every member of every reachable closed
      resting SCC matches the clean-start oracle (a fresh `cupeler` controller
      started on that resting cluster with `Cupel.status` and `cupeler`-owned
-     sandboxes stripped), while `Sim::digest()` hashes raw cluster JSON
-     (preserving `managedFields` and `resourceVersion`) so behaviorally
+     sandboxes stripped), while the typed `SimStateKey` projection preserves
+     revision-domain `resourceVersion` ranks, counter-domain ranks, bounded
+     `generation` differences, and bounded time relations so behaviorally
      distinct runtime states are never collapsed.
 
 ### Dependency Contract & Abstraction-Gap Matrix

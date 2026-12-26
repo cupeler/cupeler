@@ -1,99 +1,26 @@
-//! Shared deterministic 128-bit FNV-1a hasher used across snapshots,
-//! sanitized seeds, assay IDs, and bounded ESR state digests.
-
-use std::io;
+//! Shared deterministic 128-bit FNV-1a hasher re-exported from
+//! [`cupeler_esr::hash`], plus temporary JSON and [`ObjectKey`] extension
+//! helpers (scheduled to move to `cupeler-k8s-model` in CIP-0001 Phase 2).
 
 use cupeler_types::ObjectKey;
 use serde_json::Value;
 
-const FNV64_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV64_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
-const FNV64_PRIME: u64 = 0x0100_0000_01b3;
+pub use cupeler_esr::hash::{DeterministicBuildHasher, DeterministicHasher};
 
-/// Deterministic, non-cryptographic 128-bit dual-lane FNV hasher implementing
-/// [`io::Write`] so JSON values can be hashed directly without intermediate
-/// byte-vector allocations.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeterministicHasher {
-    h1: u64,
-    h2: u64,
-}
-
-impl Default for DeterministicHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DeterministicHasher {
-    /// Creates a new [`DeterministicHasher`] initialized to the standard dual FNV-64 offsets.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            h1: FNV64_OFFSET_1,
-            h2: FNV64_OFFSET_2,
-        }
-    }
-
-    /// Feeds raw bytes without appending a field delimiter.
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.h1 ^= u64::from(b);
-            self.h1 = self.h1.wrapping_mul(FNV64_PRIME);
-            self.h2 = self.h2.wrapping_mul(FNV64_PRIME) ^ u64::from(b);
-        }
-    }
-
-    /// Appends a single `0xff` field separator byte.
-    pub fn write_separator(&mut self) {
-        self.h1 ^= 0xff;
-        self.h1 = self.h1.wrapping_mul(FNV64_PRIME);
-        self.h2 = self.h2.wrapping_mul(FNV64_PRIME) ^ 0xff;
-    }
-
-    /// Feeds `bytes` followed by a `0xff` field delimiter.
-    pub fn write_delimited(&mut self, bytes: &[u8]) {
-        self.write_bytes(bytes);
-        self.write_separator();
-    }
-
-    /// Feeds a string slice followed by a delimiter.
-    pub fn write_str(&mut self, s: &str) {
-        self.write_delimited(s.as_bytes());
-    }
-
-    /// Feeds a little-endian `u64` followed by a delimiter.
-    pub fn write_u64(&mut self, v: u64) {
-        self.write_delimited(&v.to_le_bytes());
-    }
-
-    /// Feeds a little-endian `i64` followed by a delimiter.
-    pub fn write_i64(&mut self, v: i64) {
-        self.write_delimited(&v.to_le_bytes());
-    }
-
-    /// Feeds a little-endian `usize` (widened to `u64`) followed by a delimiter.
-    pub fn write_usize(&mut self, v: usize) {
-        self.write_u64(v as u64);
-    }
-
-    /// Feeds a single byte tag followed by a delimiter.
-    pub fn write_u8(&mut self, v: u8) {
-        self.write_delimited(&[v]);
-    }
-
-    /// Feeds a little-endian `i32` followed by a delimiter.
-    pub fn write_i32(&mut self, v: i32) {
-        self.write_delimited(&v.to_le_bytes());
-    }
-
-    /// Feeds a single boolean tag byte followed by a delimiter.
-    pub fn write_bool(&mut self, v: bool) {
-        self.write_delimited(&[u8::from(v)]);
-    }
-
+/// Extension helpers feeding Kubernetes object keys and canonical JSON values
+/// into [`DeterministicHasher`] without coupling `cupeler-esr` to `serde_json`
+/// or `cupeler-types`.
+pub trait DeterministicHasherExt {
     /// Feeds all components of an [`ObjectKey`] with delimiters.
-    pub fn write_object_key(&mut self, key: &ObjectKey) {
+    fn write_object_key(&mut self, key: &ObjectKey);
+
+    /// Streams canonical compact JSON for `val` directly into the hasher
+    /// without allocating an intermediate `Vec<u8>`, followed by a delimiter.
+    fn write_json(&mut self, val: &Value);
+}
+
+impl DeterministicHasherExt for DeterministicHasher {
+    fn write_object_key(&mut self, key: &ObjectKey) {
         self.write_str(&key.gvr.group);
         self.write_str(&key.gvr.version);
         self.write_str(&key.gvr.resource);
@@ -101,46 +28,18 @@ impl DeterministicHasher {
         self.write_str(&key.name);
     }
 
-    /// Streams canonical compact JSON for `val` directly into the hasher
-    /// without allocating an intermediate `Vec<u8>`, followed by a delimiter.
-    pub fn write_json(&mut self, val: &Value) {
+    fn write_json(&mut self, val: &Value) {
         let _ = serde_json::to_writer(&mut *self, val);
         self.write_separator();
-    }
-
-    /// Returns the 128-bit digest as a `u128` without string formatting.
-    #[must_use]
-    pub const fn finish_u128(&self) -> u128 {
-        ((self.h1 as u128) << 64) | (self.h2 as u128)
-    }
-
-    /// Returns the 32-character lowercase hexadecimal 128-bit digest.
-    #[must_use]
-    pub fn finish_hex(&self) -> String {
-        format!("{:016x}{:016x}", self.h1, self.h2)
-    }
-
-    /// Returns the 16-character lowercase hexadecimal primary 64-bit digest.
-    #[must_use]
-    pub fn finish_hex64(&self) -> String {
-        format!("{:016x}", self.h1)
-    }
-}
-
-impl io::Write for DeterministicHasher {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_bytes(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cupeler_types::GvrSelector;
+    use serde_json::json;
+    use std::hash::BuildHasher;
     use std::io::Write;
 
     #[test]
@@ -168,5 +67,47 @@ mod tests {
         c.write_u8(1);
         c.write_i32(-7);
         assert_ne!(c.finish_u128(), d.finish_u128());
+    }
+
+    #[test]
+    fn hasher_ext_writes_object_keys_and_json() {
+        let key_a = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+            "infra",
+            "gw-a",
+        );
+        let key_b = ObjectKey::namespaced(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "gateways"),
+            "infra",
+            "gw-b",
+        );
+
+        let mut ha = DeterministicHasher::new();
+        ha.write_object_key(&key_a);
+        ha.write_json(&json!({"b": 2, "a": 1}));
+
+        let mut ha2 = DeterministicHasher::new();
+        ha2.write_object_key(&key_a);
+        ha2.write_json(&json!({"a": 1, "b": 2}));
+
+        let mut hb = DeterministicHasher::new();
+        hb.write_object_key(&key_b);
+        hb.write_json(&json!({"a": 1, "b": 2}));
+
+        assert_eq!(ha.finish_u128(), ha2.finish_u128());
+        assert_ne!(ha.finish_u128(), hb.finish_u128());
+    }
+
+    #[test]
+    fn std_hasher_reexport_is_deterministic() {
+        let sample = ("cupeler-core", 42u64);
+        assert_eq!(
+            DeterministicBuildHasher.hash_one(sample),
+            DeterministicBuildHasher.hash_one(sample)
+        );
+        assert_ne!(
+            DeterministicBuildHasher.hash_one(sample),
+            DeterministicBuildHasher.hash_one(("cupeler-core", 43u64))
+        );
     }
 }

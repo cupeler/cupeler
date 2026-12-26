@@ -1,32 +1,36 @@
 //! Bounded MIP-0003 Eventually Stable Reconciliation (ESR) state-space
 //! explorer verifying `cupeler`'s own [`reconcile_cupel`] loop.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use cupeler_core::canonical::canonicalize_value;
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint, RbacRule};
-use cupeler_core::hash::DeterministicHasher;
 use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
+use cupeler_esr::{
+    DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation, ExploreConfig,
+    Inconclusive, RankTable, SmallDiffBucket, StepOutcome, TimestampRelation, explore_model,
+    explore_model_with_context,
+};
 use cupeler_sandbox::backend::{
-    InMemorySandboxBackend, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
+    ActiveSandboxInfo, InMemorySandboxBackend, InMemorySandboxEntry, SandboxBackend, SandboxError,
+    SandboxRequest, ShadowPollStatus,
 };
 use cupeler_types::{
-    AssayMode, Cupel, CupelPhase, CupelSpec, CupelStatus, DiffPolicy, GvrSelector, ObjectKey,
-    StatusStripRule, TargetRef,
+    ActiveAssayStatus, ActiveTargetLock, AssayMode, AssaySummary, AssayVerdict, Cupel,
+    CupelCondition, CupelPhase, CupelSpec, CupelStatus, DiffPolicy, GvrSelector, ObjectKey,
+    PendingBounceStatus, RemediationActionKind, StatusStripRule, TargetRef,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
 
-use crate::esr_checker::{
-    EdgeKind, EsrReport, EsrViolation, TransitionGraph, verify_transition_graph_with_invariant,
-};
 use crate::port::{
     CIRCUIT_BROKEN_BY_ANNOTATION, CIRCUIT_BROKEN_GEN_ANNOTATION, ClusterPort,
     DEFAULT_PAUSE_ANNOTATION, FENCE_PLAN_ANNOTATION, InMemoryCluster, ObjectPreconditions,
-    PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan, PortError, TargetExpectedRevision,
-    TargetWorkloadState, TargetWorkloadStatus, WatchDelta,
+    PRE_FENCE_REPLICAS_ANNOTATION, PersistedFencePlan, PersistedScrubAction, PortError,
+    RESTARTED_GEN_ANNOTATION, TargetExpectedRevision, TargetWorkloadState, TargetWorkloadStatus,
+    WatchDelta,
 };
 use crate::reconciler::{
     CIRCUIT_BROKEN_ANNOTATION, FENCED_BY_ANNOTATION, MAX_FENCE_DRAIN_WAIT_SECS, ReconcileOutcome,
@@ -37,12 +41,13 @@ const TEST_NS: &str = "minkgw-system";
 const TEST_CUPEL: &str = "minkgw";
 const TEST_TARGET: &str = "minkgw-controller";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum MutantMode {
     #[default]
     None,
     SkipSandboxTeardown,
     DropDurableFenceOwner,
+    RewriteStatusAtRest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +75,7 @@ enum Step {
     ControllerRestart,
     ExternalTargetBump,
     SiblingAcquireFence,
+    TriggerScheduledAssay,
     WatchCupel,
     ReconcileCupel,
     SandboxAdvance,
@@ -86,7 +92,8 @@ impl Step {
             | Self::InjectWriteFault(_)
             | Self::ControllerRestart
             | Self::ExternalTargetBump
-            | Self::SiblingAcquireFence => EdgeKind::User,
+            | Self::SiblingAcquireFence
+            | Self::TriggerScheduledAssay => EdgeKind::User,
             Self::TimerRequeue => EdgeKind::SystemTimer,
             Self::WatchCupel
             | Self::ReconcileCupel
@@ -638,152 +645,1095 @@ fn canonical_cupel_json(c: &Cupel) -> Value {
     v
 }
 
-fn hash_raw_json(v: &Value, h: &mut DeterministicHasher) {
-    h.write_json(v);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum RvValue<'a> {
+    Numeric(u64),
+    Other(&'a str),
+}
+
+impl<'a> RvValue<'a> {
+    fn parse(raw: &'a str) -> Self {
+        if !raw.is_empty()
+            && raw.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = raw.parse::<u64>()
+        {
+            Self::Numeric(n)
+        } else {
+            Self::Other(raw)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum NowBucket {
+    Zero,
+    Below60(u64),
+    AtLeast60,
+}
+
+impl NowBucket {
+    const fn from_secs(now: u64) -> Self {
+        if now == 0 {
+            Self::Zero
+        } else if now < 60 {
+            Self::Below60(now)
+        } else {
+            Self::AtLeast60
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TimerPendingKey {
+    None,
+    ErrorRetry(DeadlineRelation),
+    MatchesNextAssay { now_rel: DeadlineRelation },
+    MatchesQuietDue { now_rel: DeadlineRelation },
+    MatchesRolloutTimeout { now_rel: DeadlineRelation },
+    MatchesFenceDrainTimeout { now_rel: DeadlineRelation },
+    Other(DeadlineRelation),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AssayIdKey {
+    prefix: String,
+    gen_exact: Option<i64>,
+    run_seq_rank: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ConditionKey {
+    type_: String,
+    status: String,
+    reason: String,
+    message: String,
+    observed_generation: Option<i64>,
+    ltt_rel: TimestampRelation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ActiveAssayKey {
+    assay_id: AssayIdKey,
+    run_seq_rank: u32,
+    sandbox_namespace: AssayIdKey,
+    started_generation: i64,
+    target_uid: String,
+    target_generation_rank: u32,
+    snapshot_digest: String,
+    confirmed_field_managers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ActiveTargetLockKey {
+    target_namespace: String,
+    target_ref: Value,
+    pause_annotation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PendingBounceKey {
+    assay_id: AssayIdKey,
+    generation: i64,
+    target_uid: String,
+    target_generation_rank: u32,
+    attempt_number: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AssaySummaryKey {
+    assay_id: AssayIdKey,
+    generation: i64,
+    verdict_json: Value,
+    drift_class_json: Value,
+    recommended_action_json: Value,
+    divergences_json: Value,
+    total_divergences: usize,
+    truncated_divergences: usize,
+    divergence_counts_json: Value,
+    message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CupelStatusKey {
+    observed_generation: Option<i64>,
+    phase: u8,
+    assay_run_counter_rank: u32,
+    active_assay: Option<ActiveAssayKey>,
+    active_target_lock: Option<ActiveTargetLockKey>,
+    pending_bounce: Option<PendingBounceKey>,
+    snapshot_invalidation_count: u32,
+    observed_field_managers: Vec<String>,
+    observed_managers_target_uid: Option<String>,
+    observed_managers_target_generation_rank: u32,
+    observed_managers_target_gen_bucket: Option<(SmallDiffBucket, SmallDiffBucket)>,
+    discovery_has_wildcard_rbac: bool,
+    discovery_has_unversioned_crd: bool,
+    last_assay: Option<AssaySummaryKey>,
+    next_assay_rel: Option<DeadlineRelation>,
+    next_assay_eq_now_plus_interval: Option<bool>,
+    last_rem_rel: Option<TimestampRelation>,
+    last_remediation_quiet_rel: Option<DeadlineRelation>,
+    rollout_wait_rel: Option<TimestampRelation>,
+    rollout_wait_timeout_rel: Option<DeadlineRelation>,
+    remediation_generation: Option<i64>,
+    remediation_attempts: u32,
+    last_remediation_assay_id: Option<AssayIdKey>,
+    last_remediation_outcome: Option<Value>,
+    conditions: Vec<ConditionKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CupelKey {
+    name: Option<String>,
+    namespace: Option<String>,
+    uid: Option<String>,
+    generation: Option<i64>,
+    rv_rank: u32,
+    finalizers: Option<Vec<String>>,
+    deletion_timestamp_present: bool,
+    spec: Value,
+    status: Option<CupelStatusKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ScrubActionKey {
+    DeleteObject {
+        key: ObjectKey,
+        uid: Option<String>,
+        rv_rank: u32,
+    },
+    StripStatus {
+        key: ObjectKey,
+        rules: Value,
+        uid: Option<String>,
+        rv_rank: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FencePlanAnnotationKey {
+    Parsed {
+        assay_id: Option<AssayIdKey>,
+        actions: Vec<ScrubActionKey>,
+        scrub_completed: bool,
+        generation: Option<i64>,
+        fenced_at_rel: Option<TimestampRelation>,
+        fenced_drain_rel: Option<DeadlineRelation>,
+        target_uid: Option<String>,
+        target_generation_rank: u32,
+    },
+    Raw(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WorkloadKey {
+    info_debug: String,
+    uid: String,
+    generation_rank: u32,
+    replicas: i32,
+    fence_drain_pending: bool,
+    terminating_replicas: Option<i32>,
+    annotations: BTreeMap<String, String>,
+    fence_plan: Option<FencePlanAnnotationKey>,
+    circuit_broken_gen: Option<i64>,
+    template_annotations: BTreeMap<String, String>,
+    restarted_gen_token: Option<AssayIdKey>,
+    write_war_active: bool,
+    contested_key: Option<ObjectKey>,
+    rollout_pending: bool,
+    surge_replicas: i32,
+    unavailable_replicas: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WatchDeltaKey {
+    Upsert(Box<CupelKey>),
+    Deleted { namespace: String, name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ShadowPollStatusKey {
+    Settling { elapsed_secs: u64 },
+    TimedOut { elapsed_secs: u64 },
+    Failed { reason: String },
+    Quiescent(Vec<(ObjectKey, Value)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SandboxEntryKey {
+    map_key: AssayIdKey,
+    assay_id: AssayIdKey,
+    run_seq_rank: u32,
+    sandbox_namespace: AssayIdKey,
+    cupel_ns: String,
+    cupel_name: String,
+    started_generation: i64,
+    target_uid: String,
+    target_generation_rank: u32,
+    snapshot_digest: String,
+    boot_seed_objects: Vec<(ObjectKey, Value)>,
+    settling: bool,
+    target_status: ShadowPollStatusKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ControllerStateKey {
+    queued: bool,
+    timer_pending: TimerPendingKey,
+    error_retry_pending: bool,
+    last_wait_advance_sig: Option<(u8, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SimStateKey {
+    now_bucket: NowBucket,
+    fail_on_write_nth: Option<u8>,
+    sticky_scrub_fault: Option<StickyScrubFault>,
+    drain_on_fence: bool,
+    hot_loop_active: bool,
+    heal_on_bounce: Option<(ObjectKey, Value)>,
+    cluster_mutant: MutantMode,
+    sandbox_mutant: MutantMode,
+    sandbox_start_settling: bool,
+    sandbox_replay_external_status: bool,
+    sandbox_default_outcome: Option<ShadowPollStatusKey>,
+    cupels: Vec<((String, String), CupelKey)>,
+    workloads: Vec<((String, String), WorkloadKey)>,
+    objects: Vec<(ObjectKey, Value)>,
+    unseedable_namespaces: BTreeSet<String>,
+    custom_frames_debug: Option<String>,
+    watch_queue: Vec<WatchDeltaKey>,
+    sandboxes: Vec<SandboxEntryKey>,
+    controller: ControllerStateKey,
+    allowed_actions: Vec<UserAction>,
+    initial_replicas: i32,
+    allow_scale_to_zero_circuit_break: bool,
+    max_scrub_ops: usize,
+    max_remediation_attempts: u32,
+    user_budget: u8,
+    restart_budget: u8,
+    fault_budget: u8,
+    target_bump_budget: u8,
+    sibling_budget: u8,
+    schedule_ticks_remaining: u8,
+    shadow_poll_budget: u8,
+    drain_poll_budget: u8,
+    sticky_shadow_timeout: bool,
+    sticky_drain_stall: bool,
+    sticky_rollout_stall: bool,
+    sticky_sibling_breaker: bool,
+}
+
+fn parse_assay_id(s: &str) -> (String, Option<i64>, Option<u64>) {
+    if let Some((before_r, r_tail)) = s.rsplit_once("-r")
+        && !r_tail.is_empty()
+        && r_tail.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(run_seq) = r_tail.parse::<u64>()
+    {
+        if let Some((prefix, g_tail)) = before_r.rsplit_once("-g")
+            && !g_tail.is_empty()
+            && g_tail.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(generation) = g_tail.parse::<i64>()
+        {
+            return (prefix.to_string(), Some(generation), Some(run_seq));
+        }
+        return (before_r.to_string(), None, Some(run_seq));
+    }
+    (s.to_string(), None, None)
+}
+
+fn register_assay_id(s: &str, run_seqs: &mut RankTable<u64>) {
+    let (_, _, r) = parse_assay_id(s);
+    if let Some(rv) = r {
+        run_seqs.insert(rv);
+    }
+}
+
+fn project_assay_id(s: &str, run_seqs: &RankTable<u64>) -> AssayIdKey {
+    let (prefix, g, r) = parse_assay_id(s);
+    AssayIdKey {
+        prefix,
+        gen_exact: g,
+        run_seq_rank: run_seqs.rank_opt(r.as_ref()),
+    }
+}
+
+fn project_object_json(raw: &Value, obj_rvs: &RankTable<RvValue<'_>>) -> Value {
+    let mut out = raw.clone();
+    if let Some(meta) = out.get_mut("metadata").and_then(Value::as_object_mut)
+        && let Some(rv_str) = meta.get("resourceVersion").and_then(Value::as_str)
+    {
+        let rank = obj_rvs.rank_opt(Some(&RvValue::parse(rv_str)));
+        meta.insert(
+            "resourceVersion".into(),
+            Value::String(format!("rv#{rank}")),
+        );
+    }
+    out
+}
+
+fn canonical_workload_annotations(anns: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = anns.clone();
+    if let Some(raw) = out.get(FENCE_PLAN_ANNOTATION)
+        && let Ok(mut plan) = serde_json::from_str::<PersistedFencePlan>(raw)
+    {
+        plan.assay_id = plan.assay_id.map(|id| strip_run_seq_suffix(&id));
+        plan.fenced_at_secs = None;
+        plan.target_generation = None;
+        for action in &mut plan.actions {
+            match action {
+                PersistedScrubAction::DeleteObject { preconditions, .. }
+                | PersistedScrubAction::StripStatus { preconditions, .. } => {
+                    preconditions.resource_version = None;
+                }
+            }
+        }
+        if let Ok(normalized) = serde_json::to_string(&plan) {
+            out.insert(FENCE_PLAN_ANNOTATION.into(), normalized);
+        }
+    }
+    out
+}
+
+fn effective_workload_gen(w: &TargetWorkloadState) -> i64 {
+    let base = w.generation.max(1);
+    if w.rollout_pending {
+        base.saturating_add(1)
+    } else {
+        base
+    }
+}
+
+fn register_cupel_domains<'a>(
+    c: &'a Cupel,
+    cupel_rvs: &mut RankTable<RvValue<'a>>,
+    target_gens: &mut RankTable<i64>,
+    run_seqs: &mut RankTable<u64>,
+) {
+    if let Some(rv) = c.metadata.resource_version.as_deref() {
+        cupel_rvs.insert(RvValue::parse(rv));
+    }
+    if let Some(st) = c.status.as_ref() {
+        run_seqs.insert(st.assay_run_counter);
+        if let Some(active) = st.active_assay.as_ref() {
+            register_assay_id(&active.assay_id, run_seqs);
+            run_seqs.insert(active.run_seq);
+            register_assay_id(&active.sandbox_namespace, run_seqs);
+            target_gens.insert(active.target_generation);
+        }
+        if let Some(pb) = st.pending_bounce.as_ref() {
+            register_assay_id(&pb.assay_id, run_seqs);
+            target_gens.insert(pb.target_generation);
+        }
+        if let Some(tg) = st.observed_managers_target_generation {
+            target_gens.insert(tg);
+        }
+        if let Some(last) = st.last_assay.as_ref() {
+            register_assay_id(&last.assay_id, run_seqs);
+        }
+        if let Some(rem_id) = st.last_remediation_assay_id.as_deref() {
+            register_assay_id(rem_id, run_seqs);
+        }
+    }
+}
+
+struct CupelDomains<'a, 'b> {
+    cupel_rvs: &'a RankTable<RvValue<'b>>,
+    target_gens: &'a RankTable<i64>,
+    run_seqs: &'a RankTable<u64>,
+}
+
+fn project_cupel_key(
+    c: &Cupel,
+    ns: &str,
+    now: u64,
+    workloads: &BTreeMap<(String, String), TargetWorkloadState>,
+    domains: &CupelDomains<'_, '_>,
+) -> CupelKey {
+    let CupelDomains {
+        cupel_rvs,
+        target_gens,
+        run_seqs,
+    } = *domains;
+    let target_key = (
+        c.spec
+            .target_ref
+            .namespace
+            .clone()
+            .unwrap_or_else(|| ns.to_string()),
+        c.spec.target_ref.name.clone(),
+    );
+    let status = c.status.as_ref().map(|st| {
+        let CupelStatus {
+            observed_generation,
+            phase,
+            assay_run_counter,
+            active_assay,
+            active_target_lock,
+            pending_bounce,
+            snapshot_invalidation_count,
+            observed_field_managers,
+            observed_managers_target_uid,
+            observed_managers_target_generation,
+            discovery_has_wildcard_rbac,
+            discovery_has_unversioned_crd,
+            last_assay,
+            next_assay_at_secs,
+            last_remediation_at_secs,
+            rollout_wait_started_at_secs,
+            remediation_generation,
+            remediation_attempts,
+            last_remediation_assay_id,
+            last_remediation_outcome,
+            conditions,
+        } = st;
+
+        let active_assay_key = active_assay.as_ref().map(|a| {
+            let ActiveAssayStatus {
+                assay_id,
+                run_seq,
+                sandbox_namespace,
+                started_generation,
+                target_uid,
+                target_generation,
+                snapshot_digest,
+                confirmed_field_managers,
+            } = a;
+            ActiveAssayKey {
+                assay_id: project_assay_id(assay_id, run_seqs),
+                run_seq_rank: run_seqs.rank_opt(Some(run_seq)),
+                sandbox_namespace: project_assay_id(sandbox_namespace, run_seqs),
+                started_generation: *started_generation,
+                target_uid: target_uid.clone(),
+                target_generation_rank: target_gens.rank_opt(Some(target_generation)),
+                snapshot_digest: snapshot_digest.clone(),
+                confirmed_field_managers: confirmed_field_managers.clone(),
+            }
+        });
+
+        let lock_key = active_target_lock.as_ref().map(|l| {
+            let ActiveTargetLock {
+                target_namespace,
+                target_ref,
+                pause_annotation,
+            } = l;
+            ActiveTargetLockKey {
+                target_namespace: target_namespace.clone(),
+                target_ref: serde_json::to_value(target_ref).expect("target_ref"),
+                pause_annotation: pause_annotation.clone(),
+            }
+        });
+
+        let bounce_key = pending_bounce.as_ref().map(|pb| {
+            let PendingBounceStatus {
+                assay_id,
+                generation,
+                target_uid,
+                target_generation,
+                attempt_number,
+            } = pb;
+            PendingBounceKey {
+                assay_id: project_assay_id(assay_id, run_seqs),
+                generation: *generation,
+                target_uid: target_uid.clone(),
+                target_generation_rank: target_gens.rank_opt(Some(target_generation)),
+                attempt_number: *attempt_number,
+            }
+        });
+
+        let last_assay_key = last_assay.as_ref().map(|s| {
+            let AssaySummary {
+                assay_id,
+                generation,
+                verdict,
+                drift_class,
+                recommended_action,
+                divergences,
+                total_divergences,
+                truncated_divergences,
+                divergence_counts_by_kind,
+                message,
+            } = s;
+            AssaySummaryKey {
+                assay_id: project_assay_id(assay_id, run_seqs),
+                generation: *generation,
+                verdict_json: serde_json::to_value(verdict).expect("verdict"),
+                drift_class_json: serde_json::to_value(drift_class).expect("drift_class"),
+                recommended_action_json: serde_json::to_value(recommended_action)
+                    .expect("recommended_action"),
+                divergences_json: serde_json::to_value(divergences).expect("divergences"),
+                total_divergences: *total_divergences,
+                truncated_divergences: *truncated_divergences,
+                divergence_counts_json: serde_json::to_value(divergence_counts_by_kind)
+                    .expect("divergence_counts"),
+                message: message.clone(),
+            }
+        });
+
+        let observed_managers_target_gen_bucket = match (
+            observed_managers_target_generation,
+            workloads.get(&target_key),
+        ) {
+            (Some(pg), Some(w)) => Some((
+                SmallDiffBucket::from_live_and_persisted(w.generation, *pg),
+                SmallDiffBucket::from_live_and_persisted(effective_workload_gen(w), *pg),
+            )),
+            _ => None,
+        };
+
+        let condition_keys = conditions
+            .iter()
+            .map(|cond| {
+                let CupelCondition {
+                    type_,
+                    status,
+                    reason,
+                    message,
+                    observed_generation: cg,
+                    last_transition_time,
+                } = cond;
+                let ltt_secs = u64::try_from(last_transition_time.0.as_second()).unwrap_or(0);
+                ConditionKey {
+                    type_: type_.clone(),
+                    status: status.clone(),
+                    reason: reason.clone(),
+                    message: message.clone(),
+                    observed_generation: *cg,
+                    ltt_rel: TimestampRelation::from_stamp_and_now(ltt_secs, now),
+                }
+            })
+            .collect();
+
+        CupelStatusKey {
+            observed_generation: *observed_generation,
+            phase: *phase as u8,
+            assay_run_counter_rank: run_seqs.rank_opt(Some(assay_run_counter)),
+            active_assay: active_assay_key,
+            active_target_lock: lock_key,
+            pending_bounce: bounce_key,
+            snapshot_invalidation_count: *snapshot_invalidation_count,
+            observed_field_managers: observed_field_managers.clone(),
+            observed_managers_target_uid: observed_managers_target_uid.clone(),
+            observed_managers_target_generation_rank: target_gens
+                .rank_opt(observed_managers_target_generation.as_ref()),
+            observed_managers_target_gen_bucket,
+            discovery_has_wildcard_rbac: *discovery_has_wildcard_rbac,
+            discovery_has_unversioned_crd: *discovery_has_unversioned_crd,
+            last_assay: last_assay_key,
+            next_assay_rel: next_assay_at_secs
+                .map(|d| DeadlineRelation::from_now_and_deadline(now, d)),
+            next_assay_eq_now_plus_interval: next_assay_at_secs
+                .map(|d| d == now.saturating_add(c.spec.schedule_interval_seconds)),
+            last_rem_rel: last_remediation_at_secs
+                .map(|ts| TimestampRelation::from_stamp_and_now(ts, now)),
+            last_remediation_quiet_rel: last_remediation_at_secs.map(|ts| {
+                DeadlineRelation::from_now_and_deadline(
+                    now,
+                    ts.saturating_add(c.spec.prod_quiet_period_seconds),
+                )
+            }),
+            rollout_wait_rel: rollout_wait_started_at_secs
+                .map(|ts| TimestampRelation::from_stamp_and_now(ts, now)),
+            rollout_wait_timeout_rel: rollout_wait_started_at_secs.map(|ts| {
+                DeadlineRelation::from_now_and_deadline(
+                    now,
+                    ts.saturating_add(c.spec.max_settle_timeout_seconds.max(1)),
+                )
+            }),
+            remediation_generation: *remediation_generation,
+            remediation_attempts: *remediation_attempts,
+            last_remediation_assay_id: last_remediation_assay_id
+                .as_deref()
+                .map(|id| project_assay_id(id, run_seqs)),
+            last_remediation_outcome: last_remediation_outcome
+                .as_ref()
+                .map(|o| serde_json::to_value(o).expect("remediation_outcome")),
+            conditions: condition_keys,
+        }
+    });
+
+    CupelKey {
+        name: c.metadata.name.clone(),
+        namespace: c.metadata.namespace.clone(),
+        uid: c.metadata.uid.clone(),
+        generation: c.metadata.generation,
+        rv_rank: c
+            .metadata
+            .resource_version
+            .as_deref()
+            .map_or(0, |rv| cupel_rvs.rank_opt(Some(&RvValue::parse(rv)))),
+        finalizers: c.metadata.finalizers.clone(),
+        deletion_timestamp_present: c.metadata.deletion_timestamp.is_some(),
+        spec: serde_json::to_value(&c.spec).expect("serialize cupel spec"),
+        status,
+    }
+}
+
+fn project_shadow_poll_status(
+    st: &ShadowPollStatus,
+    obj_rvs: &RankTable<RvValue<'_>>,
+) -> ShadowPollStatusKey {
+    match st {
+        ShadowPollStatus::Settling { elapsed_secs } => ShadowPollStatusKey::Settling {
+            elapsed_secs: *elapsed_secs,
+        },
+        ShadowPollStatus::TimedOut { elapsed_secs } => ShadowPollStatusKey::TimedOut {
+            elapsed_secs: *elapsed_secs,
+        },
+        ShadowPollStatus::Failed { reason } => ShadowPollStatusKey::Failed {
+            reason: reason.clone(),
+        },
+        ShadowPollStatus::Quiescent(snap) => ShadowPollStatusKey::Quiescent(
+            snap.objects
+                .iter()
+                .map(|(k, o)| (k.clone(), project_object_json(&o.raw, obj_rvs)))
+                .collect(),
+        ),
+    }
 }
 
 impl Sim {
-    fn digest(&self) -> u128 {
-        let mut h = DeterministicHasher::new();
+    fn state_key_impl(&self) -> Result<SimStateKey, Inconclusive> {
+        let Sim {
+            cluster,
+            sandboxes,
+            controller,
+            allowed_actions,
+            initial_replicas,
+            allow_scale_to_zero_circuit_break,
+            max_scrub_ops,
+            max_remediation_attempts,
+            user_budget,
+            restart_budget,
+            fault_budget,
+            target_bump_budget,
+            sibling_budget,
+            schedule_ticks_remaining,
+            shadow_poll_budget,
+            drain_poll_budget,
+            sticky_shadow_timeout,
+            sticky_drain_stall,
+            sticky_rollout_stall,
+            sticky_sibling_breaker,
+        } = self;
 
-        h.write_u64(self.cluster.inner.now_secs);
-        h.write_u8(self.cluster.fail_on_write_nth.unwrap_or(0));
-        h.write_u8(match self.cluster.sticky_scrub_fault {
-            None => 0,
-            Some(StickyScrubFault::Forbidden) => 1,
-            Some(StickyScrubFault::Conflict) => 2,
-        });
-        h.write_bool(self.cluster.drain_on_fence);
-        h.write_bool(self.cluster.hot_loop_active);
-        h.write_bool(self.cluster.heal_on_bounce.is_some());
-        h.write_i32(self.initial_replicas);
-        h.write_bool(self.allow_scale_to_zero_circuit_break);
-        h.write_usize(self.max_scrub_ops);
-        h.write_u64(u64::from(self.max_remediation_attempts));
+        let ModelClusterPort {
+            inner:
+                InMemoryCluster {
+                    cupels,
+                    workloads,
+                    objects,
+                    unseedable_namespaces,
+                    custom_frames,
+                    watch_queue,
+                    rv: _monotonic_cupel_rv_counter,
+                    now_secs,
+                },
+            fail_on_write_nth,
+            sticky_scrub_fault,
+            drain_on_fence,
+            hot_loop_active,
+            heal_on_bounce,
+            mutant: cluster_mutant,
+        } = cluster;
 
-        for ((ns, name), cupel) in &self.cluster.inner.cupels {
-            h.write_str(ns);
-            h.write_str(name);
-            hash_raw_json(&serde_json::to_value(cupel).expect("cupel"), &mut h);
+        let ModelSandboxBackend {
+            inner:
+                InMemorySandboxBackend {
+                    entries: sb_entries,
+                    default_outcome,
+                    simulator: _immutable_simulator,
+                    start_settling,
+                    replay_external_status,
+                    total_provisioned: _total_provisioned_counter,
+                },
+            mutant: sandbox_mutant,
+        } = sandboxes;
+
+        let ControllerState {
+            queued,
+            timer_pending,
+            error_retry_pending,
+            last_wait_advance_sig,
+        } = controller;
+
+        let now = *now_secs;
+
+        // 1. Collect values into domain-scoped order-preserving RankTables.
+        let mut cupel_rvs: RankTable<RvValue<'_>> = RankTable::new();
+        let mut obj_rvs: RankTable<RvValue<'_>> = RankTable::new();
+        let mut target_gens: RankTable<i64> = RankTable::new();
+        let mut run_seqs: RankTable<u64> = RankTable::new();
+
+        for cupel in cupels.values() {
+            register_cupel_domains(cupel, &mut cupel_rvs, &mut target_gens, &mut run_seqs);
         }
-        h.write_u8(0xa1);
-
-        for ((ns, name), w) in &self.cluster.inner.workloads {
-            h.write_str(ns);
-            h.write_str(name);
-            h.write_str(&w.uid);
-            h.write_i64(w.generation);
-            h.write_i32(w.replicas);
-            h.write_bool(w.fence_drain_pending);
-            h.write_i32(w.terminating_replicas.unwrap_or(-1));
-            h.write_bool(w.write_war_active);
-            h.write_bool(w.rollout_pending);
-            h.write_i32(w.surge_replicas);
-            h.write_usize(w.annotations.len());
-            for (ak, av) in &w.annotations {
-                h.write_str(ak);
-                h.write_str(av);
-            }
-            h.write_usize(w.template_annotations.len());
-            for (tk, tv) in &w.template_annotations {
-                h.write_str(tk);
-                h.write_str(tv);
+        for delta in watch_queue {
+            if let WatchDelta::Upsert(cupel) = delta {
+                register_cupel_domains(cupel, &mut cupel_rvs, &mut target_gens, &mut run_seqs);
             }
         }
-        h.write_u8(0xa2);
-
-        for (k, obj) in &self.cluster.inner.objects.objects {
-            h.write_object_key(k);
-            hash_raw_json(&obj.raw, &mut h);
+        for obj in objects.objects.values() {
+            if let Some(rv) = obj.resource_version() {
+                obj_rvs.insert(RvValue::parse(rv));
+            }
         }
-        h.write_u8(0xa3);
+        if let Some((_, obj)) = heal_on_bounce
+            && let Some(rv) = obj.resource_version()
+        {
+            obj_rvs.insert(RvValue::parse(rv));
+        }
 
-        for delta in &self.cluster.inner.watch_queue {
-            match delta {
-                WatchDelta::Upsert(c) => {
-                    h.write_u8(1);
-                    hash_raw_json(&serde_json::to_value(c).expect("delta"), &mut h);
-                }
-                WatchDelta::Deleted { namespace, name } => {
-                    h.write_u8(2);
-                    h.write_str(namespace);
-                    h.write_str(name);
+        let mut parsed_fence_plans: BTreeMap<(String, String), PersistedFencePlan> =
+            BTreeMap::new();
+        for (wk, w) in workloads {
+            target_gens.insert(w.generation);
+            if let Some(raw) = w.annotations.get(FENCE_PLAN_ANNOTATION)
+                && let Ok(plan) = serde_json::from_str::<PersistedFencePlan>(raw)
+            {
+                parsed_fence_plans.insert(wk.clone(), plan);
+            }
+            if let Some(raw) = w.template_annotations.get(RESTARTED_GEN_ANNOTATION) {
+                register_assay_id(raw, &mut run_seqs);
+            }
+        }
+        for plan in parsed_fence_plans.values() {
+            if let Some(id) = plan.assay_id.as_deref() {
+                register_assay_id(id, &mut run_seqs);
+            }
+            if let Some(tg) = plan.target_generation {
+                target_gens.insert(tg);
+            }
+            for action in &plan.actions {
+                let rv_opt = match action {
+                    PersistedScrubAction::DeleteObject { preconditions, .. }
+                    | PersistedScrubAction::StripStatus { preconditions, .. } => {
+                        preconditions.resource_version.as_deref()
+                    }
+                };
+                if let Some(rv) = rv_opt {
+                    obj_rvs.insert(RvValue::parse(rv));
                 }
             }
         }
-        h.write_u8(0xa4);
 
-        for (id, entry) in &self.sandboxes.inner.entries {
-            h.write_str(id);
-            h.write_str(&entry.info.assay_id);
-            h.write_u64(entry.info.run_seq);
-            h.write_str(&entry.info.sandbox_namespace);
-            h.write_str(&entry.info.cupel_ns);
-            h.write_str(&entry.info.cupel_name);
-            h.write_i64(entry.info.started_generation);
-            h.write_str(&entry.info.target_uid);
-            h.write_i64(entry.info.target_generation);
-            h.write_str(&entry.info.snapshot_digest);
-            for (k, obj) in &entry.boot_seed.objects {
-                h.write_object_key(k);
-                hash_raw_json(&obj.raw, &mut h);
+        if let Some(ShadowPollStatus::Quiescent(snap)) = default_outcome {
+            for obj in snap.objects.values() {
+                if let Some(rv) = obj.resource_version() {
+                    obj_rvs.insert(RvValue::parse(rv));
+                }
             }
-            h.write_bool(entry.settling);
-            match &entry.target_status {
-                ShadowPollStatus::Settling { elapsed_secs } => {
-                    h.write_u8(1);
-                    h.write_u64(*elapsed_secs);
+        }
+        for (map_key, entry) in sb_entries {
+            register_assay_id(map_key, &mut run_seqs);
+            register_assay_id(&entry.info.assay_id, &mut run_seqs);
+            run_seqs.insert(entry.info.run_seq);
+            register_assay_id(&entry.info.sandbox_namespace, &mut run_seqs);
+            target_gens.insert(entry.info.target_generation);
+            for obj in entry.boot_seed.objects.values() {
+                if let Some(rv) = obj.resource_version() {
+                    obj_rvs.insert(RvValue::parse(rv));
                 }
-                ShadowPollStatus::TimedOut { elapsed_secs } => {
-                    h.write_u8(2);
-                    h.write_u64(*elapsed_secs);
-                }
-                ShadowPollStatus::Failed { reason } => {
-                    h.write_u8(4);
-                    h.write_str(reason);
-                }
-                ShadowPollStatus::Quiescent(snap) => {
-                    h.write_u8(3);
-                    for (k, obj) in &snap.objects {
-                        h.write_object_key(k);
-                        hash_raw_json(&obj.raw, &mut h);
+            }
+            if let ShadowPollStatus::Quiescent(snap) = &entry.target_status {
+                for obj in snap.objects.values() {
+                    if let Some(rv) = obj.resource_version() {
+                        obj_rvs.insert(RvValue::parse(rv));
                     }
                 }
             }
         }
-        h.write_u8(0xa5);
 
-        h.write_bool(self.controller.queued);
-        h.write_bool(self.controller.error_retry_pending);
-        match &self.controller.last_wait_advance_sig {
-            Some((phase, reason)) => {
-                h.write_u8(1);
-                h.write_u8(*phase as u8);
-                h.write_str(reason);
-            }
-            None => h.write_u8(0),
-        }
-        match self.controller.timer_pending {
-            Some(ts) => {
-                h.write_u8(1);
-                h.write_u64(ts);
-            }
-            None => h.write_u8(0),
-        }
-        h.write_u8(self.user_budget);
-        h.write_u8(self.restart_budget);
-        h.write_u8(self.fault_budget);
-        h.write_u8(self.target_bump_budget);
-        h.write_u8(self.sibling_budget);
-        h.write_u8(self.schedule_ticks_remaining);
-        h.write_u8(self.shadow_poll_budget);
-        h.write_u8(self.drain_poll_budget);
-        h.write_bool(self.sticky_shadow_timeout);
-        h.write_bool(self.sticky_drain_stall);
-        h.write_bool(self.sticky_rollout_stall);
-        h.write_bool(self.sticky_sibling_breaker);
+        // 2. Project all state fields using finalized rank tables and bounded time relations.
+        let domains = CupelDomains {
+            cupel_rvs: &cupel_rvs,
+            target_gens: &target_gens,
+            run_seqs: &run_seqs,
+        };
+        let cupel_keys = cupels
+            .iter()
+            .map(|((ns, name), cupel)| {
+                (
+                    (ns.clone(), name.clone()),
+                    project_cupel_key(cupel, ns, now, workloads, &domains),
+                )
+            })
+            .collect();
 
-        h.finish_u128()
+        let workload_keys = workloads
+            .iter()
+            .map(|(wk, w)| {
+                let TargetWorkloadState {
+                    info,
+                    uid,
+                    generation,
+                    replicas,
+                    fence_drain_pending,
+                    terminating_replicas,
+                    annotations,
+                    template_annotations,
+                    write_war_active,
+                    contested_key,
+                    rollout_pending,
+                    surge_replicas,
+                    unavailable_replicas,
+                } = w;
+                let mut filtered_anns = annotations.clone();
+                let fence_plan = filtered_anns.remove(FENCE_PLAN_ANNOTATION).map(|raw| {
+                    if let Some(plan) = parsed_fence_plans.get(wk) {
+                        let PersistedFencePlan {
+                            assay_id,
+                            actions,
+                            scrub_completed,
+                            generation: pg,
+                            fenced_at_secs,
+                            target_uid,
+                            target_generation,
+                        } = plan;
+                        FencePlanAnnotationKey::Parsed {
+                            assay_id: assay_id
+                                .as_deref()
+                                .map(|id| project_assay_id(id, &run_seqs)),
+                            actions: actions
+                                .iter()
+                                .map(|a| match a {
+                                    PersistedScrubAction::DeleteObject { key, preconditions } => {
+                                        ScrubActionKey::DeleteObject {
+                                            key: key.clone(),
+                                            uid: preconditions.uid.clone(),
+                                            rv_rank: preconditions
+                                                .resource_version
+                                                .as_deref()
+                                                .map_or(0, |rv| {
+                                                    obj_rvs.rank_opt(Some(&RvValue::parse(rv)))
+                                                }),
+                                        }
+                                    }
+                                    PersistedScrubAction::StripStatus {
+                                        key,
+                                        rules,
+                                        preconditions,
+                                    } => ScrubActionKey::StripStatus {
+                                        key: key.clone(),
+                                        rules: serde_json::to_value(rules).expect("rules"),
+                                        uid: preconditions.uid.clone(),
+                                        rv_rank: preconditions
+                                            .resource_version
+                                            .as_deref()
+                                            .map_or(0, |rv| {
+                                                obj_rvs.rank_opt(Some(&RvValue::parse(rv)))
+                                            }),
+                                    },
+                                })
+                                .collect(),
+                            scrub_completed: *scrub_completed,
+                            generation: *pg,
+                            fenced_at_rel: fenced_at_secs
+                                .map(|ts| TimestampRelation::from_stamp_and_now(ts, now)),
+                            fenced_drain_rel: fenced_at_secs.map(|t0| {
+                                DeadlineRelation::from_now_and_deadline(
+                                    now,
+                                    t0.saturating_add(MAX_FENCE_DRAIN_WAIT_SECS),
+                                )
+                            }),
+                            target_uid: target_uid.clone(),
+                            target_generation_rank: target_gens
+                                .rank_opt(target_generation.as_ref()),
+                        }
+                    } else {
+                        FencePlanAnnotationKey::Raw(raw)
+                    }
+                });
+                let circuit_broken_gen = filtered_anns
+                    .get(CIRCUIT_BROKEN_GEN_ANNOTATION)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .inspect(|_| {
+                        filtered_anns.remove(CIRCUIT_BROKEN_GEN_ANNOTATION);
+                    });
+                let mut filtered_tpl_anns = template_annotations.clone();
+                let restarted_gen_token = filtered_tpl_anns
+                    .remove(RESTARTED_GEN_ANNOTATION)
+                    .map(|raw| project_assay_id(&raw, &run_seqs));
+
+                (
+                    wk.clone(),
+                    WorkloadKey {
+                        info_debug: format!("{info:?}"),
+                        uid: uid.clone(),
+                        generation_rank: target_gens.rank_opt(Some(generation)),
+                        replicas: *replicas,
+                        fence_drain_pending: *fence_drain_pending,
+                        terminating_replicas: *terminating_replicas,
+                        annotations: filtered_anns,
+                        fence_plan,
+                        circuit_broken_gen,
+                        template_annotations: filtered_tpl_anns,
+                        restarted_gen_token,
+                        write_war_active: *write_war_active,
+                        contested_key: contested_key.clone(),
+                        rollout_pending: *rollout_pending,
+                        surge_replicas: *surge_replicas,
+                        unavailable_replicas: *unavailable_replicas,
+                    },
+                )
+            })
+            .collect();
+
+        let object_keys = objects
+            .objects
+            .iter()
+            .map(|(k, obj)| (k.clone(), project_object_json(&obj.raw, &obj_rvs)))
+            .collect();
+
+        let watch_keys = watch_queue
+            .iter()
+            .map(|delta| match delta {
+                WatchDelta::Upsert(c) => {
+                    let ns = c.metadata.namespace.as_deref().unwrap_or("");
+                    WatchDeltaKey::Upsert(Box::new(project_cupel_key(
+                        c, ns, now, workloads, &domains,
+                    )))
+                }
+                WatchDelta::Deleted { namespace, name } => WatchDeltaKey::Deleted {
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                },
+            })
+            .collect();
+
+        let sandbox_keys = sb_entries
+            .iter()
+            .map(|(mk, entry)| {
+                let InMemorySandboxEntry {
+                    info:
+                        ActiveSandboxInfo {
+                            assay_id,
+                            run_seq,
+                            sandbox_namespace,
+                            cupel_ns,
+                            cupel_name,
+                            started_generation,
+                            target_uid,
+                            target_generation,
+                            snapshot_digest,
+                        },
+                    boot_seed,
+                    target_status,
+                    settling,
+                } = entry;
+                SandboxEntryKey {
+                    map_key: project_assay_id(mk, &run_seqs),
+                    assay_id: project_assay_id(assay_id, &run_seqs),
+                    run_seq_rank: run_seqs.rank_opt(Some(run_seq)),
+                    sandbox_namespace: project_assay_id(sandbox_namespace, &run_seqs),
+                    cupel_ns: cupel_ns.clone(),
+                    cupel_name: cupel_name.clone(),
+                    started_generation: *started_generation,
+                    target_uid: target_uid.clone(),
+                    target_generation_rank: target_gens.rank_opt(Some(target_generation)),
+                    snapshot_digest: snapshot_digest.clone(),
+                    boot_seed_objects: boot_seed
+                        .objects
+                        .iter()
+                        .map(|(k, o)| (k.clone(), project_object_json(&o.raw, &obj_rvs)))
+                        .collect(),
+                    settling: *settling,
+                    target_status: project_shadow_poll_status(target_status, &obj_rvs),
+                }
+            })
+            .collect();
+
+        let primary_cupel = cupels.get(&(TEST_NS.into(), TEST_CUPEL.into()));
+        let next_assay_ts = primary_cupel
+            .and_then(|c| c.status.as_ref())
+            .and_then(|s| s.next_assay_at_secs);
+        let quiet_due_ts = primary_cupel.and_then(|c| {
+            let ts = c.status.as_ref()?.last_remediation_at_secs?;
+            Some(ts.saturating_add(c.spec.prod_quiet_period_seconds))
+        });
+        let rollout_timeout_ts = primary_cupel.and_then(|c| {
+            let ts = c.status.as_ref()?.rollout_wait_started_at_secs?;
+            Some(ts.saturating_add(c.spec.max_settle_timeout_seconds.max(1)))
+        });
+        let fence_drain_timeout_ts = parsed_fence_plans
+            .values()
+            .filter_map(|p| p.fenced_at_secs)
+            .max()
+            .map(|t0| t0.saturating_add(MAX_FENCE_DRAIN_WAIT_SECS));
+
+        let timer_pending_key = match timer_pending {
+            None => TimerPendingKey::None,
+            Some(due) if *error_retry_pending => {
+                TimerPendingKey::ErrorRetry(DeadlineRelation::from_now_and_deadline(now, *due))
+            }
+            Some(due) if next_assay_ts == Some(*due) => TimerPendingKey::MatchesNextAssay {
+                now_rel: DeadlineRelation::from_now_and_deadline(now, *due),
+            },
+            Some(due) if quiet_due_ts == Some(*due) => TimerPendingKey::MatchesQuietDue {
+                now_rel: DeadlineRelation::from_now_and_deadline(now, *due),
+            },
+            Some(due) if rollout_timeout_ts == Some(*due) => {
+                TimerPendingKey::MatchesRolloutTimeout {
+                    now_rel: DeadlineRelation::from_now_and_deadline(now, *due),
+                }
+            }
+            Some(due) if fence_drain_timeout_ts == Some(*due) => {
+                TimerPendingKey::MatchesFenceDrainTimeout {
+                    now_rel: DeadlineRelation::from_now_and_deadline(now, *due),
+                }
+            }
+            Some(due) => TimerPendingKey::Other(DeadlineRelation::from_now_and_deadline(now, *due)),
+        };
+
+        Ok(SimStateKey {
+            now_bucket: NowBucket::from_secs(now),
+            fail_on_write_nth: *fail_on_write_nth,
+            sticky_scrub_fault: *sticky_scrub_fault,
+            drain_on_fence: *drain_on_fence,
+            hot_loop_active: *hot_loop_active,
+            heal_on_bounce: heal_on_bounce
+                .as_ref()
+                .map(|(k, o)| (k.clone(), project_object_json(&o.raw, &obj_rvs))),
+            cluster_mutant: *cluster_mutant,
+            sandbox_mutant: *sandbox_mutant,
+            sandbox_start_settling: *start_settling,
+            sandbox_replay_external_status: *replay_external_status,
+            sandbox_default_outcome: default_outcome
+                .as_ref()
+                .map(|st| project_shadow_poll_status(st, &obj_rvs)),
+            cupels: cupel_keys,
+            workloads: workload_keys,
+            objects: object_keys,
+            unseedable_namespaces: unseedable_namespaces.clone(),
+            custom_frames_debug: custom_frames.as_ref().map(|f| format!("{f:?}")),
+            watch_queue: watch_keys,
+            sandboxes: sandbox_keys,
+            controller: ControllerStateKey {
+                queued: *queued,
+                timer_pending: timer_pending_key,
+                error_retry_pending: *error_retry_pending,
+                last_wait_advance_sig: last_wait_advance_sig
+                    .as_ref()
+                    .map(|(p, r)| (*p as u8, r.clone())),
+            },
+            allowed_actions: allowed_actions.clone(),
+            initial_replicas: *initial_replicas,
+            allow_scale_to_zero_circuit_break: *allow_scale_to_zero_circuit_break,
+            max_scrub_ops: *max_scrub_ops,
+            max_remediation_attempts: *max_remediation_attempts,
+            user_budget: *user_budget,
+            restart_budget: *restart_budget,
+            fault_budget: *fault_budget,
+            target_bump_budget: *target_bump_budget,
+            sibling_budget: *sibling_budget,
+            schedule_ticks_remaining: *schedule_ticks_remaining,
+            shadow_poll_budget: *shadow_poll_budget,
+            drain_poll_budget: *drain_poll_budget,
+            sticky_shadow_timeout: *sticky_shadow_timeout,
+            sticky_drain_stall: *sticky_drain_stall,
+            sticky_rollout_stall: *sticky_rollout_stall,
+            sticky_sibling_breaker: *sticky_sibling_breaker,
+        })
     }
 
     fn observable(&self) -> String {
@@ -803,7 +1753,8 @@ impl Sim {
         for ((ns, name), w) in &self.cluster.inner.workloads {
             out.push_str(&format!(
                 "workload {ns}/{name}: replicas={} anns={:?}\n",
-                w.replicas, w.annotations
+                w.replicas,
+                canonical_workload_annotations(&w.annotations)
             ));
         }
 
@@ -951,6 +1902,103 @@ impl Sim {
         None
     }
 
+    fn is_retryable_scrub_abandoned(st: &CupelStatus, spec: &CupelSpec, generation: i64) -> bool {
+        spec.mode == AssayMode::Remediate
+            && st.phase == CupelPhase::Diverged
+            && st.observed_generation == Some(generation)
+            && st
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.reason == "ScrubAbandoned")
+            && (st.remediation_generation != Some(generation)
+                || st.remediation_attempts < spec.remediation.max_remediation_attempts)
+    }
+
+    fn is_settled_for_schedule(&self, st: &CupelStatus, spec: &CupelSpec, generation: i64) -> bool {
+        if Self::is_retryable_scrub_abandoned(st, spec, generation) {
+            return false;
+        }
+        let has_ready_reason = |reasons: &[&str]| {
+            st.conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && reasons.contains(&c.reason.as_str()))
+        };
+        match st.phase {
+            CupelPhase::Converged | CupelPhase::Inconclusive => true,
+            CupelPhase::Diverged => {
+                spec.mode == AssayMode::Audit
+                    || st.last_assay.as_ref().is_some_and(|a| {
+                        matches!(
+                            a.verdict,
+                            AssayVerdict::ShadowTimedOut
+                                | AssayVerdict::SandboxFailed
+                                | AssayVerdict::Inconclusive
+                        ) || a.recommended_action == Some(RemediationActionKind::None)
+                    })
+                    || (st.remediation_generation == Some(generation)
+                        && st.remediation_attempts >= spec.remediation.max_remediation_attempts)
+                    || has_ready_reason(&[
+                        "InvalidSpec",
+                        "TargetNotFound",
+                        "TargetUnavailable",
+                        "PostRemediationTargetUnavailable",
+                        "UnauthorizedDiscoveryPolicy",
+                        "DiscoveryIncomplete",
+                        "MaxScrubOpsExceeded",
+                        "ScrubUnauthorizedByTargetRbac",
+                        "FencePlanTooLarge",
+                        "ScrubAbandoned",
+                        "SnapshotInvalidationLimitReached",
+                    ])
+            }
+            CupelPhase::Oscillating => {
+                spec.mode == AssayMode::Audit
+                    || st
+                        .last_assay
+                        .as_ref()
+                        .is_some_and(|a| a.recommended_action == Some(RemediationActionKind::None))
+            }
+            CupelPhase::Pending
+            | CupelPhase::WaitingProdQuiescent
+            | CupelPhase::RunningShadow
+            | CupelPhase::Remediating
+            | CupelPhase::CircuitBroken => false,
+        }
+    }
+
+    fn settled_next_assay_deadline(&self) -> Option<u64> {
+        let c = self
+            .cluster
+            .inner
+            .cupels
+            .get(&(TEST_NS.into(), TEST_CUPEL.into()))?;
+        let st = c.status.as_ref()?;
+        let deadline = st.next_assay_at_secs?;
+        let generation = c.metadata.generation.unwrap_or(1);
+        if c.metadata.deletion_timestamp.is_some()
+            || c.spec.schedule_interval_seconds == 0
+            || st.active_assay.is_some()
+            || !self.sandboxes.inner.entries.is_empty()
+            || st.observed_generation != Some(generation)
+            || !self.is_settled_for_schedule(st, &c.spec, generation)
+        {
+            return None;
+        }
+        let has_invalid_spec = st
+            .conditions
+            .iter()
+            .any(|cond| cond.type_ == "Ready" && cond.reason == "InvalidSpec");
+        if has_invalid_spec {
+            return None;
+        }
+        if self.cluster.inner.now_secs < deadline && self.controller.timer_pending == Some(deadline)
+        {
+            Some(deadline)
+        } else {
+            None
+        }
+    }
+
     fn enabled(&self) -> Vec<Step> {
         let mut steps = Vec::new();
 
@@ -1073,6 +2121,18 @@ impl Sim {
 
         let watch_or_reconcile_ready =
             !self.cluster.inner.watch_queue.is_empty() || self.controller.queued;
+        let is_idle_settled = !watch_or_reconcile_ready
+            && !has_settling_sandbox
+            && !has_draining_pods
+            && !has_rollout_pending
+            && !has_sibling_fence;
+        if is_idle_settled
+            && self.schedule_ticks_remaining > 0
+            && self.settled_next_assay_deadline().is_some()
+        {
+            steps.push(Step::TriggerScheduledAssay);
+        }
+
         let timer_allowed = !watch_or_reconcile_ready
             && self.controller.timer_pending.is_some()
             && !has_sibling_fence
@@ -1097,7 +2157,12 @@ impl Sim {
         c
     }
 
-    fn apply(&mut self, step: &Step) {
+    fn apply_inner(
+        &mut self,
+        step: &Step,
+        observer: Option<&mut ObservedFlags>,
+    ) -> Result<StepOutcome, Inconclusive> {
+        let mut outcome = StepOutcome::no_op();
         match step {
             Step::User(action) => {
                 self.user_budget -= 1;
@@ -1222,6 +2287,16 @@ impl Sim {
                 }
                 self.controller.queued = true;
             }
+            Step::TriggerScheduledAssay => {
+                if let Some(deadline) = self.settled_next_assay_deadline()
+                    && self.schedule_ticks_remaining > 0
+                {
+                    self.schedule_ticks_remaining -= 1;
+                    self.cluster.inner.now_secs = deadline;
+                    self.controller.timer_pending = None;
+                    self.controller.queued = true;
+                }
+            }
             Step::WatchCupel => {
                 if let Some(delta) = self.cluster.inner.watch_queue.pop_front() {
                     match delta {
@@ -1253,6 +2328,9 @@ impl Sim {
                             (st.phase, reason)
                         })
                 };
+                let before_cupels = self.cluster.inner.cupels.clone();
+                let before_workloads = self.cluster.inner.workloads.clone();
+                let before_objects = self.cluster.inner.objects.clone();
                 self.controller.queued = false;
                 self.controller.timer_pending = None;
                 self.controller.error_retry_pending = false;
@@ -1271,6 +2349,20 @@ impl Sim {
                         if self.controller.last_wait_advance_sig != after_sig {
                             self.controller.last_wait_advance_sig = None;
                         }
+                        // Mutant: simulate a controller that ignores its own status-only
+                        // watch event while rewriting `assayRunCounter` on every settled
+                        // timer requeue (constant observable, non-quiet resting SCC).
+                        if self.cluster.mutant == MutantMode::RewriteStatusAtRest
+                            && self.settled_next_assay_deadline().is_some()
+                            && let Some(cupel) = self
+                                .cluster
+                                .inner
+                                .cupels
+                                .get_mut(&(TEST_NS.into(), TEST_CUPEL.into()))
+                            && let Some(st) = cupel.status.as_mut()
+                        {
+                            st.assay_run_counter = st.assay_run_counter.saturating_add(1);
+                        }
                     }
                     Err(_) => {
                         self.controller.timer_pending =
@@ -1278,6 +2370,12 @@ impl Sim {
                         self.controller.error_retry_pending = true;
                         self.controller.last_wait_advance_sig = None;
                     }
+                }
+                let mutated = self.cluster.inner.cupels != before_cupels
+                    || self.cluster.inner.workloads != before_workloads
+                    || self.cluster.inner.objects != before_objects;
+                if mutated {
+                    outcome = StepOutcome::mutated();
                 }
             }
             Step::SandboxAdvance => {
@@ -1421,12 +2519,22 @@ impl Sim {
                         c.status.as_ref().and_then(|s| s.next_assay_at_secs)
                     {
                         if due_hint == Some(next_deadline) {
-                            if self.schedule_ticks_remaining > 0 {
-                                self.schedule_ticks_remaining -= 1;
-                                if next_deadline > self.cluster.inner.now_secs {
-                                    self.cluster.inner.now_secs = next_deadline;
-                                }
+                            let is_retryable = c.status.as_ref().is_some_and(|st| {
+                                Self::is_retryable_scrub_abandoned(
+                                    st,
+                                    &c.spec,
+                                    c.metadata.generation.unwrap_or(1),
+                                )
+                            });
+                            if is_retryable && next_deadline > self.cluster.inner.now_secs {
+                                // Bounded transient retry backoff after ScrubAbandoned when
+                                // remediation attempts remain under maxRemediationAttempts.
+                                self.cluster.inner.now_secs = next_deadline;
                             }
+                            // Otherwise keep `now < next_deadline` for an early pre-deadline
+                            // wake-up so `ReconcileCupel` must return `RequeueAfterSecs` with
+                            // zero writes. Scheduled deadline advances are modeled via the
+                            // budgeted `EdgeKind::User` step `Step::TriggerScheduledAssay`.
                         } else if current_wait_sig.is_none()
                             || self.controller.last_wait_advance_sig != current_wait_sig
                         {
@@ -1468,6 +2576,10 @@ impl Sim {
                 self.controller.queued = true;
             }
         }
+        if let Some(obs) = observer {
+            obs.record(self);
+        }
+        Ok(outcome)
     }
 
     fn prepare_clean_start(&self) -> Sim {
@@ -1529,36 +2641,156 @@ impl Sim {
         fresh.cluster.inner.enqueue_initial_list();
         fresh
     }
+}
 
-    fn run_clean_start(mut fresh: Sim) -> String {
-        for _ in 0..100 {
-            let before = fresh.observable();
-            let mut timers_left = 2usize;
-            while let Some(step) = fresh
-                .enabled()
-                .into_iter()
-                .find(|s| s.edge_kind().is_system())
-            {
-                if matches!(step, Step::TimerRequeue) {
-                    if timers_left == 0 {
-                        break;
-                    }
-                    timers_left -= 1;
+#[derive(Clone, Debug, Default)]
+struct ObservedFlags {
+    ready_reasons: BTreeSet<String>,
+    snapshot_invalidated: bool,
+    ran_second_assay: bool,
+    saw_shadow_timed_out: bool,
+    saw_pending_bounce: bool,
+    healed_keys_when_converged: BTreeSet<ObjectKey>,
+    circuit_broken_replicas: BTreeSet<i32>,
+}
+
+impl ObservedFlags {
+    fn has_ready_reason(&self, reason: &str) -> bool {
+        self.ready_reasons.contains(reason)
+    }
+
+    fn record(&mut self, sim: &Sim) {
+        if let Some(cupel) = sim
+            .cluster
+            .inner
+            .cupels
+            .get(&(TEST_NS.into(), TEST_CUPEL.into()))
+            && let Some(st) = cupel.status.as_ref()
+        {
+            for cond in &st.conditions {
+                if cond.type_ == "Ready" {
+                    self.ready_reasons.insert(cond.reason.clone());
                 }
-                fresh.apply(&step);
+                if cond.type_ == "SnapshotChanged" && cond.reason == "SnapshotInvalidated" {
+                    self.snapshot_invalidated = true;
+                }
             }
-            let only_timers = fresh
-                .enabled()
-                .iter()
-                .all(|s| matches!(s, Step::TimerRequeue));
-            if only_timers && fresh.observable() == before {
-                return fresh.observable();
+            if st.phase == CupelPhase::Converged && st.assay_run_counter >= 2 {
+                self.ran_second_assay = true;
+            }
+            if st
+                .last_assay
+                .as_ref()
+                .is_some_and(|a| a.verdict == cupeler_types::AssayVerdict::ShadowTimedOut)
+            {
+                self.saw_shadow_timed_out = true;
+            }
+            if st.pending_bounce.is_some() {
+                self.saw_pending_bounce = true;
+            }
+            if st.phase == CupelPhase::Converged {
+                for key in sim.cluster.inner.objects.objects.keys() {
+                    self.healed_keys_when_converged.insert(key.clone());
+                }
+            }
+            if st.phase == CupelPhase::CircuitBroken
+                && let Some(w) = sim
+                    .cluster
+                    .inner
+                    .workloads
+                    .get(&(TEST_NS.into(), TEST_TARGET.into()))
+            {
+                self.circuit_broken_replicas.insert(w.replicas);
             }
         }
-        panic!(
-            "fresh cupeler oracle did not come to rest:\n{}",
-            fresh.observable()
-        );
+    }
+}
+
+impl EsrModel for Sim {
+    type Context = ();
+    type Step = Step;
+    type StateKey = SimStateKey;
+    type Observable = String;
+
+    fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+        self.state_key_impl()
+    }
+
+    fn observable(&self) -> Self::Observable {
+        self.observable()
+    }
+
+    fn enabled(&self) -> Vec<Self::Step> {
+        self.enabled()
+    }
+
+    fn edge_kind(step: &Self::Step) -> EdgeKind {
+        step.edge_kind()
+    }
+
+    fn apply(
+        &mut self,
+        _ctx: &mut Self::Context,
+        step: &Self::Step,
+    ) -> Result<StepOutcome, Inconclusive> {
+        self.apply_inner(step, None)
+    }
+
+    fn prepare_clean_start(&self) -> Self {
+        self.prepare_clean_start()
+    }
+
+    fn check_resting_invariant(&self) -> Option<String> {
+        self.check_resting_invariant()
+    }
+}
+
+#[derive(Clone)]
+struct ObservedSim {
+    sim: Sim,
+    in_oracle: bool,
+}
+
+impl EsrModel for ObservedSim {
+    type Context = ObservedFlags;
+    type Step = Step;
+    type StateKey = SimStateKey;
+    type Observable = String;
+
+    fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+        self.sim.state_key_impl()
+    }
+
+    fn observable(&self) -> Self::Observable {
+        self.sim.observable()
+    }
+
+    fn enabled(&self) -> Vec<Self::Step> {
+        self.sim.enabled()
+    }
+
+    fn edge_kind(step: &Self::Step) -> EdgeKind {
+        step.edge_kind()
+    }
+
+    fn apply(
+        &mut self,
+        ctx: &mut Self::Context,
+        step: &Self::Step,
+    ) -> Result<StepOutcome, Inconclusive> {
+        let obs = (!self.in_oracle).then_some(ctx);
+        self.sim.apply_inner(step, obs)
+    }
+
+    fn prepare_clean_start(&self) -> Self {
+        Self {
+            sim: self.sim.prepare_clean_start(),
+            in_oracle: true,
+        }
+    }
+
+    fn check_resting_invariant(&self) -> Option<String> {
+        self.sim.check_resting_invariant()
     }
 }
 
@@ -1690,58 +2922,49 @@ fn base_cluster_with(write_war_active: bool, initial_replicas: i32) -> ModelClus
     }
 }
 
-fn explore_with_states(initial: Sim, max_states: usize) -> (EsrReport, Vec<Sim>) {
-    let mut ids: HashMap<u128, usize> = HashMap::new();
-    let initial_digest = initial.digest();
-    let mut states = vec![initial];
-    let mut graph = TransitionGraph::new(1);
-    ids.insert(initial_digest, 0);
-
-    let mut stack = vec![0usize];
-    while let Some(id) = stack.pop() {
-        let enabled = states[id].enabled();
-        for step in enabled {
-            let mut next = states[id].clone();
-            next.apply(&step);
-            let digest = next.digest();
-            let next_id = match ids.get(&digest) {
-                Some(&known) => known,
-                None => {
-                    let new_id = graph.add_node();
-                    assert!(
-                        new_id < max_states,
-                        "INCONCLUSIVE: state space exceeded cap {max_states}"
-                    );
-                    ids.insert(digest, new_id);
-                    states.push(next);
-                    stack.push(new_id);
-                    new_id
-                }
-            };
-            let kind = step.edge_kind();
-            graph.add_edge(id, next_id, step, kind);
-        }
-    }
-
-    let mut oracle_cache: HashMap<u128, String> = HashMap::new();
-    let report = verify_transition_graph_with_invariant(
-        &mut graph,
-        |id| states[id].observable(),
-        |id| {
-            let fresh = states[id].prepare_clean_start();
-            let key = fresh.digest();
-            oracle_cache
-                .entry(key)
-                .or_insert_with(|| Sim::run_clean_start(fresh))
-                .clone()
+fn explore_with_flags(initial: Sim, max_states: usize) -> (EsrReport, ObservedFlags) {
+    let mut flags = ObservedFlags::default();
+    flags.record(&initial);
+    let report = explore_model_with_context(
+        ObservedSim {
+            sim: initial,
+            in_oracle: false,
         },
-        |id| states[id].check_resting_invariant(),
+        &mut flags,
+        ExploreConfig {
+            max_states,
+            ..ExploreConfig::default()
+        },
     );
-    (report, states)
+    (report, flags)
 }
 
 fn explore(initial: Sim, max_states: usize) -> EsrReport {
-    explore_with_states(initial, max_states).0
+    explore_model(
+        initial,
+        ExploreConfig {
+            max_states,
+            ..ExploreConfig::default()
+        },
+    )
+}
+
+fn assert_converges(report: &EsrReport, context: &str) {
+    assert!(
+        report.is_converged(),
+        "{context}: expected Converged, got {:?} (states={}, edges={}, resting={})",
+        report.outcome,
+        report.states,
+        report.edges,
+        report.resting_components
+    );
+}
+
+fn report_violations(report: &EsrReport) -> &[EsrViolation] {
+    match &report.outcome {
+        EsrOutcome::Violations(vs) => vs.as_slice(),
+        other => panic!("expected EsrOutcome::Violations, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1852,11 +3075,7 @@ fn esr_clean_target_converges() {
         },
         15_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations");
     assert!(report.resting_components >= 1);
 }
 
@@ -1932,11 +3151,7 @@ fn esr_diverged_target_fence_scrub_restart_converges() {
         },
         15_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations");
 }
 
 #[test]
@@ -1977,11 +3192,7 @@ fn esr_oscillating_target_circuit_breaks_and_cleans_up_on_delete() {
         },
         10_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations");
 }
 
 #[test]
@@ -2012,11 +3223,7 @@ fn esr_delete_cupel_mid_assay_leaves_zero_sandboxes() {
         },
         10_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations");
 }
 
 #[test]
@@ -2050,12 +3257,12 @@ fn esr_mutation_leaked_sandbox_detected() {
         10_000,
     );
     assert!(
-        report.violations.iter().any(|v| matches!(
+        report_violations(&report).iter().any(|v| matches!(
             v,
             EsrViolation::InvariantViolation { detail, .. } if detail.contains("leaked active sandboxes")
         )),
         "expected InvariantViolation naming leaked sandbox, got: {:#?}",
-        report.violations
+        report.outcome
     );
 }
 
@@ -2111,12 +3318,12 @@ fn esr_mutation_ephemeral_memory_detected() {
         10_000,
     );
     assert!(
-        report.violations.iter().any(|v| matches!(
+        report_violations(&report).iter().any(|v| matches!(
             v,
             EsrViolation::InvariantViolation { detail, .. } if detail.contains("left fenced/paused or wrong replica count")
         )),
         "expected InvariantViolation naming stuck fenced workload, got: {:#?}",
-        report.violations
+        report.outcome
     );
 }
 
@@ -2187,10 +3394,9 @@ fn esr_generalized_port_fault_and_non_unit_replicas_converges() {
             },
             30_000,
         );
-        assert!(
-            report.violations.is_empty(),
-            "ESR violations for initial_replicas={initial_replicas}: {:#?}",
-            report.violations
+        assert_converges(
+            &report,
+            &format!("ESR violations for initial_replicas={initial_replicas}"),
         );
     }
 }
@@ -2275,11 +3481,7 @@ fn esr_persistent_spec_mismatch_terminates_and_converges() {
         },
         25_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations");
 }
 
 #[test]
@@ -2333,9 +3535,10 @@ fn esr_periodic_timer_reassay_converges() {
         }),
     ));
 
-    // Autonomous Step::TimerRequeue (with NO user clock-advance action) must
-    // reach the 300s scheduled deadline, run a second periodic assay, and converge.
-    let (report, states) = explore_with_states(
+    // Budgeted Step::TriggerScheduledAssay (EdgeKind::User) advances to the 300s
+    // scheduled deadline to run a second periodic assay, while Step::TimerRequeue
+    // verifies early pre-deadline wake-ups perform zero writes and settle quietly.
+    let (report, states) = explore_with_flags(
         Sim {
             cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -2360,22 +3563,10 @@ fn esr_periodic_timer_reassay_converges() {
         },
         15_000,
     );
+    assert_converges(&report, "ESR violations");
     assert!(
-        report.violations.is_empty(),
-        "ESR violations: {:#?}",
-        report.violations
-    );
-    let ran_second_assay = states.iter().any(|s| {
-        s.cluster
-            .inner
-            .cupels
-            .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-            .and_then(|c| c.status.as_ref())
-            .is_some_and(|st| st.phase == CupelPhase::Converged && st.assay_run_counter >= 2)
-    });
-    assert!(
-        ran_second_assay,
-        "expected autonomous TimerRequeue to reach scheduled deadline and complete a 2nd assay without user clock advance"
+        states.ran_second_assay,
+        "expected budgeted TriggerScheduledAssay to reach scheduled deadline and complete a 2nd assay"
     );
 }
 
@@ -2453,11 +3644,7 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
             },
             20_000,
         );
-        assert!(
-            report.violations.is_empty(),
-            "ESR violations for sticky={sticky:?}: {:#?}",
-            report.violations
-        );
+        assert_converges(&report, &format!("ESR violations for sticky={sticky:?}"));
     }
 
     // Part B: Write-war CircuitBroken + InvalidSpec + Retarget + Delete on 3-replica target.
@@ -2500,10 +3687,9 @@ fn esr_sticky_scrub_faults_invalid_spec_and_retarget_never_strand_workload() {
         },
         35_000,
     );
-    assert!(
-        war_report.violations.is_empty(),
-        "ESR violations for circuit-broken retarget/invalid: {:#?}",
-        war_report.violations
+    assert_converges(
+        &war_report,
+        "ESR violations for circuit-broken retarget/invalid",
     );
 }
 
@@ -2572,11 +3758,7 @@ fn esr_mode_switch_during_fence_drain_cancels_scrub_and_converges() {
         },
         20_000,
     );
-    assert!(
-        report.violations.is_empty(),
-        "ESR violations during mid-drain mode switch: {:#?}",
-        report.violations
-    );
+    assert_converges(&report, "ESR violations during mid-drain mode switch");
 }
 
 #[test]
@@ -2595,7 +3777,7 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
             "metadata": {"name": "gw", "namespace": "infra", "uid": "gw-uid-1", "generation": 1}
         }),
     ));
-    let (to_report, to_states) = explore_with_states(
+    let (to_report, to_states) = explore_with_flags(
         Sim {
             cluster: timeout_cluster,
             sandboxes: ModelSandboxBackend::new(true),
@@ -2620,21 +3802,9 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
         },
         10_000,
     );
+    assert_converges(&to_report, "ESR violations for ShadowTimedOut");
     assert!(
-        to_report.violations.is_empty(),
-        "ESR violations for ShadowTimedOut: {:#?}",
-        to_report.violations
-    );
-    assert!(
-        to_states.iter().any(|s| {
-            s.cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .and_then(|st| st.last_assay.as_ref())
-                .is_some_and(|a| a.verdict == cupeler_types::AssayVerdict::ShadowTimedOut)
-        }),
+        to_states.saw_shadow_timed_out,
         "expected ESR exploration to reach ShadowTimedOut"
     );
 
@@ -2669,7 +3839,7 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
             "spec": {"type": "ClusterIP"}
         }),
     ));
-    let (drain_report, drain_states) = explore_with_states(
+    let (drain_report, drain_states) = explore_with_flags(
         Sim {
             cluster: drain_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -2694,24 +3864,12 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
         },
         15_000,
     );
-    assert!(
-        drain_report.violations.is_empty(),
-        "ESR violations for MAX_FENCE_DRAIN_WAIT_SECS timeout: {:#?}",
-        drain_report.violations
+    assert_converges(
+        &drain_report,
+        "ESR violations for MAX_FENCE_DRAIN_WAIT_SECS timeout",
     );
     assert!(
-        drain_states.iter().any(|s| {
-            s.cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|st| {
-                    st.conditions
-                        .iter()
-                        .any(|c| c.type_ == "Ready" && c.reason == "ScrubAbandoned")
-                })
-        }),
+        drain_states.has_ready_reason("ScrubAbandoned"),
         "expected ESR exploration to reach ScrubAbandoned on drain timeout"
     );
 
@@ -2803,7 +3961,7 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
         }
         ShadowPollStatus::Quiescent(out)
     });
-    let (refine_report, refine_states) = explore_with_states(
+    let (refine_report, refine_states) = explore_with_flags(
         Sim {
             cluster: refine_cluster,
             sandboxes: refine_sb,
@@ -2828,24 +3986,9 @@ fn esr_shadow_timeout_drain_timeout_and_manager_refinement_converge() {
         },
         25_000,
     );
+    assert_converges(&refine_report, "ESR violations for RefiningFieldManagers");
     assert!(
-        refine_report.violations.is_empty(),
-        "ESR violations for RefiningFieldManagers: {:#?}",
-        refine_report.violations
-    );
-    assert!(
-        refine_states.iter().any(|s| {
-            s.cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|st| {
-                    st.conditions
-                        .iter()
-                        .any(|c| c.type_ == "Ready" && c.reason == "RefiningFieldManagers")
-                })
-        }),
+        refine_states.has_ready_reason("RefiningFieldManagers"),
         "expected ESR exploration to traverse RefiningFieldManagers"
     );
 }
@@ -2901,7 +4044,7 @@ fn esr_missed_event_bounce_with_faults_converges() {
         ),
     ));
 
-    let (report, states) = explore_with_states(
+    let (report, states) = explore_with_flags(
         Sim {
             cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -2930,49 +4073,19 @@ fn esr_missed_event_bounce_with_faults_converges() {
         },
         30_000,
     );
+    assert_converges(&report, "ESR violations for BounceTargetPods with faults");
     assert!(
-        report.violations.is_empty(),
-        "ESR violations for BounceTargetPods with faults: {:#?}",
-        report.violations
-    );
-    assert!(
-        states.iter().any(|s| {
-            s.cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|st| st.pending_bounce.is_some())
-        }),
+        states.saw_pending_bounce,
         "expected ESR exploration to traverse write-ahead pendingBounce"
     );
     assert!(
-        states.iter().any(|s| {
-            s.cluster.inner.objects.get(&svc_key).is_some()
-                && s.cluster
-                    .inner
-                    .cupels
-                    .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                    .and_then(|c| c.status.as_ref())
-                    .is_some_and(|st| st.phase == CupelPhase::Converged)
-        }),
+        states.healed_keys_when_converged.contains(&svc_key),
         "expected BounceTargetPods remediation to heal missing child and converge"
     );
 }
 
-fn states_have_ready_reason(states: &[Sim], reason: &str) -> bool {
-    states.iter().any(|s| {
-        s.cluster
-            .inner
-            .cupels
-            .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-            .and_then(|c| c.status.as_ref())
-            .is_some_and(|st| {
-                st.conditions
-                    .iter()
-                    .any(|c| c.type_ == "Ready" && c.reason == reason)
-            })
-    })
+fn states_have_ready_reason(flags: &ObservedFlags, reason: &str) -> bool {
+    flags.has_ready_reason(reason)
 }
 
 fn insert_clean_gw_world(cluster: &mut ModelClusterPort) {
@@ -3084,7 +4197,7 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
             "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
         }),
     ));
-    let (a_report, a_states) = explore_with_states(
+    let (a_report, a_states) = explore_with_flags(
         Sim {
             cluster: war_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3115,11 +4228,7 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
         },
         20_000,
     );
-    assert!(
-        a_report.violations.is_empty(),
-        "ESR violations for write-war audit/rearm: {:#?}",
-        a_report.violations
-    );
+    assert_converges(&a_report, "ESR violations for write-war audit/rearm");
     assert!(
         states_have_ready_reason(&a_states, "Oscillating"),
         "expected Audit write war to traverse Oscillating"
@@ -3139,7 +4248,7 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
             "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
         }),
     ));
-    let (b_report, b_states) = explore_with_states(
+    let (b_report, b_states) = explore_with_flags(
         Sim {
             cluster: pause_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3168,28 +4277,9 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
         },
         15_000,
     );
+    assert_converges(&b_report, "ESR violations for pause-only breaker");
     assert!(
-        b_report.violations.is_empty(),
-        "ESR violations for pause-only breaker: {:#?}",
-        b_report.violations
-    );
-    assert!(
-        b_states.iter().any(|s| {
-            let broken = s
-                .cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|st| st.phase == CupelPhase::CircuitBroken);
-            let replicas = s
-                .cluster
-                .inner
-                .workloads
-                .get(&(TEST_NS.into(), TEST_TARGET.into()))
-                .map(|w| w.replicas);
-            broken && replicas == Some(3)
-        }),
+        b_states.circuit_broken_replicas.contains(&3),
         "expected pause-only CircuitBroken to retain 3 replicas"
     );
 
@@ -3204,7 +4294,7 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
             "metadata": {"name": "r", "namespace": "apps", "uid": "r-uid-1", "generation": 1}
         }),
     ));
-    let (c_report, c_states) = explore_with_states(
+    let (c_report, c_states) = explore_with_flags(
         Sim {
             cluster: hot_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3233,11 +4323,7 @@ fn esr_oscillation_audit_rearm_pause_only_and_hot_loop_converge() {
         },
         15_000,
     );
-    assert!(
-        c_report.violations.is_empty(),
-        "ESR violations for SingleControllerHotLoop: {:#?}",
-        c_report.violations
-    );
+    assert_converges(&c_report, "ESR violations for SingleControllerHotLoop");
     assert!(
         states_have_ready_reason(&c_states, "SingleControllerHotLoop"),
         "expected SingleControllerHotLoop exploration"
@@ -3251,7 +4337,7 @@ fn esr_interrupted_abort_on_drain_timeout_and_scrub_fault_converges() {
     let mut abort_cluster = base_cluster_with(false, 3);
     abort_cluster.drain_on_fence = true;
     insert_diverged_orphan_world(&mut abort_cluster, 1);
-    let (a_report, a_states) = explore_with_states(
+    let (a_report, a_states) = explore_with_flags(
         Sim {
             cluster: abort_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3276,10 +4362,9 @@ fn esr_interrupted_abort_on_drain_timeout_and_scrub_fault_converges() {
         },
         25_000,
     );
-    assert!(
-        a_report.violations.is_empty(),
-        "ESR violations for interrupted drain-timeout abort: {:#?}",
-        a_report.violations
+    assert_converges(
+        &a_report,
+        "ESR violations for interrupted drain-timeout abort",
     );
     assert!(
         states_have_ready_reason(&a_states, "AbortingScrub"),
@@ -3294,7 +4379,7 @@ fn esr_interrupted_abort_on_drain_timeout_and_scrub_fault_converges() {
     let mut bump_cluster = base_cluster_with(false, 3);
     bump_cluster.drain_on_fence = true;
     insert_diverged_orphan_world(&mut bump_cluster, 1);
-    let (b_report, b_states) = explore_with_states(
+    let (b_report, b_states) = explore_with_flags(
         Sim {
             cluster: bump_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3319,10 +4404,9 @@ fn esr_interrupted_abort_on_drain_timeout_and_scrub_fault_converges() {
         },
         20_000,
     );
-    assert!(
-        b_report.violations.is_empty(),
-        "ESR violations for external target bump during drain: {:#?}",
-        b_report.violations
+    assert_converges(
+        &b_report,
+        "ESR violations for external target bump during drain",
     );
     assert!(
         states_have_ready_reason(&b_states, "ScrubAbandoned"),
@@ -3335,7 +4419,7 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
     // Part A: Transient mid-shadow prod Gateway edit triggers SnapshotChanged invalidation and converges.
     let mut inv_cluster = base_cluster(false);
     insert_clean_gw_world(&mut inv_cluster);
-    let (a_report, a_states) = explore_with_states(
+    let (a_report, a_states) = explore_with_flags(
         Sim {
             cluster: inv_cluster,
             sandboxes: ModelSandboxBackend::new(true),
@@ -3364,24 +4448,9 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
         },
         20_000,
     );
+    assert_converges(&a_report, "ESR violations for mid-shadow invalidation");
     assert!(
-        a_report.violations.is_empty(),
-        "ESR violations for mid-shadow invalidation: {:#?}",
-        a_report.violations
-    );
-    assert!(
-        a_states.iter().any(|s| {
-            s.cluster
-                .inner
-                .cupels
-                .get(&(TEST_NS.into(), TEST_CUPEL.into()))
-                .and_then(|c| c.status.as_ref())
-                .is_some_and(|st| {
-                    st.conditions
-                        .iter()
-                        .any(|c| c.type_ == "SnapshotChanged" && c.reason == "SnapshotInvalidated")
-                })
-        }),
+        a_states.snapshot_invalidated,
         "expected mid-shadow prod mutation to traverse SnapshotChanged/SnapshotInvalidated"
     );
 
@@ -3394,7 +4463,7 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
         .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
         .expect("target")
         .rollout_pending = true;
-    let (b1_report, b1_states) = explore_with_states(
+    let (b1_report, b1_states) = explore_with_flags(
         Sim {
             cluster: rollout_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3419,11 +4488,7 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
         },
         15_000,
     );
-    assert!(
-        b1_report.violations.is_empty(),
-        "ESR violations for transient target rollout: {:#?}",
-        b1_report.violations
-    );
+    assert_converges(&b1_report, "ESR violations for transient target rollout");
     assert!(
         states_have_ready_reason(&b1_states, "WaitingTargetRollout"),
         "expected transient rollout to traverse WaitingTargetRollout"
@@ -3438,7 +4503,7 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
         .get_mut(&(TEST_NS.into(), TEST_TARGET.into()))
         .expect("target")
         .rollout_pending = true;
-    let (b2_report, b2_states) = explore_with_states(
+    let (b2_report, b2_states) = explore_with_flags(
         Sim {
             cluster: stall_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3463,11 +4528,7 @@ fn esr_mid_shadow_invalidation_and_target_rollout_converge() {
         },
         15_000,
     );
-    assert!(
-        b2_report.violations.is_empty(),
-        "ESR violations for sticky rollout stall: {:#?}",
-        b2_report.violations
-    );
+    assert_converges(&b2_report, "ESR violations for sticky rollout stall");
     assert!(
         states_have_ready_reason(&b2_states, "TargetUnavailable"),
         "expected sticky rollout stall to reach TargetUnavailable"
@@ -3482,7 +4543,7 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
     let fail_sb = ModelSandboxBackend::with_simulator(true, |_| ShadowPollStatus::Failed {
         reason: "apiserver crashed".into(),
     });
-    let (a_report, a_states) = explore_with_states(
+    let (a_report, a_states) = explore_with_flags(
         Sim {
             cluster: fail_cluster,
             sandboxes: fail_sb,
@@ -3507,11 +4568,7 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
         },
         10_000,
     );
-    assert!(
-        a_report.violations.is_empty(),
-        "ESR violations for SandboxFailed: {:#?}",
-        a_report.violations
-    );
+    assert_converges(&a_report, "ESR violations for SandboxFailed");
     assert!(
         states_have_ready_reason(&a_states, "SandboxFailed"),
         "expected failed shadow sandbox to record SandboxFailed"
@@ -3520,7 +4577,7 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
     // Part B1: MaxScrubOpsExceeded prevents fencing when orphan count exceeds max_scrub_ops.
     let mut cap_cluster = base_cluster_with(false, 3);
     insert_diverged_orphan_world(&mut cap_cluster, 2);
-    let (b1_report, b1_states) = explore_with_states(
+    let (b1_report, b1_states) = explore_with_flags(
         Sim {
             cluster: cap_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3545,11 +4602,7 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
         },
         15_000,
     );
-    assert!(
-        b1_report.violations.is_empty(),
-        "ESR violations for MaxScrubOpsExceeded: {:#?}",
-        b1_report.violations
-    );
+    assert_converges(&b1_report, "ESR violations for MaxScrubOpsExceeded");
     assert!(
         states_have_ready_reason(&b1_states, "MaxScrubOpsExceeded"),
         "expected MaxScrubOpsExceeded pre-fence guard"
@@ -3570,7 +4623,7 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
             rule.verbs.retain(|v| v != "delete");
         }
     }
-    let (b2_report, b2_states) = explore_with_states(
+    let (b2_report, b2_states) = explore_with_flags(
         Sim {
             cluster: rbac_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3595,10 +4648,9 @@ fn esr_sandbox_failure_and_prefence_guards_converge() {
         },
         15_000,
     );
-    assert!(
-        b2_report.violations.is_empty(),
-        "ESR violations for ScrubUnauthorizedByTargetRbac: {:#?}",
-        b2_report.violations
+    assert_converges(
+        &b2_report,
+        "ESR violations for ScrubUnauthorizedByTargetRbac",
     );
     assert!(
         states_have_ready_reason(&b2_states, "ScrubUnauthorizedByTargetRbac"),
@@ -3653,7 +4705,7 @@ fn esr_sibling_target_control_exclusion_converges() {
             }),
         ),
     ));
-    let (a_report, a_states) = explore_with_states(
+    let (a_report, a_states) = explore_with_flags(
         Sim {
             cluster: sib_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3678,11 +4730,7 @@ fn esr_sibling_target_control_exclusion_converges() {
         },
         25_000,
     );
-    assert!(
-        a_report.violations.is_empty(),
-        "ESR violations for sibling fence exclusion: {:#?}",
-        a_report.violations
-    );
+    assert_converges(&a_report, "ESR violations for sibling fence exclusion");
     assert!(
         states_have_ready_reason(&a_states, "WaitingSiblingFenceRelease")
             || states_have_ready_reason(&a_states, "WaitingSiblingTargetControl"),
@@ -3705,7 +4753,7 @@ fn esr_sibling_target_control_exclusion_converges() {
         w.annotations
             .insert(CIRCUIT_BROKEN_GEN_ANNOTATION.into(), "1".into());
     }
-    let (b_report, b_states) = explore_with_states(
+    let (b_report, b_states) = explore_with_flags(
         Sim {
             cluster: sticky_cluster,
             sandboxes: ModelSandboxBackend::default(),
@@ -3734,13 +4782,49 @@ fn esr_sibling_target_control_exclusion_converges() {
         },
         15_000,
     );
-    assert!(
-        b_report.violations.is_empty(),
-        "ESR violations for sticky sibling breaker: {:#?}",
-        b_report.violations
-    );
+    assert_converges(&b_report, "ESR violations for sticky sibling breaker");
     assert!(
         states_have_ready_reason(&b_states, "CircuitBroken"),
         "expected non-owning Cupel to report CircuitBroken on sibling breaker"
+    );
+}
+
+#[test]
+fn esr_mutation_steady_state_write_loop_detected() {
+    let mut cluster = base_cluster(false);
+    insert_clean_gw_world(&mut cluster);
+    cluster.mutant = MutantMode::RewriteStatusAtRest;
+
+    let report = explore(
+        Sim {
+            cluster,
+            sandboxes: ModelSandboxBackend::default(),
+            controller: ControllerState::default(),
+            allowed_actions: vec![UserAction::CreateAudit],
+            initial_replicas: 1,
+            allow_scale_to_zero_circuit_break: true,
+            max_scrub_ops: 10,
+            max_remediation_attempts: 1,
+            user_budget: 1,
+            restart_budget: 0,
+            fault_budget: 0,
+            target_bump_budget: 0,
+            sibling_budget: 0,
+            schedule_ticks_remaining: 0,
+            shadow_poll_budget: 0,
+            drain_poll_budget: 0,
+            sticky_shadow_timeout: false,
+            sticky_drain_stall: false,
+            sticky_rollout_stall: false,
+            sticky_sibling_breaker: false,
+        },
+        10_000,
+    );
+    assert!(
+        report_violations(&report)
+            .iter()
+            .any(|v| matches!(v, EsrViolation::WriteLoop { .. })),
+        "expected EsrViolation::WriteLoop for steady-state status rewrite mutant, got: {:?}",
+        report.outcome
     );
 }
