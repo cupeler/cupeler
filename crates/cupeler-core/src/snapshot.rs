@@ -490,6 +490,7 @@ impl ClusterSnapshot {
     /// status) produces a distinct 32-character hex digest.
     #[must_use]
     pub fn digest(&self) -> String {
+        use crate::hash::DeterministicHasherExt;
         let mut hasher = crate::hash::DeterministicHasher::new();
         hasher.write_usize(self.objects.len());
         for (key, obj) in &self.objects {

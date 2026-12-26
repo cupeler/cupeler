@@ -12,6 +12,7 @@ description = "Core discovery, quiescence, sanitization, diffing, and remediatio
 workspace = true
 
 [dependencies]
+cupeler-esr.workspace = true
 cupeler-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
