@@ -15,9 +15,8 @@ use std::hash::Hash;
 use crate::checker::Inconclusive;
 use crate::graph::{EdgeKind, StepOutcome};
 
-/// A cloneable state-machine model checked by [`crate::explore_model`],
-/// [`crate::explore_model_with_context`], or
-/// [`crate::explore_model_with_sleep_set`].
+/// A cloneable state-machine model checked by [`crate::explore_model`] or
+/// [`crate::explore_model_with_context`].
 ///
 /// Implementations separate cloneable state (`Self`) from any reusable,
 /// non-[`Clone`] execution harness ([`Self::Context`]) so shared handles or
@@ -92,7 +91,7 @@ pub trait ReplayWorld: Sync {
     type Effect: Clone + Debug + PartialEq + Send;
 
     /// Canonical observable value compared for Stability and Convergence.
-    type Observable: Eq + Debug + Display;
+    type Observable: Eq + Debug + Display + Send;
 
     /// Human-readable name of this replay world.
     fn name(&self) -> &'static str;

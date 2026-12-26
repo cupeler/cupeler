@@ -377,20 +377,33 @@ fn find_non_timer_cycle<E>(
     None
 }
 
-/// Checks Termination, POR stub exclusion, Quietness (via
-/// `is_disallowed_write`), Stability, resting invariants, and Clean-Start
-/// Convergence across every reachable SCC of `graph`.
-pub fn verify_check_graph_with_hooks<E, O, R, I, W>(
+pub(crate) fn format_observable_pair<Obs: fmt::Display + fmt::Debug>(
+    actual: &Obs,
+    expected: &Obs,
+) -> (String, String) {
+    let actual_disp = actual.to_string();
+    let expected_disp = expected.to_string();
+    if actual_disp == expected_disp {
+        (format!("{actual:?}"), format!("{expected:?}"))
+    } else {
+        (actual_disp, expected_disp)
+    }
+}
+
+/// Core graph verifier comparing observables through caller-supplied equality
+/// and oracle hooks so explorers can store non-`Clone` typed `Observable`
+/// values without stringifying them first.
+pub(crate) fn verify_check_graph_core<E, W, S, C, I>(
     graph: &CheckGraph<E>,
     is_disallowed_write: W,
-    observable_of: O,
-    mut oracle_for_resting: R,
+    observables_equal: S,
+    mut check_oracle: C,
     resting_invariant: I,
 ) -> EsrReport
 where
     W: Fn(&E) -> bool,
-    O: Fn(usize) -> String,
-    R: FnMut(usize) -> Result<String, InconclusiveReason>,
+    S: Fn(usize, usize) -> bool,
+    C: FnMut(usize, usize) -> Result<Option<(String, String)>, InconclusiveReason>,
     I: Fn(usize) -> Option<String>,
 {
     let n = graph.nodes.len();
@@ -477,10 +490,9 @@ where
         }
 
         // Stability: all states in the closed resting SCC share one observable.
-        let actual = observable_of(first);
         if ordered_members
             .iter()
-            .any(|&m| m != first && observable_of(m) != actual)
+            .any(|&m| m != first && !observables_equal(first, m))
         {
             violations.push(EsrViolation::UnstableRestingPlace {
                 trace: owned_labels(graph, &sp.path_to(first)),
@@ -503,9 +515,26 @@ where
 
         // Clean-start convergence: check every member in (distance, node_id) order.
         for m in ordered_members {
-            let expected = match oracle_for_resting(m) {
-                Ok(obs) => obs,
+            match check_oracle(first, m) {
+                Ok(None) => {}
+                Ok(Some((actual, expected))) => {
+                    violations.push(EsrViolation::OracleDivergence {
+                        trace: owned_labels(graph, &sp.path_to(m)),
+                        actual,
+                        expected,
+                    });
+                    break;
+                }
                 Err(reason) => {
+                    if !violations.is_empty() {
+                        sort_violations(&mut violations);
+                        return EsrReport {
+                            states: n,
+                            edges: edge_count,
+                            resting_components,
+                            outcome: EsrOutcome::Violations(violations),
+                        };
+                    }
                     return EsrReport {
                         states: n,
                         edges: edge_count,
@@ -517,14 +546,6 @@ where
                         },
                     };
                 }
-            };
-            if actual != expected {
-                violations.push(EsrViolation::OracleDivergence {
-                    trace: owned_labels(graph, &sp.path_to(m)),
-                    actual,
-                    expected,
-                });
-                break;
             }
         }
     }
@@ -532,12 +553,7 @@ where
     let outcome = if violations.is_empty() {
         EsrOutcome::Converged
     } else {
-        violations.sort_by(|a, b| {
-            a.trace()
-                .len()
-                .cmp(&b.trace().len())
-                .then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
-        });
+        sort_violations(&mut violations);
         EsrOutcome::Violations(violations)
     };
 
@@ -549,17 +565,65 @@ where
     }
 }
 
+pub(crate) fn sort_violations(violations: &mut [EsrViolation]) {
+    violations.sort_by(|a, b| {
+        a.trace()
+            .len()
+            .cmp(&b.trace().len())
+            .then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
+    });
+}
+
+/// Checks Termination, POR stub exclusion, Quietness (via
+/// `is_disallowed_write`), Stability, resting invariants, and Clean-Start
+/// Convergence across every reachable SCC of `graph`.
+///
+/// Observables are compared with [`Eq`]; [`fmt::Display`] (falling back to
+/// [`fmt::Debug`] when `Display` strings collide) is used strictly for
+/// diagnostic formatting.
+pub fn verify_check_graph_with_hooks<E, Obs, O, R, I, W>(
+    graph: &CheckGraph<E>,
+    is_disallowed_write: W,
+    observable_of: O,
+    mut oracle_for_resting: R,
+    resting_invariant: I,
+) -> EsrReport
+where
+    W: Fn(&E) -> bool,
+    Obs: Eq + fmt::Display + fmt::Debug,
+    O: Fn(usize) -> Obs,
+    R: FnMut(usize) -> Result<Obs, InconclusiveReason>,
+    I: Fn(usize) -> Option<String>,
+{
+    verify_check_graph_core(
+        graph,
+        is_disallowed_write,
+        |a, b| observable_of(a) == observable_of(b),
+        |first, m| {
+            let actual = observable_of(first);
+            let expected = oracle_for_resting(m)?;
+            if actual == expected {
+                Ok(None)
+            } else {
+                Ok(Some(format_observable_pair(&actual, &expected)))
+            }
+        },
+        resting_invariant,
+    )
+}
+
 /// Checks a [`CheckGraph<StepOutcome>`], treating any edge with
 /// `mutated_server && !exempt_periodic_write` as a disallowed write.
-pub fn verify_check_graph<O, R, I>(
+pub fn verify_check_graph<Obs, O, R, I>(
     graph: &CheckGraph<StepOutcome>,
     observable_of: O,
     oracle_for_resting: R,
     resting_invariant: I,
 ) -> EsrReport
 where
-    O: Fn(usize) -> String,
-    R: FnMut(usize) -> Result<String, InconclusiveReason>,
+    Obs: Eq + fmt::Display + fmt::Debug,
+    O: Fn(usize) -> Obs,
+    R: FnMut(usize) -> Result<Obs, InconclusiveReason>,
     I: Fn(usize) -> Option<String>,
 {
     verify_check_graph_with_hooks(
@@ -641,7 +705,7 @@ mod tests {
             EdgeKind::System,
             StepOutcome::mutated(),
         );
-        let report = verify_check_graph(&bad, |_| "ok".into(), |_| Ok("ok".into()), |_| None);
+        let report = verify_check_graph(&bad, |_| "ok", |_| Ok("ok"), |_| None);
         assert!(!report.is_converged());
         match &report.outcome {
             EsrOutcome::Violations(vs) => assert!(matches!(
@@ -661,7 +725,7 @@ mod tests {
             EdgeKind::System,
             StepOutcome::exempt_periodic_write(),
         );
-        let good_report = verify_check_graph(&good, |_| "ok".into(), |_| Ok("ok".into()), |_| None);
+        let good_report = verify_check_graph(&good, |_| "ok", |_| Ok("ok"), |_| None);
         good_report.assert_converges();
         assert_eq!(good_report.resting_components, 1);
     }
@@ -670,7 +734,7 @@ mod tests {
     fn excludes_sleep_blocked_closed_scc_unless_non_timer_livelock() {
         let mut stub = CheckGraph::new(1);
         stub.set_sleep_blocked(0, true);
-        let r = verify_check_graph(&stub, |_| "ok".into(), |_| Ok("ok".into()), |_| None);
+        let r = verify_check_graph(&stub, |_| "ok", |_| Ok("ok"), |_| None);
         r.assert_converges();
         assert_eq!(r.resting_components, 0);
 
@@ -678,7 +742,7 @@ mod tests {
         spin_stub.set_sleep_blocked(0, true);
         spin_stub.add_edge(0, 1, "SpinA", EdgeKind::System, StepOutcome::no_op());
         spin_stub.add_edge(1, 0, "SpinB", EdgeKind::System, StepOutcome::no_op());
-        let spin_r = verify_check_graph(&spin_stub, |_| "ok".into(), |_| Ok("ok".into()), |_| None);
+        let spin_r = verify_check_graph(&spin_stub, |_| "ok", |_| Ok("ok"), |_| None);
         assert!(matches!(
             spin_r.outcome,
             EsrOutcome::Violations(ref vs) if matches!(vs.as_slice(), [EsrViolation::Livelock { .. }])
@@ -691,7 +755,7 @@ mod tests {
         g.add_edge(0, 0, "Timer", EdgeKind::SystemTimer, StepOutcome::no_op());
         let r = verify_check_graph(
             &g,
-            |_| "ok".into(),
+            |_| "ok",
             |_| Err(InconclusiveReason::OracleStepLimitExceeded { max_steps: 4 }),
             |_| None,
         );

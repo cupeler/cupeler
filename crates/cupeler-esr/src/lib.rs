@@ -35,8 +35,8 @@ pub use checker::{
     PeriodicWriteRule, verify_check_graph, verify_check_graph_with_hooks,
 };
 pub use explore::{
-    ExploreConfig, ReductionMode, explore_model, explore_model_with_context,
-    explore_model_with_sleep_set, explore_replay_world, explore_replay_world_with_threads,
+    ExploreConfig, explore_model, explore_model_with_context, explore_replay_world,
+    explore_replay_world_with_threads,
 };
 pub use graph::{
     CheckEdge, CheckGraph, CheckNode, Components, EdgeKind, EdgeRef, ShortestPaths, StepOutcome,

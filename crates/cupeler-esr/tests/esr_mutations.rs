@@ -2,11 +2,10 @@
 //! (CIP-0001 §7 and §8).
 
 use cupeler_esr::{
-    CheckGraph, DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrViolation, ExploreConfig,
-    Inconclusive, InconclusiveReason, PeriodicWriteCheck, PeriodicWriteRule, RankTable,
-    ReductionMode, ReplayWorld, SchedulerBudgets, StepOutcome, TimestampRelation,
-    WorkqueueScheduler, explore_model, explore_model_with_sleep_set, explore_replay_world,
-    explore_replay_world_with_threads, verify_check_graph,
+    CheckGraph, DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation,
+    ExploreConfig, Inconclusive, InconclusiveReason, PeriodicWriteCheck, PeriodicWriteRule,
+    RankTable, ReplayWorld, SchedulerBudgets, StepOutcome, TimestampRelation, WorkqueueScheduler,
+    explore_model, explore_replay_world, explore_replay_world_with_threads, verify_check_graph,
 };
 
 // ---------------------------------------------------------------------------
@@ -1403,7 +1402,7 @@ enum IndStep {
 }
 
 #[test]
-fn explore_model_with_sleep_set_reduces_edges_and_converges() {
+fn jobs_resting_invariant_violation_detected_by_explore_model() {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Jobs {
         a: bool,
@@ -1445,27 +1444,25 @@ fn explore_model_with_sleep_set_reduces_edges_and_converges() {
         fn prepare_clean_start(&self) -> Self {
             self.clone()
         }
+        fn check_resting_invariant(&self) -> Option<String> {
+            (self.b && !self.a).then(|| "B without A".into())
+        }
     }
 
-    let full = explore_model(Jobs { a: false, b: false }, ExploreConfig::default());
-    full.assert_converges();
-
-    let reduced = explore_model_with_sleep_set(
-        Jobs { a: false, b: false },
-        &mut (),
-        ExploreConfig {
-            reduction: ReductionMode::SleepSet,
-            ..ExploreConfig::default()
-        },
-        |x, y| x != y,
-    );
-    reduced.assert_converges();
-    assert!(
-        reduced.edges < full.edges,
-        "sleep-set POR should prune redundant edge: reduced={}, full={}",
-        reduced.edges,
-        full.edges
-    );
+    let report = explore_model(Jobs { a: false, b: false }, ExploreConfig::default());
+    match report.outcome {
+        EsrOutcome::Violations(vs) => {
+            assert!(
+                vs.iter().any(|v| matches!(
+                    v,
+                    EsrViolation::InvariantViolation { trace, detail }
+                        if trace == &vec!["RunB".to_owned()] && detail == "B without A"
+                )),
+                "expected InvariantViolation at [\"RunB\"], got {vs:?}"
+            );
+        }
+        other => panic!("expected InvariantViolation, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1955,4 +1952,633 @@ fn readme_job_lease_example_stays_in_sync() {
         example.trim(),
         "crates/cupeler-esr/README.md rust snippet must match examples/job_lease.rs verbatim"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 12. Typed Eq observables, clean-start bisimulation, ReplayWorld merge checks,
+//     violation preservation on Inconclusive, and checker mutant-kill tests
+// ---------------------------------------------------------------------------
+
+/// Non-`Clone` observable whose `Display` intentionally collides on the second
+/// field so stringifying before comparison would falsely report `Converged`.
+#[derive(Debug, PartialEq, Eq)]
+struct Ob(u8, u8);
+
+impl std::fmt::Display for Ob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObOracleModel {
+    clean: bool,
+}
+
+impl EsrModel for ObOracleModel {
+    type Context = ();
+    type Step = &'static str;
+    type StateKey = bool;
+    type Observable = Ob;
+
+    fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+        Ok(self.clean)
+    }
+
+    fn observable(&self) -> Self::Observable {
+        if self.clean { Ob(1, 1) } else { Ob(1, 0) }
+    }
+
+    fn enabled(&self) -> Vec<Self::Step> {
+        Vec::new()
+    }
+
+    fn edge_kind(_step: &Self::Step) -> EdgeKind {
+        EdgeKind::System
+    }
+
+    fn apply(&mut self, _ctx: &mut (), _step: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+        Ok(StepOutcome::no_op())
+    }
+
+    fn prepare_clean_start(&self) -> Self {
+        Self { clean: true }
+    }
+}
+
+#[test]
+fn typed_eq_observable_detects_oracle_divergence_and_debug_formats_collision() {
+    let report = explore_model(ObOracleModel { clean: false }, ExploreConfig::default());
+    match report.outcome {
+        EsrOutcome::Violations(vs) => assert!(
+            matches!(
+                vs.as_slice(),
+                [EsrViolation::OracleDivergence { trace, actual, expected }]
+                    if trace.is_empty() && actual == "Ob(1, 0)" && expected == "Ob(1, 1)"
+            ),
+            "expected OracleDivergence with Debug-formatted Ob pair, got {vs:?}"
+        ),
+        other => panic!("expected OracleDivergence, got {other:?}"),
+    }
+}
+
+#[test]
+fn typed_eq_observable_detects_unstable_resting_place_and_graph_divergence() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ObUnstableModel(u8);
+
+    impl EsrModel for ObUnstableModel {
+        type Context = ();
+        type Step = &'static str;
+        type StateKey = u8;
+        type Observable = Ob;
+
+        fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+            Ok(self.0)
+        }
+        fn observable(&self) -> Self::Observable {
+            Ob(1, self.0)
+        }
+        fn enabled(&self) -> Vec<Self::Step> {
+            vec!["tick"]
+        }
+        fn edge_kind(_step: &Self::Step) -> EdgeKind {
+            EdgeKind::SystemTimer
+        }
+        fn apply(
+            &mut self,
+            _ctx: &mut (),
+            _step: &Self::Step,
+        ) -> Result<StepOutcome, Inconclusive> {
+            self.0 = 1 - self.0;
+            Ok(StepOutcome::no_op())
+        }
+        fn prepare_clean_start(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    let report = explore_model(ObUnstableModel(0), ExploreConfig::default());
+    assert!(matches!(
+        report.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(vs.as_slice(), [EsrViolation::UnstableRestingPlace { .. }])
+    ));
+
+    let mut graph = CheckGraph::new(1);
+    graph.add_edge(0, 0, "idle", EdgeKind::SystemTimer, StepOutcome::no_op());
+    let g_report = verify_check_graph(&graph, |_| Ob(1, 0), |_| Ok(Ob(1, 1)), |_| None);
+    match g_report.outcome {
+        EsrOutcome::Violations(vs) => assert!(
+            matches!(
+                vs.as_slice(),
+                [EsrViolation::OracleDivergence { actual, expected, .. }]
+                    if actual == "Ob(1, 0)" && expected == "Ob(1, 1)"
+            ),
+            "expected graph OracleDivergence with Ob debug format, got {vs:?}"
+        ),
+        other => panic!("expected OracleDivergence, got {other:?}"),
+    }
+}
+
+#[test]
+fn replay_world_typed_eq_observable_detects_oracle_divergence() {
+    struct ObReplayWorld;
+    impl ReplayWorld for ObReplayWorld {
+        type Harness = ();
+        type Key = ();
+        type Step = ();
+        type Effect = StepOutcome;
+        type Observable = Ob;
+
+        fn name(&self) -> &'static str {
+            "ob-replay"
+        }
+        fn max_states(&self) -> usize {
+            4
+        }
+        fn start(&self) -> Result<(), Inconclusive> {
+            Ok(())
+        }
+        fn key(_harness: &()) {}
+        fn observable(_harness: &()) -> Ob {
+            Ob(1, 0)
+        }
+        fn apply(_harness: &mut (), _step: &()) -> Result<StepOutcome, Inconclusive> {
+            Ok(StepOutcome::no_op())
+        }
+        fn enabled(&self, _prefix: &[()], _key: &()) -> Result<Vec<()>, Inconclusive> {
+            Ok(Vec::new())
+        }
+        fn edge_kind(_step: &()) -> EdgeKind {
+            EdgeKind::System
+        }
+        fn mutated_server(effect: &StepOutcome) -> bool {
+            effect.mutated_server
+        }
+        fn clean_start_observable(&self, _harness: &()) -> Option<Ob> {
+            Some(Ob(1, 1))
+        }
+    }
+
+    let report = explore_replay_world(&ObReplayWorld);
+    match report.outcome {
+        EsrOutcome::Violations(vs) => assert!(
+            matches!(
+                vs.as_slice(),
+                [EsrViolation::OracleDivergence { actual, expected, .. }]
+                    if actual == "Ob(1, 0)" && expected == "Ob(1, 1)"
+            ),
+            "expected ReplayWorld OracleDivergence, got {vs:?}"
+        ),
+        other => panic!("expected OracleDivergence, got {other:?}"),
+    }
+}
+
+#[test]
+#[should_panic(expected = "clean-start StateKey differs")]
+fn merged_key_clean_start_mismatch_panics_under_bisimulation() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct HiddenCleanStart {
+        done: bool,
+        hidden: bool,
+    }
+
+    impl EsrModel for HiddenCleanStart {
+        type Context = ();
+        type Step = CollidingStep;
+        type StateKey = bool;
+        type Observable = &'static str;
+
+        fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+            Ok(self.done)
+        }
+        fn observable(&self) -> Self::Observable {
+            "ok"
+        }
+        fn enabled(&self) -> Vec<Self::Step> {
+            if self.done {
+                Vec::new()
+            } else {
+                vec![CollidingStep::Good, CollidingStep::Bad]
+            }
+        }
+        fn edge_kind(_step: &Self::Step) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn apply(&mut self, _ctx: &mut (), step: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+            self.done = true;
+            self.hidden = matches!(step, CollidingStep::Bad);
+            Ok(StepOutcome::no_op())
+        }
+        fn prepare_clean_start(&self) -> Self {
+            Self {
+                done: self.hidden,
+                hidden: self.hidden,
+            }
+        }
+    }
+
+    let _ = explore_model(
+        HiddenCleanStart {
+            done: false,
+            hidden: false,
+        },
+        ExploreConfig {
+            check_bisimulation: true,
+            ..ExploreConfig::default()
+        },
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "observables differ")]
+fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
+    struct BadObsReplay;
+    impl ReplayWorld for BadObsReplay {
+        type Harness = (bool, bool);
+        type Key = bool;
+        type Step = CollidingStep;
+        type Effect = StepOutcome;
+        type Observable = &'static str;
+
+        fn name(&self) -> &'static str {
+            "bad-obs-replay"
+        }
+        fn max_states(&self) -> usize {
+            8
+        }
+        fn start(&self) -> Result<(bool, bool), Inconclusive> {
+            Ok((false, false))
+        }
+        fn key(h: &(bool, bool)) -> bool {
+            h.0
+        }
+        fn observable(h: &(bool, bool)) -> &'static str {
+            if h.1 { "bad" } else { "good" }
+        }
+        fn apply(h: &mut (bool, bool), step: &CollidingStep) -> Result<StepOutcome, Inconclusive> {
+            h.0 = true;
+            h.1 = matches!(step, CollidingStep::Bad);
+            Ok(StepOutcome::no_op())
+        }
+        fn enabled(
+            &self,
+            _prefix: &[CollidingStep],
+            key: &bool,
+        ) -> Result<Vec<CollidingStep>, Inconclusive> {
+            Ok(if *key {
+                Vec::new()
+            } else {
+                vec![CollidingStep::Good, CollidingStep::Bad]
+            })
+        }
+        fn edge_kind(_step: &CollidingStep) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn mutated_server(effect: &StepOutcome) -> bool {
+            effect.mutated_server
+        }
+    }
+
+    let _ = explore_replay_world(&BadObsReplay);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "resting invariant differs")]
+fn replay_world_merged_key_resting_mismatch_panics_in_debug() {
+    struct BadRestingReplay;
+    impl ReplayWorld for BadRestingReplay {
+        type Harness = (bool, bool);
+        type Key = bool;
+        type Step = CollidingStep;
+        type Effect = StepOutcome;
+        type Observable = &'static str;
+
+        fn name(&self) -> &'static str {
+            "bad-resting-replay"
+        }
+        fn max_states(&self) -> usize {
+            8
+        }
+        fn start(&self) -> Result<(bool, bool), Inconclusive> {
+            Ok((false, false))
+        }
+        fn key(h: &(bool, bool)) -> bool {
+            h.0
+        }
+        fn observable(_h: &(bool, bool)) -> &'static str {
+            "ok"
+        }
+        fn apply(h: &mut (bool, bool), step: &CollidingStep) -> Result<StepOutcome, Inconclusive> {
+            h.0 = true;
+            h.1 = matches!(step, CollidingStep::Bad);
+            Ok(StepOutcome::no_op())
+        }
+        fn enabled(
+            &self,
+            _prefix: &[CollidingStep],
+            key: &bool,
+        ) -> Result<Vec<CollidingStep>, Inconclusive> {
+            Ok(if *key {
+                Vec::new()
+            } else {
+                vec![CollidingStep::Good, CollidingStep::Bad]
+            })
+        }
+        fn edge_kind(_step: &CollidingStep) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn mutated_server(effect: &StepOutcome) -> bool {
+            effect.mutated_server
+        }
+        fn check_resting_invariant(h: &(bool, bool)) -> Option<String> {
+            h.1.then(|| "bad resting".to_owned())
+        }
+    }
+
+    let _ = explore_replay_world(&BadRestingReplay);
+}
+
+#[test]
+fn oracle_inconclusive_preserves_prior_scc_violations() {
+    let mut graph = CheckGraph::new(3);
+    graph.add_edge(0, 1, "to_a", EdgeKind::User, StepOutcome::no_op());
+    graph.add_edge(0, 2, "to_b", EdgeKind::User, StepOutcome::no_op());
+
+    let mut calls = 0usize;
+    let report = verify_check_graph(
+        &graph,
+        |_| "ok",
+        |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok("diverged")
+            } else {
+                Err(InconclusiveReason::OracleStepLimitExceeded { max_steps: 4 })
+            }
+        },
+        |_| None,
+    );
+    match report.outcome {
+        EsrOutcome::Violations(vs) => assert!(
+            matches!(
+                vs.as_slice(),
+                [EsrViolation::OracleDivergence { actual, expected, .. }]
+                    if actual == "ok" && expected == "diverged"
+            ),
+            "expected preserved OracleDivergence, got {vs:?}"
+        ),
+        other => panic!("expected preserved Violations, got {other:?}"),
+    }
+}
+
+#[test]
+fn max_states_preserves_prior_safety_violations() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct GrowWithSafety(usize);
+
+    impl EsrModel for GrowWithSafety {
+        type Context = ();
+        type Step = &'static str;
+        type StateKey = usize;
+        type Observable = &'static str;
+
+        fn state_key(&self) -> Result<usize, Inconclusive> {
+            Ok(self.0)
+        }
+        fn observable(&self) -> &'static str {
+            "ok"
+        }
+        fn enabled(&self) -> Vec<&'static str> {
+            vec!["step"]
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn apply(
+            &mut self,
+            _ctx: &mut (),
+            _step: &&'static str,
+        ) -> Result<StepOutcome, Inconclusive> {
+            self.0 += 1;
+            Ok(StepOutcome::no_op())
+        }
+        fn prepare_clean_start(&self) -> Self {
+            self.clone()
+        }
+        fn check_safety_invariant(&self) -> Option<String> {
+            (self.0 == 1).then(|| "hit safety before cap".to_owned())
+        }
+    }
+
+    let model_report = explore_model(
+        GrowWithSafety(0),
+        ExploreConfig {
+            max_states: 2,
+            ..ExploreConfig::default()
+        },
+    );
+    assert!(matches!(
+        model_report.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::InvariantViolation { trace, detail }]
+                    if trace == &vec!["\"step\"".to_owned()] && detail == "hit safety before cap"
+            )
+    ));
+
+    struct GrowReplay;
+    impl ReplayWorld for GrowReplay {
+        type Harness = usize;
+        type Key = usize;
+        type Step = &'static str;
+        type Effect = StepOutcome;
+        type Observable = &'static str;
+
+        fn name(&self) -> &'static str {
+            "grow-replay"
+        }
+        fn max_states(&self) -> usize {
+            2
+        }
+        fn start(&self) -> Result<usize, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &usize) -> usize {
+            *h
+        }
+        fn observable(_h: &usize) -> &'static str {
+            "ok"
+        }
+        fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+            *h += 1;
+            Ok(StepOutcome::no_op())
+        }
+        fn enabled(
+            &self,
+            _prefix: &[&'static str],
+            _key: &usize,
+        ) -> Result<Vec<&'static str>, Inconclusive> {
+            Ok(vec!["step"])
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn mutated_server(effect: &StepOutcome) -> bool {
+            effect.mutated_server
+        }
+        fn check_safety_invariant(h: &usize) -> Option<String> {
+            (*h == 1).then(|| "replay safety before cap".to_owned())
+        }
+    }
+
+    let replay_report = explore_replay_world(&GrowReplay);
+    assert!(matches!(
+        replay_report.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::InvariantViolation { trace, detail }]
+                    if trace == &vec!["\"step\"".to_owned()] && detail == "replay safety before cap"
+            )
+    ));
+}
+
+#[test]
+#[should_panic(expected = "ESR verification failed with 1 violation(s)")]
+fn assert_converges_panics_on_violations() {
+    let report = EsrReport {
+        states: 1,
+        edges: 1,
+        resting_components: 1,
+        outcome: EsrOutcome::Violations(vec![EsrViolation::InvariantViolation {
+            trace: vec!["boom".to_owned()],
+            detail: "bad".to_owned(),
+        }]),
+    };
+    report.assert_converges();
+}
+
+#[test]
+#[should_panic(expected = "empty Violations list")]
+fn assert_converges_panics_on_empty_violations() {
+    let report = EsrReport {
+        states: 1,
+        edges: 0,
+        resting_components: 0,
+        outcome: EsrOutcome::Violations(Vec::new()),
+    };
+    report.assert_converges();
+}
+
+#[test]
+#[should_panic(expected = "ESR verification INCONCLUSIVE")]
+fn assert_converges_panics_on_inconclusive() {
+    let report = EsrReport {
+        states: 2,
+        edges: 1,
+        resting_components: 0,
+        outcome: EsrOutcome::Inconclusive {
+            states: 2,
+            edges: 1,
+            reason: InconclusiveReason::MaxStatesExceeded { max_states: 2 },
+        },
+    };
+    report.assert_converges();
+}
+
+#[test]
+fn checker_reports_exact_traces_and_non_timer_cycle_edges_in_mixed_scc() {
+    // Mixed closed SCC: 0 <-> 1 via System edges and 0 <-> 2 via SystemTimer edges.
+    let mut mixed = CheckGraph::new(3);
+    mixed.add_edge(0, 1, "SysA", EdgeKind::System, StepOutcome::no_op());
+    mixed.add_edge(1, 0, "SysB", EdgeKind::System, StepOutcome::no_op());
+    mixed.add_edge(0, 2, "TimerA", EdgeKind::SystemTimer, StepOutcome::no_op());
+    mixed.add_edge(2, 0, "TimerB", EdgeKind::SystemTimer, StepOutcome::no_op());
+    let livelock = verify_check_graph(&mixed, |_| "ok", |_| Ok("ok"), |_| None);
+    match livelock.outcome {
+        EsrOutcome::Violations(vs) => assert!(
+            matches!(
+                vs.as_slice(),
+                [EsrViolation::Livelock { trace, cycle_edges, .. }]
+                    if trace.is_empty() && cycle_edges == &vec!["SysA".to_owned(), "SysB".to_owned()]
+            ),
+            "expected Livelock over [\"SysA\", \"SysB\"], got {vs:?}"
+        ),
+        other => panic!("expected Livelock, got {other:?}"),
+    }
+
+    // WriteLoop trace.
+    let mut wl = CheckGraph::new(3);
+    wl.add_edge(0, 1, "enter", EdgeKind::User, StepOutcome::no_op());
+    wl.add_edge(1, 2, "tick", EdgeKind::SystemTimer, StepOutcome::no_op());
+    wl.add_edge(2, 1, "rewrite", EdgeKind::System, StepOutcome::mutated());
+    let wl_r = verify_check_graph(&wl, |_| "ok", |_| Ok("ok"), |_| None);
+    assert!(matches!(
+        wl_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::WriteLoop { trace, write_edge, .. }]
+                    if trace == &vec!["enter".to_owned(), "tick".to_owned()] && write_edge == "rewrite"
+            )
+    ));
+
+    // UnstableRestingPlace trace.
+    let mut unstable = CheckGraph::new(3);
+    unstable.add_edge(0, 1, "enter", EdgeKind::User, StepOutcome::no_op());
+    unstable.add_edge(1, 2, "tick", EdgeKind::SystemTimer, StepOutcome::no_op());
+    unstable.add_edge(2, 1, "back", EdgeKind::SystemTimer, StepOutcome::no_op());
+    let unstable_r = verify_check_graph(
+        &unstable,
+        |id| if id == 2 { "b" } else { "a" },
+        |_| Ok("a"),
+        |_| None,
+    );
+    assert!(matches!(
+        unstable_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::UnstableRestingPlace { trace, .. }]
+                    if trace == &vec!["enter".to_owned()]
+            )
+    ));
+
+    // InvariantViolation trace.
+    let mut inv = CheckGraph::new(2);
+    inv.add_edge(0, 1, "enter", EdgeKind::User, StepOutcome::no_op());
+    let inv_r = verify_check_graph(
+        &inv,
+        |_| "ok",
+        |_| Ok("ok"),
+        |id| (id == 1).then(|| "bad".to_owned()),
+    );
+    assert!(matches!(
+        inv_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::InvariantViolation { trace, .. }]
+                    if trace == &vec!["enter".to_owned()]
+            )
+    ));
+
+    // OracleDivergence trace.
+    let mut oracle = CheckGraph::new(2);
+    oracle.add_edge(0, 1, "enter", EdgeKind::System, StepOutcome::no_op());
+    let oracle_r = verify_check_graph(&oracle, |_| "live", |_| Ok("clean"), |_| None);
+    assert!(matches!(
+        oracle_r.outcome,
+        EsrOutcome::Violations(ref vs)
+            if matches!(
+                vs.as_slice(),
+                [EsrViolation::OracleDivergence { trace, .. }]
+                    if trace == &vec!["enter".to_owned()]
+            )
+    ));
 }

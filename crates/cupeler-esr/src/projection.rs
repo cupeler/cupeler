@@ -45,15 +45,6 @@ impl<T: Ord> RankTable<T> {
         }
     }
 
-    /// Ensures internal sorted/deduplicated order is finalized.
-    ///
-    /// [`Self::insert`] and [`Self::from_iter`] already maintain sorted
-    /// uniqueness, so calling `build` is idempotent.
-    pub fn build(&mut self) {
-        self.values.sort();
-        self.values.dedup();
-    }
-
     /// Returns the 1-based rank (`1..=len`) of `value`, or `None` if `value`
     /// was not inserted into this table.
     #[must_use]
@@ -186,7 +177,6 @@ mod tests {
         table.insert(0u64);
         table.insert(10u64);
         table.insert(10u64);
-        table.build();
 
         assert!(!table.is_empty());
         assert_eq!(table.len(), 3);

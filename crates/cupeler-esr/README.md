@@ -31,26 +31,30 @@ For every reachable strongly connected component (SCC) of system edges
    state and resting invariants checked on every closed resting state
    (`EsrViolation::InvariantViolation`).
 
-Nodes marked `sleep_blocked` by sleep-set partial-order reduction (POR) are
-excluded from resting-component checks while still reporting non-timer
-`Livelock` cycles.
+Nodes marked `sleep_blocked` on a `CheckGraph` by a sound graph-level
+partial-order reduction (POR) builder are excluded from resting-component
+checks while still reporting non-timer `Livelock` cycles.
 
 Any search bound hit (`max_states`, `oracle_max_steps`) or fail-closed
 `Err(Inconclusive)` returned by a model returns `EsrOutcome::Inconclusive` with
-an explicit `InconclusiveReason` instead of panicking or falsely converging.
+an explicit `InconclusiveReason` instead of panicking or falsely converging (any
+concrete violations already collected are preserved and returned instead).
 
 ## `EsrModel` vs. `ReplayWorld`
 
 - **`EsrModel`**: For cloneable state paired with a reusable, non-`Clone`
   `Context` (e.g., `()` for pure sync models, or an async harness wrapper).
-  Explored via `explore_model`, `explore_model_with_context`, or
-  `explore_model_with_sleep_set`. Supports debug-mode one-step bisimulation
-  checks (`ExploreConfig::check_bisimulation`, defaulting to
-  `cfg!(debug_assertions)`) to catch unsound `StateKey` projections.
+  Explored via `explore_model` or `explore_model_with_context`. Supports
+  debug-mode one-step bisimulation checks (`ExploreConfig::check_bisimulation`,
+  defaulting to `cfg!(debug_assertions)`) comparing enabled steps, typed `Eq`
+  observables, safety/resting invariant pass/fail status,
+  `prepare_clean_start().state_key()`, and per-step outcomes/successor keys to
+  catch unsound `StateKey` projections.
 - **`ReplayWorld`**: For non-`Clone` harnesses explored via deterministic BFS
   prefix replay (`explore_replay_world` or multi-threaded
   `explore_replay_world_with_threads`). Results from each BFS layer are merged in
-  deterministic order regardless of thread count.
+  deterministic order regardless of thread count, with debug-mode checks on
+  merged-key observables and resting-invariant pass/fail status.
 
 ## Modules
 
@@ -60,8 +64,7 @@ an explicit `InconclusiveReason` instead of panicking or falsely converging.
   `InconclusiveReason`, `PeriodicWriteRule`, `PeriodicWriteCheck`, and
   `verify_check_graph` / `verify_check_graph_with_hooks`.
 - `model`: `EsrModel` and `ReplayWorld`.
-- `explore`: `ExploreConfig`, `ReductionMode`, and the `explore_*` entry
-  points.
+- `explore`: `ExploreConfig` and the `explore_*` entry points.
 - `projection`: `RankTable`, `SmallDiffBucket`, `DeadlineRelation`, and
   `TimestampRelation` helpers for sound, finite `StateKey` projections.
 - `scheduler`: `WorkqueueScheduler` and `SchedulerBudgets` enforcing idle-only

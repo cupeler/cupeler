@@ -2,7 +2,33 @@
 
 - **Branch:** `antigravity/cip-0001-phase1-cupeler-esr`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** PR #11 open; Round 1 review fixes (Astra `6511295667`) verified locally.
+- **Status:** PR #11 open; Round 2 review fixes (Claude `PRR_kwDOWTgljc8AAAABhCII8w`) verified locally.
+
+## Round 2 Review Fixes (PR #11)
+
+1. **Removed unsound `ReductionMode::SleepSet` (`PRRT_kwDOWTgljc7JBQcc`):**
+   - Removed `ReductionMode`, `ExploreConfig::reduction`, `explore_model_with_sleep_set`, and `verify_runtime_independence` from `cupeler-esr` because standard sleep sets drop edges and do not preserve SCC-based Termination, Quietness, or Resting properties.
+   - Kept `CheckNode::sleep_blocked` / `CheckGraph::set_sleep_blocked` for sound graph-level POR stub builders.
+   - Replaced the `SleepSet` test with `jobs_resting_invariant_violation_detected_by_explore_model` proving `explore_model` catches `"B without A"` at `["RunB"]`.
+
+2. **Typed `Eq` observable comparisons (`PRRT_kwDOWTgljc7JBQcd`):**
+   - Added `format_observable_pair` (falling back to `Debug` when `Display` strings collide) and `verify_check_graph_core` in `crates/cupeler-esr/src/checker.rs`.
+   - Made `verify_check_graph_with_hooks` and `verify_check_graph` generic over `Obs: Eq + Display + Debug`, added `+ Send` on `ReplayWorld::Observable`, and switched both `explore_model_with_context` and `explore_replay_world_with_threads` to compare typed `Observable` values with `Eq` directly (formatting only on diagnostics).
+
+3. **Clean-start bisimulation & `ReplayWorld` merge checks (`PRRT_kwDOWTgljc7JBQcf`):**
+   - Extended `check_one_step_bisimulation` to also verify `prepare_clean_start().state_key()` equality (all 19 `cupeler-controller::esr_model::` tests pass with this enabled).
+   - Added `debug_assert!` checks on `ReplayWorld` merged keys comparing `observable` equality and `resting_invariant.is_some()`.
+
+4. **Preserve collected violations on `Inconclusive` exits (`PRRT_kwDOWTgljc7JBQci`):**
+   - `verify_check_graph_core` returns already-collected `Violations` when a later SCC's oracle returns `Err(InconclusiveReason)`.
+   - Added `finalize_early_inconclusive` in `explore.rs` so `max_states` and `ModelError` early returns in both explorers preserve any recorded `safety_violations`.
+
+5. **Dead API cleanup & mutant-killing tests (`PRRT_kwDOWTgljc7JBQck`):**
+   - Removed redundant `RankTable::build` from `crates/cupeler-esr/src/projection.rs`.
+   - Added `assert_converges` panic tests (violations, empty violations, inconclusive), exact trace assertions across all 5 violation kinds, and `checker_reports_exact_traces_and_non_timer_cycle_edges_in_mixed_scc` (killing `find_non_timer_cycle` `==` -> `!=`).
+
+6. **CIP-0001 doc sync (`PRRT_kwDOWTgljc7JBQcm`):**
+   - Updated `docs/cip-0001-lib.md` to specify signed `{<0, 0, 1, >1}` buckets (matching `SmallDiffBucket::{Lt, Zero, One, GtOne}`), expanded bisimulation checks, and deferral of explorer-level sleep-set POR.
 
 ## Round 1 Review Fixes (PR #11)
 
@@ -11,7 +37,7 @@
    - Strengthened `typed_hasher_overrides_use_canonical_little_endian_and_fixed_width` with explicit LE byte literals and `usize`/`u64`, `isize`/`i64`, `str::hash` parity, and added `derived_hash_composite_matches_canonical_le_golden` freezing canonical golden digests (`h_one = 997_995_913_261_147_841`, `hex = "1c39f13d4ddd6ae688f03361ca72c613"`).
 
 2. **`crates/cupeler-esr/src/explore.rs` (`PRRT_kwDOWTgljc7JAXRm`):**
-   - Added `SafetyOrigin::{Node, Incoming { from, label }}` and tracked `safety_invariants: Vec<Option<String>>` per node in both `explore_model_with_sleep_set` and `explore_replay_world_with_threads`.
+   - Added `SafetyOrigin::{Node, Incoming { from, label }}` and tracked `safety_invariants: Vec<Option<String>>` per node in both `explore_model_with_context` and `explore_replay_world_with_threads`.
    - Evaluated `check_safety_invariant()` on the concrete incoming successor **before** `visited.get(...)` deduplication so a merged `StateKey` can never hide a reached safety violation or drop the violating incoming edge trace.
    - Extended `check_one_step_bisimulation` to compare safety and resting invariant pass/fail status (`is_some()`), catching every `None` vs `Some(_)` mismatch without false-panicking on projected-out diagnostic formatting.
    - Added collision/bisimulation regression tests in `crates/cupeler-esr/tests/esr_mutations.rs` for `EsrModel` (`check_bisimulation: false` and `true`), resting-invariant bisimulation mismatch, and `ReplayWorld` (1- and 2-thread parity).
@@ -26,11 +52,11 @@
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: PASS
 - `cargo tree -p cupeler-esr`: PASS (zero external dependencies)
 - `cargo run -p cupeler-esr --example job_lease`: PASS (converges under `ExploreConfig::default()`)
-- `cargo test --workspace --all-targets --all-features`: PASS (**337 passed, 0 failed**: `cupeler-esr` lib 24, `esr_mutations` 28, `cupeler-controller` lib 150 incl. all 19 `esr_model::` tests with `check_bisimulation: true`, `cupeler-core` 74, `cupeler-sandbox` 36, `cupeler-types` 8, `cupeler` lib 9, `live_e2e` 8)
+- `cargo test --workspace --all-targets --all-features`: PASS (**349 passed, 0 failed**: `cupeler-esr` lib 24, `esr_mutations` 40, `cupeler-controller` lib 150 incl. all 19 `esr_model::` tests with clean-start bisimulation enabled, `cupeler-core` 74, `cupeler-sandbox` 36, `cupeler-types` 8, `cupeler` lib 9, `live_e2e` 8)
 - `cargo test --workspace --doc --all-features`: PASS (0 failed)
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`: PASS
-- `cargo llvm-cov clean --workspace && cargo coverage --summary-only`: PASS (**93.00%**, `26,893 / 28,918` lines; `cupeler-esr` **91.25%** — `hash.rs`/`projection.rs`/`scheduler.rs` 100%, `graph.rs` 98.77%, `checker.rs` 83.33%, `explore.rs` 83.20%, `model.rs` 66.67%)
-- `cargo llvm-cov clean --workspace && cargo coverage-verified --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05%**, `2,871 / 3,119` lines, `98.22%` functions, `53.02s` with `check_bisimulation: true`)
+- `cargo llvm-cov clean --workspace && cargo coverage --summary-only`: PASS (**93.11%**, `26,899 / 28,888` lines; `cupeler-esr` **93.15%** — `hash.rs`/`projection.rs`/`scheduler.rs` 100%, `graph.rs` 98.77%, `explore.rs` 87.95%, `checker.rs` 85.35%, `model.rs` 83.33%)
+- `cargo llvm-cov clean --workspace && cargo coverage-verified --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05%**, `2,871 / 3,119` lines, `98.22%` functions, `59.96s` with clean-start bisimulation enabled)
 
 ## Summary of Changes
 
