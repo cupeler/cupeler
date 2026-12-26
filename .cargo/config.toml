@@ -25,7 +25,7 @@ coverage-verified = [
   "--lib",
   "--no-cfg-coverage",
   "--ignore-filename-regex",
-  "cupeler-controller/src/(esr_checker|esr_model|http_server|leader|lib|logging|port|runtime)\\.rs$|cupeler-controller/src/kube_port/",
+  "cupeler-controller/src/(esr_model|http_server|leader|lib|logging|port|runtime)\\.rs$|cupeler-controller/src/kube_port/",
   "--fail-under-lines",
   "85",
 ]

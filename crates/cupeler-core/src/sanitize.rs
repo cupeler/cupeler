@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::canonical::{canonicalize_status, canonicalize_value};
 use crate::discovery::DiscoveredFootprint;
-use crate::hash::DeterministicHasher;
+use crate::hash::{DeterministicHasher, DeterministicHasherExt};
 use crate::ownership::{
     ChildOwnership, StatusOwnership, classify_all_children, get_path,
     is_allowed_root_input_comanaged_path, is_namespace_gvr, is_noise_gvr,

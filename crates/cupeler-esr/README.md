@@ -1,0 +1,202 @@
+# `cupeler-esr`
+
+Generic, zero-dependency (`std`-only), `#![forbid(unsafe_code)]` bounded
+Eventually Stable Reconciliation (ESR) verifier and state-space explorer
+implementing **MIP-0003 §2.2**.
+
+Although extracted from `cupeler`'s Kubernetes controller verification suite,
+`cupeler-esr` has no Kubernetes, async runtime, or serialization dependencies
+and works for any finite state machine.
+
+## Properties Verified
+
+For every reachable strongly connected component (SCC) of system edges
+(`EdgeKind::System` and `EdgeKind::SystemTimer`):
+
+1. **Termination (no fairness assumption):** Every system cycle lies inside a
+   closed resting SCC and contains at least one `EdgeKind::SystemTimer` edge
+   (otherwise `EsrViolation::Livelock`).
+2. **Quietness:** No disallowed server-mutating system edge occurs inside a
+   closed resting SCC (otherwise `EsrViolation::WriteLoop`). Expected periodic
+   writers can opt into `StepOutcome::exempt_periodic_write()` only when all
+   four `PeriodicWriteRule` conditions hold (named step, due before write,
+   changed JSON pointers strictly within the allowlist with no creates/deletes,
+   and not due immediately after with `next_deadline >= now + min_interval`).
+3. **Stability:** Every state within a closed resting SCC produces the same
+   canonical observable (otherwise `EsrViolation::UnstableRestingPlace`).
+4. **Clean-Start Convergence:** Every state within a closed resting SCC matches
+   the observable produced by a fresh run starting from sanitized inputs
+   (otherwise `EsrViolation::OracleDivergence`).
+5. **Invariants:** Optional eager safety invariants checked on every explored
+   state and resting invariants checked on every closed resting state
+   (`EsrViolation::InvariantViolation`).
+
+Nodes marked `sleep_blocked` by sleep-set partial-order reduction (POR) are
+excluded from resting-component checks while still reporting non-timer
+`Livelock` cycles.
+
+Any search bound hit (`max_states`, `oracle_max_steps`) or fail-closed
+`Err(Inconclusive)` returned by a model returns `EsrOutcome::Inconclusive` with
+an explicit `InconclusiveReason` instead of panicking or falsely converging.
+
+## `EsrModel` vs. `ReplayWorld`
+
+- **`EsrModel`**: For cloneable state paired with a reusable, non-`Clone`
+  `Context` (e.g., `()` for pure sync models, or an async harness wrapper).
+  Explored via `explore_model`, `explore_model_with_context`, or
+  `explore_model_with_sleep_set`. Supports debug-mode one-step bisimulation
+  checks (`ExploreConfig::check_bisimulation`, defaulting to
+  `cfg!(debug_assertions)`) to catch unsound `StateKey` projections.
+- **`ReplayWorld`**: For non-`Clone` harnesses explored via deterministic BFS
+  prefix replay (`explore_replay_world` or multi-threaded
+  `explore_replay_world_with_threads`). Results from each BFS layer are merged in
+  deterministic order regardless of thread count.
+
+## Modules
+
+- `graph`: `CheckGraph`, `CheckNode`, `CheckEdge`, `EdgeKind`, `EdgeRef`,
+  `StepOutcome`, iterative Tarjan SCC, shortest paths, and cycle extraction.
+- `checker`: `EsrOutcome`, `EsrReport`, `EsrViolation`, `Inconclusive`,
+  `InconclusiveReason`, `PeriodicWriteRule`, `PeriodicWriteCheck`, and
+  `verify_check_graph` / `verify_check_graph_with_hooks`.
+- `model`: `EsrModel` and `ReplayWorld`.
+- `explore`: `ExploreConfig`, `ReductionMode`, and the `explore_*` entry
+  points.
+- `projection`: `RankTable`, `SmallDiffBucket`, `DeadlineRelation`, and
+  `TimestampRelation` helpers for sound, finite `StateKey` projections.
+- `scheduler`: `WorkqueueScheduler` and `SchedulerBudgets` enforcing idle-only
+  unbudgeted `SystemTimer` clock advances and budgeted `EdgeKind::User`
+  pending-work clock advances / schedule triggers.
+- `hash`: Primitive dual-lane 128-bit FNV-1a `DeterministicHasher` and
+  `DeterministicBuildHasher`.
+
+## Non-Kubernetes Example (Idempotent Job Lease)
+
+```rust
+use cupeler_esr::{
+    DeadlineRelation, EdgeKind, EsrModel, ExploreConfig, Inconclusive,
+    StepOutcome, explore_model,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JobModel {
+    job_requested: bool,
+    lease_held: bool,
+    job_done: bool,
+    now_secs: u64,
+    lease_expires_at: Option<u64>,
+    request_budget: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JobKey {
+    job_requested: bool,
+    lease_held: bool,
+    job_done: bool,
+    lease_rel: Option<DeadlineRelation>,
+    request_budget: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JobStep {
+    SubmitJob,
+    Reconcile,
+    ExpireLease,
+}
+
+impl EsrModel for JobModel {
+    type Context = ();
+    type Step = JobStep;
+    type StateKey = JobKey;
+    type Observable = &'static str;
+
+    fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+        Ok(JobKey {
+            job_requested: self.job_requested,
+            lease_held: self.lease_held,
+            job_done: self.job_done,
+            lease_rel: self
+                .lease_expires_at
+                .map(|d| DeadlineRelation::from_now_and_deadline(self.now_secs, d)),
+            request_budget: self.request_budget,
+        })
+    }
+
+    fn observable(&self) -> Self::Observable {
+        if self.job_done { "done" } else { "pending" }
+    }
+
+    fn enabled(&self) -> Vec<Self::Step> {
+        let mut steps = Vec::new();
+        if !self.job_requested && self.request_budget > 0 {
+            steps.push(JobStep::SubmitJob);
+        }
+        if self.job_requested && !self.job_done {
+            steps.push(JobStep::Reconcile);
+        }
+        if self.lease_held && !self.job_done {
+            steps.push(JobStep::ExpireLease);
+        }
+        steps
+    }
+
+    fn edge_kind(step: &Self::Step) -> EdgeKind {
+        match step {
+            JobStep::SubmitJob => EdgeKind::User,
+            JobStep::Reconcile => EdgeKind::System,
+            JobStep::ExpireLease => EdgeKind::SystemTimer,
+        }
+    }
+
+    fn apply(&mut self, _ctx: &mut (), step: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+        match step {
+            JobStep::SubmitJob => {
+                self.job_requested = true;
+                self.request_budget -= 1;
+                Ok(StepOutcome::no_op())
+            }
+            JobStep::Reconcile => {
+                if !self.lease_held {
+                    self.lease_held = true;
+                    self.lease_expires_at = Some(self.now_secs + 30);
+                } else {
+                    self.job_done = true;
+                    self.lease_held = false;
+                    self.lease_expires_at = None;
+                }
+                Ok(StepOutcome::mutated())
+            }
+            JobStep::ExpireLease => {
+                self.lease_held = false;
+                self.now_secs = self.lease_expires_at.unwrap_or(self.now_secs);
+                self.lease_expires_at = None;
+                Ok(StepOutcome::no_op())
+            }
+        }
+    }
+
+    fn prepare_clean_start(&self) -> Self {
+        Self {
+            job_requested: self.job_requested,
+            lease_held: false,
+            job_done: false,
+            now_secs: 0,
+            lease_expires_at: None,
+            request_budget: 0,
+        }
+    }
+}
+
+let report = explore_model(
+    JobModel {
+        job_requested: false,
+        lease_held: false,
+        job_done: false,
+        now_secs: 0,
+        lease_expires_at: None,
+        request_budget: 1,
+    },
+    ExploreConfig::default(),
+);
+report.assert_converges();
+```

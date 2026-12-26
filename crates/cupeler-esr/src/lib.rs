@@ -1,0 +1,47 @@
+//! Generic, zero-dependency (`std`-only) MIP-0003 bounded Eventually Stable
+//! Reconciliation (ESR) verifier and state-space explorer.
+//!
+//! `cupeler-esr` verifies four core ESR properties plus optional invariants
+//! across any finite transition graph produced by an [`EsrModel`] or a
+//! non-`Clone` [`ReplayWorld`]:
+//!
+//! 1. **Termination (no fairness assumption):** Every cycle of system edges
+//!    lies inside a closed resting strongly connected component and includes at
+//!    least one [`EdgeKind::SystemTimer`] edge.
+//! 2. **Quietness:** No disallowed server-mutating system edge occurs inside a
+//!    closed resting component (catching steady-state write loops even when the
+//!    canonical observable stays constant).
+//! 3. **Stability:** Every state within a closed resting component shares the
+//!    same canonical observable.
+//! 4. **Clean-Start Convergence:** Every state within a closed resting
+//!    component matches the observable produced by a fresh controller run on
+//!    sanitized inputs.
+//! 5. **Invariants:** Optional eager safety invariants checked on every
+//!    explored state and resting invariants checked on every closed resting
+//!    state.
+
+#![forbid(unsafe_code)]
+
+pub mod checker;
+pub mod explore;
+pub mod graph;
+pub mod hash;
+pub mod model;
+pub mod projection;
+pub mod scheduler;
+
+pub use checker::{
+    EsrOutcome, EsrReport, EsrViolation, Inconclusive, InconclusiveReason, PeriodicWriteCheck,
+    PeriodicWriteRule, verify_check_graph, verify_check_graph_with_hooks,
+};
+pub use explore::{
+    ExploreConfig, ReductionMode, explore_model, explore_model_with_context,
+    explore_model_with_sleep_set, explore_replay_world, explore_replay_world_with_threads,
+};
+pub use graph::{
+    CheckEdge, CheckGraph, CheckNode, Components, EdgeKind, EdgeRef, ShortestPaths, StepOutcome,
+};
+pub use hash::{DeterministicBuildHasher, DeterministicHasher};
+pub use model::{EsrModel, ReplayWorld};
+pub use projection::{DeadlineRelation, RankTable, SmallDiffBucket, TimestampRelation};
+pub use scheduler::{SchedulerBudgets, WorkqueueScheduler};
