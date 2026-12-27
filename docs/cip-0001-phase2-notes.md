@@ -2,7 +2,11 @@
 
 - **Branch:** `antigravity/cip-0001-phase2-cupeler-k8s-model`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** PR #12 open; Round 1 (Astra P1) and Round 2 (Claude 7 blocking + non-blocking improvements) fixed and verified.
+- **Status:** PR #12 open; Round 1 (Astra P1), Round 2 (Claude 7 blocking + non-blocking improvements), and Round 3 (Claude 3 blocking + 1 non-blocking `managedFields`/SSA fixes) fixed locally.
+
+## Live Apiserver Parity Caveat
+
+Server-Side Apply and `Update` `managedFields` tracking are modeled from Kubernetes v1.34 and `structured-merge-diff` source rules, and have **not yet been compared against a live `kube-apiserver`**. Live apiserver SSA parity testing is tracked for CIP-0001 Phase 4 (`cupeler-kine-harness`).
 
 ## Architecture: `crates/cupeler-k8s-model`
 
@@ -38,25 +42,30 @@
 ## Review Fixes
 
 - **Round 1 (Astra P1 on `61026bd` -> `bcaa2dd`):** `InMemoryApiServer::enqueue_initial_list` now clears any stale pre-restart watch queue for `gvr` before building the fresh snapshot `ADDED` queue (and omits empty queue entries when no live objects exist for `gvr`), leaving other GVRs' watch queues untouched. Added regression test `enqueue_initial_list_clears_stale_watch_backlog_and_preserves_other_gvrs`.
-- **Round 2 (Claude review on `bcaa2dd` — 7 blocking + non-blocking improvements):**
+- **Round 2 (Claude review on `bcaa2dd` -> `faa79a6` — 7 blocking + non-blocking improvements):**
   - Unconditional `PUT` & `POST` RV: added `allow_unconditional_update` (`false` for CRDs, `Lease`, `PodDisruptionBudget`; `true` for `Deployment`, `Service`, `ConfigMap`, `Secret`, `Event`, `HorizontalPodAutoscaler`) rejecting RV-less `PUT` (including `/status` and `/scale`) with `422`; rejected `POST` with non-empty `metadata.resourceVersion` (`400`).
   - Unmodeled request gap latches: latched `Inconclusive` (HTTP `500`, zero mutation) for `dryRun`, `resourceVersionMatch`, non-`Ignore` `fieldValidation`, `POST` with `metadata.generateName`, `DELETE` collection, unsupported `fieldSelector` keys (while malformed syntax stays `400`), non-`Background` `propagationPolicy`, `orphanDependents`, and `gracePeriodSeconds`.
-  - `Update` ownership tracking for SSA: tracked `(manager, operation, subresource)` across `POST`, `PUT`, merge-patch, JSON-patch, and `/scale` (cross-subresource overlap with main `spec.replicas`), plus lazy `before-first-apply` synthesis in both `handle_ssa_patch` and `record_update_ownership` before stealing deltas on seeded objects.
+  - `Update` ownership tracking for SSA: tracked `(manager, operation, subresource)` across `POST`, `PUT`, merge-patch, JSON-patch, and `/scale` (cross-subresource overlap with main `spec.replicas`), plus lazy `before-first-apply` synthesis before stealing deltas on seeded objects.
   - Leaked `tokio::spawn` isolation: `KubeHarness` now tags each run with `active_run_id`, rejects orphaned requests outside their originating run, checks `rt.metrics().num_alive_tasks()` against `baseline_alive_tasks` after `run_atomic`/`run_step`, rebuilds the runtime on leaks, and returns `Err(Inconclusive)`.
   - `managedFields`-only SSA applies fall through to `finalize_update` (bumping RV, emitting `MODIFIED` watch, recording ledger write); identical repeats remain no-ops.
   - `seed_object` raises `self.rv` and `self.next_uid` from seeded numeric RVs and `uid-<N>` UIDs to prevent duplicates.
   - `project_state_key` returns `Err(gap.clone())` when `modeling_gap` is latched (removed `modeling_gap` from `ServerStateKey`).
   - Non-blocking & body notes: `loadBalancerSourceRanges` switched to `ListTopology::Atomic`; added `CrdWithoutStatusSubresource` and `SpecOnly` (`PodDisruptionBudget`) generation strategies and kept generation bumping on spec edits while deleting; stripped client-supplied `metadata.deletionTimestamp`; enforced JSON-Patch RV/UID CAS (`409`); required both `patch` + `create` RBAC verbs for SSA create; added `created_or_deleted_objects()`, `inject_write_fault()`, `TimeRelations::with_age_threshold()`, and `Arc<ResourceRegistry>` with `OnceLock` cached default builtins.
   - Deferred by design: live apiserver SSA parity comparison stays tracked for Phase 4 (`cupeler-kine-harness`); staggered `join!` fan-out stays deferred per CIP-0001 §9 Q4; `cupeler-core` keeps `cupeler_types::ObjectKey`-keyed `StoredObject`/`ClusterSnapshot` so `cupeler-types` has zero dependency on `cupeler-k8s-model`.
+- **Round 3 (Claude review on `faa79a6` — 3 blocking + 1 non-blocking `managedFields`/SSA fixes):**
+  - `PUT`/merge-patch/JSON-patch starting `managedFields` (`decodeLiveOrNew`): added strict `try_parse_managed_fields` and `apply_starting_managed_fields` (`[]`/`[{}]` resets; omitted/`null`/undecodable falls back to live; valid non-empty matching live restores live verbatim) and removed the skip guards so `record_update_ownership` always diffs and tracks updates (fixing `get -> modify -> replace`). `finalize_update` now compares normalized `managedFields` without timestamps.
+  - Per-element list delta diffing in `compute_update_field_deltas`: diffs `MapByKeys` by merge key (recursing into modified items and emitting empty-map removals for deleted items to clear stale owners), diffs `Set` by scalar value, treats `Atomic`/unregistered/malformed lists as whole replacements, removes the `!tm.is_empty()` guard in `union_fields_v1`, clears prior ownership on field removal or shape/scalar replacement, and preserves merge identity keys in `prune_ssa_array` when another owner keeps an omitted item alive.
+  - Whole-object `managed.is_empty()` check: aligned `handle_ssa_patch` (`before-first-apply` synthesized only when `managed.is_empty()`, matching v1.34 `skipNonAppliedManager.Apply`) and `record_update_ownership` (returns early when `!before.is_null() && managed.is_empty()`, matching v1.34 `skipNonAppliedManager.Update`).
+  - Built-in port `protocol: "TCP"` defaulting & fail-closed live `MapByKeys` validation: defaults missing/`null` `protocol` to `"TCP"` for `v1/services` `spec.ports` and `apps/v1/deployments` container `ports` on writes; treats missing/`null` merge keys as invalid in `validate_ssa_value_topologies`; adds pre-mutation `validate_ssa_live_map_keys` and `validate_live_map_keys_for_fields_v1` to latch `Inconclusive` (HTTP `500`, zero mutation) if any live `MapByKeys` element touched or pruned lacks a merge key.
 
 ## Verification Results
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`: PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**392 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 20, `cupeler-sandbox` 36, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**396 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 24, `cupeler-sandbox` 36, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.41% lines** [32,044/34,675], **92.35% regions**; `cupeler-k8s-model`: **88.70% lines** [5,171/5,830], `api_server.rs`: **87.57% lines**; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
-- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 58.93s)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.37% lines** [32,308/34,976], **92.27% regions**; `api_server.rs`: **87.60% lines** [3,512/4,009]; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
+- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 59.12s)
 - Dev-only feature isolation check (`cargo tree`): PASS
 - Also includes the 3 acknowledged Phase 1 follow-up polish items on `cupeler-esr` (`graph.rs` docstrings, `explore.rs` plain `assert!` + cap-state safety violation preservation, `esr_mutations.rs` tests, `docs/cip-0001-phase1-notes.md`).

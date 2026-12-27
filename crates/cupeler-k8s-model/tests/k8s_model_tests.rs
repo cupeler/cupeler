@@ -4107,3 +4107,764 @@ fn round2_nonblocking_improvements_and_mutant_killers() {
         .unwrap()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 10. Round 3 regressions: Update managedFields, per-element list diffs,
+//     whole-object before-first-apply, and port protocol defaulting / gaps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round3_get_modify_replace_and_managed_fields_starting_point() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "rmw-w");
+
+    // 1. ctl applies spec.y = 1.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+
+    // 2. user does GET -> no-op PUT (same managedFields): must NOT bump RV.
+    let get_resp = server.handle_http(
+        &req(
+            "GET",
+            "/apis/example.io/v1/namespaces/default/widgets/rmw-w",
+            None,
+            None,
+        ),
+        &clock,
+    );
+    assert_eq!(get_resp.status, 200);
+    let got: Value = parse_body(&get_resp.body);
+    let rv_before_noop = got["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let noop_put = server.handle_http(
+        &req(
+            "PUT",
+            "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=user",
+            Some("application/json"),
+            Some(&got),
+        ),
+        &clock,
+    );
+    assert_eq!(noop_put.status, 200);
+    assert_eq!(
+        parse_body(&noop_put.body)["metadata"]["resourceVersion"],
+        json!(rv_before_noop)
+    );
+
+    // 3. user does GET -> sets spec.y = 9 -> PUT (with live managedFields still listing only ctl).
+    let mut modified = got.clone();
+    modified["spec"]["y"] = json!(9);
+    let put_resp = server.handle_http(
+        &req(
+            "PUT",
+            "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=user",
+            Some("application/json"),
+            Some(&modified),
+        ),
+        &clock,
+    );
+    assert_eq!(put_resp.status, 200);
+
+    // 4. Non-forced ctl SSA spec.y = 1 must return 409 Conflict.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 5. ctl SSA omitting spec.y must preserve user's spec.y = 9.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=ctl",
+                    &json!({"spec": {"z": 2}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(server.get_object(&w_key).unwrap()["spec"]["y"], json!(9));
+    assert_eq!(server.get_object(&w_key).unwrap()["spec"]["z"], json!(2));
+
+    // 6. PUT with undecodable managedFields falls back to live and still tracks delta.
+    let mut bad_mf = server.get_object(&w_key).unwrap().clone();
+    bad_mf["metadata"]["managedFields"] = json!([{"bad": 1}]);
+    bad_mf["spec"]["z"] = json!(99);
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=user",
+                    Some("application/json"),
+                    Some(&bad_mf),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=ctl",
+                    &json!({"spec": {"z": 2}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 7. merge-patch carrying managedFields AND modifying spec.y tracks spec.y.
+    let mp_key = ObjectKey::namespaced(widget_gvr(), "default", "mp-mf-w");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mp-mf-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let mp_live_mf = server.get_object(&mp_key).unwrap()["metadata"]["managedFields"].clone();
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mp-mf-w?fieldManager=user",
+                    &json!({"metadata": {"managedFields": mp_live_mf}, "spec": {"y": 7}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mp-mf-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 8. json-patch touching managedFields AND modifying spec.y tracks spec.y.
+    let jp_key = ObjectKey::namespaced(widget_gvr(), "default", "jp-mf-w");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/jp-mf-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let jp_live_mf = server.get_object(&jp_key).unwrap()["metadata"]["managedFields"].clone();
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/jp-mf-w?fieldManager=user",
+                    &json!([
+                        {"op": "replace", "path": "/metadata/managedFields", "value": jp_live_mf},
+                        {"op": "replace", "path": "/spec/y", "value": 8}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/jp-mf-w?fieldManager=ctl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 9. PUT with managedFields: [{}] resets managers to empty.
+    let mut reset_obj = server.get_object(&w_key).unwrap().clone();
+    reset_obj["metadata"]["managedFields"] = json!([{}]);
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/rmw-w?fieldManager=user",
+                    Some("application/json"),
+                    Some(&reset_obj),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert!(
+        server.get_object(&w_key).unwrap()["metadata"]
+            .get("managedFields")
+            .is_none()
+    );
+}
+
+#[test]
+fn round3_per_element_list_update_ownership_diffing() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. Conditions (MapByKeys(["type"])): adding Other does not steal Ready.
+    let dep_key = ObjectKey::namespaced(deploy_gvr(), "default", "cond-dep");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep?fieldManager=ctl",
+                    &json!({
+                        "spec": {
+                            "replicas": 1,
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {"name": "x", "image": "app:v1"},
+                                        {"name": "y", "image": "helper:v1"}
+                                    ]
+                                }
+                            }
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep/status?fieldManager=ctl",
+                    &json!({"status": {"conditions": [{"type": "Ready", "status": "True"}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep/status?fieldManager=other",
+                    &json!({
+                        "status": {
+                            "conditions": [
+                                {"type": "Ready", "status": "True"},
+                                {"type": "Other", "status": "False"}
+                            ]
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep/status?fieldManager=ctl",
+                    &json!({"status": {"conditions": [{"type": "Ready", "status": "False"}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let conds = server.get_object(&dep_key).unwrap()["status"]["conditions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(conds.len(), 2);
+    assert!(
+        conds
+            .iter()
+            .any(|c| c["type"] == "Ready" && c["status"] == "False")
+    );
+    assert!(
+        conds
+            .iter()
+            .any(|c| c["type"] == "Other" && c["status"] == "False")
+    );
+
+    // 2. Containers (MapByKeys(["name"])): PUT adding sidecar does not steal container x.
+    let mut dep_obj = server.get_object(&dep_key).unwrap().clone();
+    dep_obj["spec"]["template"]["spec"]["containers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "sidecar", "image": "sc:v1"}));
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep?fieldManager=injector",
+                    Some("application/json"),
+                    Some(&dep_obj),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep?fieldManager=ctl",
+                    &json!({
+                        "spec": {
+                            "replicas": 1,
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {"name": "x", "image": "app:v2"},
+                                        {"name": "y", "image": "helper:v1"}
+                                    ]
+                                }
+                            }
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let containers = server.get_object(&dep_key).unwrap()["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(containers.len(), 3);
+    assert!(
+        containers
+            .iter()
+            .any(|c| c["name"] == "x" && c["image"] == "app:v2")
+    );
+    assert!(containers.iter().any(|c| c["name"] == "sidecar"));
+
+    // 3. Scale after SSA (!managed.is_empty()) tracks spec.replicas and conflicts with main SSA.
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep/scale?fieldManager=hpa",
+                    &json!({"spec": {"replicas": 5}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/cond-dep?fieldManager=ctl",
+                    &json!({"spec": {"replicas": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 4. Finalizers (Set): JSON-patch adding y.io/user lets ctl remove x.io/ctl cleanly.
+    let f_key = ObjectKey::namespaced(widget_gvr(), "default", "fin-w");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/fin-w?fieldManager=ctl",
+                    &json!({"metadata": {"finalizers": ["x.io/ctl"]}, "spec": {"keep": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/fin-w?fieldManager=user",
+                    &json!([{"op": "add", "path": "/metadata/finalizers/-", "value": "y.io/user"}]),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/fin-w?fieldManager=ctl",
+                    &json!({"spec": {"keep": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&f_key).unwrap()["metadata"]["finalizers"],
+        json!(["y.io/user"])
+    );
+
+    // 5. Stale owner on removed MapByKeys item is cleared so manager B can own and update e2.
+    let s_key = ObjectKey::namespaced(widget_gvr(), "default", "stale-list");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/stale-list?fieldManager=mgr-a",
+                    &json!({
+                        "spec": {
+                            "mapEntries": [
+                                {"name": "e1", "val": "v1"},
+                                {"name": "e2", "val": "v2"}
+                            ]
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/stale-list?fieldManager=user",
+                    &json!({"spec": {"mapEntries": [{"name": "e1", "val": "v1"}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/stale-list?fieldManager=mgr-b",
+                    &json!({"spec": {"mapEntries": [{"name": "e2", "val": "b1"}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/stale-list?fieldManager=mgr-b",
+                    &json!({"spec": {"mapEntries": [{"name": "e2", "val": "b2"}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let entries = server.get_object(&s_key).unwrap()["spec"]["mapEntries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["name"] == "e2" && e["val"] == "b2")
+    );
+
+    // 6. Partial item edit + omit preserves merge identity key and other owner's field.
+    let p_key = ObjectKey::namespaced(widget_gvr(), "default", "partial-elem");
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/partial-elem?fieldManager=mgr-a",
+                    &json!({
+                        "spec": {
+                            "keep": true,
+                            "mapEntries": [{"name": "e1", "val": "v1", "extra": "drop-me"}]
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/partial-elem?fieldManager=user",
+                    &json!({
+                        "spec": {
+                            "mapEntries": [{"name": "e1", "val": "v2", "extra": "drop-me"}]
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/partial-elem?fieldManager=mgr-a",
+                    &json!({"spec": {"keep": true}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&p_key).unwrap()["spec"]["mapEntries"],
+        json!([{"name": "e1", "val": "v2"}])
+    );
+}
+
+#[test]
+fn round3_seeded_object_before_first_apply_whole_object_scope() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "bfa-scope");
+    server.seed_object(
+        w_key.clone(),
+        json!({"spec": {"x": 1}, "status": {"phase": "Old"}}),
+    );
+
+    // First apply on main adds a finalizer (managedFields becomes non-empty).
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/bfa-scope?fieldManager=ctl",
+                    &json!({"metadata": {"finalizers": ["example.io/fin"]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+
+    // Subsequent non-forced apply on /status must NOT synthesize another
+    // before-first-apply; status.phase is unowned and succeeds with 200.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/bfa-scope/status?fieldManager=ctl",
+                    &json!({"status": {"phase": "New"}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&w_key).unwrap()["status"]["phase"],
+        json!("New")
+    );
+}
+
+#[test]
+fn round3_service_port_protocol_default_and_live_missing_map_key_gap() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. POST Service omitting protocol defaults to "TCP", so SSA updates in place (no duplicate).
+    let svc_key = ObjectKey::namespaced(svc_gvr(), "default", "port-svc");
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/api/v1/namespaces/default/services",
+                    Some("application/json"),
+                    Some(&json!({
+                        "metadata": {"name": "port-svc"},
+                        "spec": {"ports": [{"port": 80, "targetPort": 1}]}
+                    })),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server.get_object(&svc_key).unwrap()["spec"]["ports"][0]["protocol"],
+        json!("TCP")
+    );
+    // Non-forced SSA conflicts with POST creator on targetPort (same port=80, protocol=TCP key).
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/api/v1/namespaces/default/services/port-svc?fieldManager=ctl",
+                    &json!({"spec": {"ports": [{"port": 80, "protocol": "TCP", "targetPort": 2}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+    // Forced SSA updates the single port-80 entry in place without duplicating.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/api/v1/namespaces/default/services/port-svc?fieldManager=ctl&force=true",
+                    &json!({"spec": {"ports": [{"port": 80, "protocol": "TCP", "targetPort": 2}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&svc_key).unwrap()["spec"]["ports"],
+        json!([{"port": 80, "protocol": "TCP", "targetPort": 2}])
+    );
+
+    // 2. Deployment container port omits protocol -> defaults to "TCP".
+    let dep_key = ObjectKey::namespaced(deploy_gvr(), "default", "port-dep");
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/apis/apps/v1/namespaces/default/deployments",
+                    Some("application/json"),
+                    Some(&json!({
+                        "metadata": {"name": "port-dep"},
+                        "spec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {"name": "web", "image": "nginx:1", "ports": [{"containerPort": 8080}]}
+                                    ]
+                                }
+                            }
+                        }
+                    })),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server.get_object(&dep_key).unwrap()["spec"]["template"]["spec"]["containers"][0]["ports"]
+            [0]["protocol"],
+        json!("TCP")
+    );
+
+    // 3. Live CRD MapByKeys element missing merge key latches Inconclusive with zero mutation.
+    let mut s_crd = InMemoryApiServer::new(registry_with_crds());
+    let wk = ObjectKey::namespaced(widget_gvr(), "default", "bad-live");
+    assert_eq!(
+        s_crd
+            .handle_http(
+                &req(
+                    "POST",
+                    "/apis/example.io/v1/namespaces/default/widgets",
+                    Some("application/json"),
+                    Some(&json!({
+                        "metadata": {"name": "bad-live"},
+                        "spec": {"mapEntries": [{"val": "missing-name"}]}
+                    })),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let before_crd = s_crd.get_object(&wk).unwrap().clone();
+    let gap_resp = s_crd.handle_http(
+        &ssa_req(
+            "/apis/example.io/v1/namespaces/default/widgets/bad-live?fieldManager=ctl&force=true",
+            &json!({"spec": {"mapEntries": [{"name": "e1", "val": "v1"}]}}),
+        ),
+        &clock,
+    );
+    assert_eq!(gap_resp.status, 500);
+    assert!(s_crd.take_modeling_gap().is_some());
+    assert_eq!(s_crd.get_object(&wk).unwrap(), &before_crd);
+
+    // 4. Raw seeded Service missing protocol in live storage latches Inconclusive with zero mutation.
+    let mut s_raw = InMemoryApiServer::new(registry_with_crds());
+    let sk = ObjectKey::namespaced(svc_gvr(), "default", "raw-svc");
+    s_raw.seed_object(
+        sk.clone(),
+        json!({"spec": {"ports": [{"port": 80, "targetPort": 1}]}}),
+    );
+    let before_svc = s_raw.get_object(&sk).unwrap().clone();
+    let raw_gap = s_raw.handle_http(
+        &ssa_req(
+            "/api/v1/namespaces/default/services/raw-svc?fieldManager=ctl&force=true",
+            &json!({"spec": {"ports": [{"port": 80, "protocol": "TCP", "targetPort": 2}]}}),
+        ),
+        &clock,
+    );
+    assert_eq!(raw_gap.status, 500);
+    assert!(s_raw.take_modeling_gap().is_some());
+    assert_eq!(s_raw.get_object(&sk).unwrap(), &before_svc);
+}

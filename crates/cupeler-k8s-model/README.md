@@ -79,7 +79,10 @@ are required.
     or `v1/pods`),
   - unknown Server-Side Apply list topologies (every array encountered during
     SSA validation, extraction, conflict detection, merge, or pruning must be
-    registered as `Atomic`, `MapByKeys`, or `Set`),
+    registered as `Atomic`, `MapByKeys`, or `Set`), and missing or `null` merge
+    keys on `MapByKeys` elements in either the patch or the live object
+    (for built-in `v1/services` `spec.ports` and `apps/v1/deployments`
+    container `ports`, omitted `protocol` defaults to `"TCP"` on writes),
   - `application/strategic-merge-patch+json`, non-JSON or non-object SSA bodies,
   - streaming watch queries (`?watch=true`), `dryRun`, `resourceVersionMatch`,
     non-`Ignore` `fieldValidation`, `POST` with `metadata.generateName`,
@@ -88,6 +91,13 @@ are required.
   - concurrent in-flight mutating HTTP overlap detected synchronously at
     `Service::call` (before returning the async future) and leaked background
     `tokio::spawn` tasks detected via runtime task count + run-ID tagging.
+- **SSA parity status:** Server-Side Apply and `Update` `managedFields`
+  tracking (including `decodeLiveOrNew` starting-manager handling, per-element
+  `MapByKeys`/`Set` update diffs, and whole-object `managed.is_empty()` checks
+  for `before-first-apply`) are modeled from Kubernetes v1.34 and
+  `structured-merge-diff` rules. They have **not yet been compared against a
+  live `kube-apiserver`**; live parity testing is tracked for CIP-0001 Phase 4
+  (`cupeler-kine-harness`).
 - **Per-resource `generation`, unconditional updates, and graceful deletion:**
   `CrdWithStatusSubresource` bumps `generation` only on changes outside
   `.metadata` and `.status`; `CrdWithoutStatusSubresource` bumps on any change

@@ -1627,6 +1627,8 @@ impl InMemoryApiServer {
         meta.entry("creationTimestamp")
             .or_insert_with(|| Value::String(clock.now_rfc3339()));
 
+        apply_builtin_port_protocol_defaults(&reg.gvr, &mut obj);
+
         let manager = update_field_manager(parsed);
         record_update_ownership(
             &self.registry,
@@ -1679,8 +1681,7 @@ impl InMemoryApiServer {
         if let Err(resp) = check_rv_precondition(&before, &incoming) {
             return resp;
         }
-        let explicitly_edited_managed_fields =
-            subresource != Some("status") && incoming.pointer("/metadata/managedFields").is_some();
+        let requested_mf = incoming.pointer("/metadata/managedFields").cloned();
 
         let mut after = if subresource == Some("status") {
             let mut next = before.clone();
@@ -1707,31 +1708,22 @@ impl InMemoryApiServer {
                     }
                 }
             }
-            let omits_managed_fields = incoming_map
-                .get("metadata")
-                .and_then(Value::as_object)
-                .is_none_or(|m| !m.contains_key("managedFields"));
-            if omits_managed_fields
-                && let Some(mf) = before.pointer("/metadata/managedFields").cloned()
-            {
-                ensure_metadata(incoming_map).insert("managedFields".into(), mf);
-            }
             preserve_immutable_metadata(&before, &mut incoming, &key);
+            apply_starting_managed_fields(&before, &mut incoming, requested_mf.as_ref());
+            apply_builtin_port_protocol_defaults(&reg.gvr, &mut incoming);
             incoming
         };
 
-        if !explicitly_edited_managed_fields {
-            let manager = update_field_manager(parsed);
-            record_update_ownership(
-                &self.registry,
-                reg,
-                &before,
-                &mut after,
-                subresource,
-                &manager,
-                clock,
-            );
-        }
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &before,
+            &mut after,
+            subresource,
+            &manager,
+            clock,
+        );
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1801,8 +1793,7 @@ impl InMemoryApiServer {
         if let Err(resp) = check_rv_precondition(&before, &patch) {
             return resp;
         }
-        let explicitly_edited_managed_fields =
-            subresource != Some("status") && patch.pointer("/metadata/managedFields").is_some();
+        let requested_mf = patch.pointer("/metadata/managedFields").cloned();
 
         let mut after = before.clone();
         if subresource == Some("status") {
@@ -1827,20 +1818,22 @@ impl InMemoryApiServer {
             }
             apply_merge_patch(&mut after, &filtered_patch);
             preserve_immutable_metadata(&before, &mut after, &key);
+            if requested_mf.is_some() {
+                apply_starting_managed_fields(&before, &mut after, requested_mf.as_ref());
+            }
+            apply_builtin_port_protocol_defaults(&reg.gvr, &mut after);
         }
 
-        if !explicitly_edited_managed_fields {
-            let manager = update_field_manager(parsed);
-            record_update_ownership(
-                &self.registry,
-                reg,
-                &before,
-                &mut after,
-                subresource,
-                &manager,
-                clock,
-            );
-        }
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &before,
+            &mut after,
+            subresource,
+            &manager,
+            clock,
+        );
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1864,7 +1857,7 @@ impl InMemoryApiServer {
             }
         };
 
-        let explicitly_edited_managed_fields = subresource != Some("status")
+        let touched_managed_fields = subresource != Some("status")
             && ops.iter().any(|op| {
                 op.get("path").and_then(Value::as_str).is_some_and(|p| {
                     p == "/metadata/managedFields" || p.starts_with("/metadata/managedFields/")
@@ -1907,20 +1900,23 @@ impl InMemoryApiServer {
                 }
             }
             preserve_immutable_metadata(&before, &mut after, &key);
+            if touched_managed_fields {
+                let requested_mf = after.pointer("/metadata/managedFields").cloned();
+                apply_starting_managed_fields(&before, &mut after, requested_mf.as_ref());
+            }
+            apply_builtin_port_protocol_defaults(&reg.gvr, &mut after);
         }
 
-        if !explicitly_edited_managed_fields {
-            let manager = update_field_manager(parsed);
-            record_update_ownership(
-                &self.registry,
-                reg,
-                &before,
-                &mut after,
-                subresource,
-                &manager,
-                clock,
-            );
-        }
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &before,
+            &mut after,
+            subresource,
+            &manager,
+            clock,
+        );
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1983,7 +1979,12 @@ impl InMemoryApiServer {
         }
 
         // Apply endpoint isolation to the SSA patch payload.
-        let scoped_patch = isolate_ssa_patch(patch_obj, reg.has_status_subresource, subresource);
+        let mut scoped_patch =
+            isolate_ssa_patch(patch_obj, reg.has_status_subresource, subresource);
+
+        if subresource != Some("status") {
+            apply_builtin_port_protocol_defaults_map(&reg.gvr, &mut scoped_patch);
+        }
 
         // Validate EVERY list topology encountered in the patch before mutating.
         if let Err(err) = validate_ssa_value_topologies(&self.registry, &reg.gvr, &scoped_patch, "")
@@ -2006,6 +2007,17 @@ impl InMemoryApiServer {
             Value::Object(base)
         });
 
+        // Fail closed before mutation if any live MapByKeys element touched by
+        // this patch is missing a required merge key.
+        if existed
+            && let Err(err) =
+                validate_ssa_live_map_keys(&self.registry, &reg.gvr, &scoped_patch, &before, "")
+        {
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+
         let sub_key = subresource.unwrap_or("");
         let mut managed = parse_managed_fields(&before);
         let managed_before = serialize_managed_fields_without_time(&managed);
@@ -2019,13 +2031,11 @@ impl InMemoryApiServer {
             .map(|e| e.fields_v1.clone())
             .unwrap_or_default();
 
-        // Lazily attribute pre-existing unowned fields (e.g., seeded objects)
-        // to `before-first-apply` (operation = "Update") so non-forced SSA
-        // detects conflicts and omitted-field pruning preserves them.
+        // Matches Kubernetes v1.34 skipNonAppliedManager.Apply: synthesize
+        // `before-first-apply` (operation = "Update") ONLY when the object has
+        // zero managers at all (`managed.is_empty()`).
         if existed
-            && !managed
-                .iter()
-                .any(|e| subresources_overlap(&e.subresource, sub_key))
+            && managed.is_empty()
             && let Some(before_obj) = before.as_object()
         {
             let before_scoped =
@@ -2049,6 +2059,19 @@ impl InMemoryApiServer {
 
         // Validate list topologies across previously owned fields being pruned.
         if let Err(err) = validate_fields_v1_topologies(&self.registry, &reg.gvr, &old_fields, "") {
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if existed
+            && let Err(err) = validate_live_map_keys_for_fields_v1(
+                &self.registry,
+                &reg.gvr,
+                &old_fields,
+                &before,
+                "",
+            )
+        {
             let msg = err.0.clone();
             self.latch_modeling_gap(err);
             return status_response(500, "InternalError", &msg);
@@ -2582,8 +2605,9 @@ impl InMemoryApiServer {
         if eq_without_rv_and_managed(&before, after)
             && !(deleting && was_finalized && !now_finalized)
         {
-            if before.pointer("/metadata/managedFields") != after.pointer("/metadata/managedFields")
-            {
+            let before_mf = serialize_managed_fields_without_time(&parse_managed_fields(&before));
+            let after_mf = serialize_managed_fields_without_time(&parse_managed_fields(after));
+            if before_mf != after_mf {
                 let rv = self.alloc_rv();
                 ensure_metadata(ensure_object(after))
                     .insert("resourceVersion".into(), Value::String(rv.to_string()));
@@ -3529,6 +3553,150 @@ fn serialize_managed_fields_without_time(entries: &[ManagedFieldEntry]) -> Vec<V
     vals
 }
 
+fn try_parse_managed_fields(arr: &[Value]) -> Option<Vec<ManagedFieldEntry>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let m = v.as_object()?;
+        let manager = m.get("manager")?.as_str()?.trim();
+        if manager.is_empty() {
+            return None;
+        }
+        let operation = match m.get("operation") {
+            Some(op) => op.as_str()?.to_string(),
+            None => "Apply".to_string(),
+        };
+        let api_version = match m.get("apiVersion") {
+            Some(av) => av.as_str()?.to_string(),
+            None => String::new(),
+        };
+        let subresource = match m.get("subresource") {
+            Some(sr) => sr.as_str()?.to_string(),
+            None => String::new(),
+        };
+        let fields_type = match m.get("fieldsType") {
+            Some(ft) => ft.as_str()?.to_string(),
+            None => "FieldsV1".to_string(),
+        };
+        let fields_v1 = match m.get("fieldsV1") {
+            Some(fv) => fv.as_object()?.clone(),
+            None => Map::new(),
+        };
+        let time = match m.get("time") {
+            Some(t) => Some(t.as_str()?.to_string()),
+            None => None,
+        };
+        out.push(ManagedFieldEntry {
+            manager: manager.to_string(),
+            operation,
+            api_version,
+            subresource,
+            fields_type,
+            fields_v1,
+            time,
+        });
+    }
+    Some(out)
+}
+
+fn restore_live_managed_fields(before: &Value, after: &mut Value) {
+    let meta = ensure_metadata(ensure_object(after));
+    match before.pointer("/metadata/managedFields").cloned() {
+        Some(mf) => {
+            meta.insert("managedFields".into(), mf);
+        }
+        None => {
+            meta.remove("managedFields");
+        }
+    }
+}
+
+/// Resolves the starting `managedFields` for an `Update`-style write following
+/// Kubernetes v1.34 `decodeLiveOrNew` semantics:
+/// - `[]` or `[{}]` explicitly resets managers to empty.
+/// - omitted/`null`/undecodable falls back to live `before` managers.
+/// - a valid non-empty array matching live (ignoring timestamps) restores live
+///   verbatim so read-modify-write never triggers timestamp-only churn.
+/// - a valid non-empty array differing from live is used as the starting set.
+fn apply_starting_managed_fields(before: &Value, after: &mut Value, requested: Option<&Value>) {
+    match requested {
+        None | Some(Value::Null) => restore_live_managed_fields(before, after),
+        Some(Value::Array(arr))
+            if arr.is_empty()
+                || (arr.len() == 1 && arr[0].as_object().is_some_and(Map::is_empty)) =>
+        {
+            ensure_metadata(ensure_object(after)).remove("managedFields");
+        }
+        Some(Value::Array(arr)) => match try_parse_managed_fields(arr) {
+            Some(entries) => {
+                let req_norm = serialize_managed_fields_without_time(&entries);
+                let live_norm =
+                    serialize_managed_fields_without_time(&parse_managed_fields(before));
+                if req_norm == live_norm {
+                    restore_live_managed_fields(before, after);
+                } else {
+                    ensure_metadata(ensure_object(after))
+                        .insert("managedFields".into(), serialize_managed_fields(&entries));
+                }
+            }
+            None => restore_live_managed_fields(before, after),
+        },
+        Some(_) => restore_live_managed_fields(before, after),
+    }
+}
+
+fn default_ports_protocol_tcp(ports: &mut [Value]) {
+    for port in ports {
+        if let Some(pm) = port.as_object_mut()
+            && pm.get("protocol").is_none_or(Value::is_null)
+        {
+            pm.insert("protocol".into(), Value::String("TCP".into()));
+        }
+    }
+}
+
+fn apply_builtin_port_protocol_defaults(gvr: &GvrSelector, obj: &mut Value) {
+    if let Some(map) = obj.as_object_mut() {
+        apply_builtin_port_protocol_defaults_map(gvr, map);
+    }
+}
+
+fn apply_builtin_port_protocol_defaults_map(gvr: &GvrSelector, map: &mut Map<String, Value>) {
+    if gvr.group.is_empty() && gvr.version == "v1" && gvr.resource == "services" {
+        if let Some(ports) = map
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+            .and_then(|spec| spec.get_mut("ports"))
+            .and_then(Value::as_array_mut)
+        {
+            default_ports_protocol_tcp(ports);
+        }
+    } else if gvr.group == "apps"
+        && gvr.version == "v1"
+        && gvr.resource == "deployments"
+        && let Some(pod_spec) = map
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+            .and_then(|spec| spec.get_mut("template"))
+            .and_then(Value::as_object_mut)
+            .and_then(|tmpl| tmpl.get_mut("spec"))
+            .and_then(Value::as_object_mut)
+    {
+        for field in ["containers", "initContainers", "ephemeralContainers"] {
+            if let Some(containers) = pod_spec.get_mut(field).and_then(Value::as_array_mut) {
+                for container in containers {
+                    if let Some(ports) = container
+                        .as_object_mut()
+                        .and_then(|c| c.get_mut("ports"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        default_ports_protocol_tcp(ports);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn isolate_ssa_patch(
     patch_obj: &Map<String, Value>,
     has_status_subresource: bool,
@@ -3614,7 +3782,7 @@ fn validate_ssa_value_topologies(
                                 ))
                             })?;
                             for key_name in keys {
-                                if !em.contains_key(key_name) {
+                                if !em.get(key_name).is_some_and(|v| !v.is_null()) {
                                     return Err(Inconclusive(format!(
                                         "missing map key {key_name:?} in SSA list at {child_ptr} for {gvr}"
                                     )));
@@ -3626,6 +3794,127 @@ fn validate_ssa_value_topologies(
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_live_map_keys_in_array(
+    gvr: &GvrSelector,
+    child_ptr: &str,
+    keys: &[String],
+    live_arr: &[Value],
+) -> Result<(), Inconclusive> {
+    for live_elem in live_arr {
+        let lm = live_elem.as_object().ok_or_else(|| {
+            Inconclusive(format!(
+                "non-object live element in MapByKeys list at {child_ptr} for {gvr}"
+            ))
+        })?;
+        for key_name in keys {
+            if !lm.get(key_name).is_some_and(|v| !v.is_null()) {
+                return Err(Inconclusive(format!(
+                    "missing map key {key_name:?} in live MapByKeys list at {child_ptr} for {gvr}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ssa_live_map_keys(
+    registry: &ResourceRegistry,
+    gvr: &GvrSelector,
+    patch: &Map<String, Value>,
+    live: &Value,
+    norm_ptr: &str,
+) -> Result<(), Inconclusive> {
+    let Some(live_obj) = live.as_object() else {
+        return Ok(());
+    };
+    for (k, pv) in patch {
+        let Some(lv) = live_obj.get(k) else {
+            continue;
+        };
+        let child_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(k));
+        match pv {
+            Value::Object(pm) => {
+                validate_ssa_live_map_keys(registry, gvr, pm, lv, &child_ptr)?;
+            }
+            Value::Array(patch_arr) => {
+                if let Some(ListTopology::MapByKeys(keys)) = registry.list_topology(gvr, &child_ptr)
+                    && let Some(live_arr) = lv.as_array()
+                {
+                    validate_live_map_keys_in_array(gvr, &child_ptr, keys, live_arr)?;
+                    for patch_elem in patch_arr {
+                        let Some(pm) = patch_elem.as_object() else {
+                            continue;
+                        };
+                        let kkey = format_map_key(pm, keys);
+                        if let Some(live_elem) = live_arr.iter().find(|le| {
+                            le.as_object()
+                                .is_some_and(|lm| element_matches_map_key(lm, keys, &kkey))
+                        }) {
+                            validate_ssa_live_map_keys(registry, gvr, pm, live_elem, &child_ptr)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_live_map_keys_for_fields_v1(
+    registry: &ResourceRegistry,
+    gvr: &GvrSelector,
+    fields: &Map<String, Value>,
+    live: &Value,
+    norm_ptr: &str,
+) -> Result<(), Inconclusive> {
+    let Some(live_obj) = live.as_object() else {
+        return Ok(());
+    };
+    for (fkey, fv) in fields {
+        let Some(field_name) = fkey.strip_prefix("f:") else {
+            continue;
+        };
+        let Some(sub) = fv.as_object() else {
+            continue;
+        };
+        if sub.is_empty() {
+            continue;
+        }
+        let Some(lv) = live_obj.get(field_name) else {
+            continue;
+        };
+        let child_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(field_name));
+        if lv.is_object() {
+            validate_live_map_keys_for_fields_v1(registry, gvr, sub, lv, &child_ptr)?;
+        } else if let Some(live_arr) = lv.as_array()
+            && let Some(ListTopology::MapByKeys(keys)) = registry.list_topology(gvr, &child_ptr)
+        {
+            validate_live_map_keys_in_array(gvr, &child_ptr, keys, live_arr)?;
+            for (kkey, elem_fv) in sub {
+                if !kkey.starts_with("k:") {
+                    continue;
+                }
+                let Some(elem_sub) = elem_fv.as_object() else {
+                    continue;
+                };
+                if elem_sub.is_empty() {
+                    continue;
+                }
+                if let Some(live_elem) = live_arr.iter().find(|le| {
+                    le.as_object()
+                        .is_some_and(|lm| element_matches_map_key(lm, keys, kkey))
+                }) {
+                    validate_live_map_keys_for_fields_v1(
+                        registry, gvr, elem_sub, live_elem, &child_ptr,
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -4021,7 +4310,10 @@ fn extract_fields_v1_best_effort(
                             ok = false;
                             break;
                         };
-                        if !keys.iter().all(|key_name| em.contains_key(key_name)) {
+                        if !keys
+                            .iter()
+                            .all(|key_name| em.get(key_name).is_some_and(|v| !v.is_null()))
+                        {
                             ok = false;
                             break;
                         }
@@ -4063,6 +4355,27 @@ fn scope_object_for_ownership(
         .unwrap_or_default()
 }
 
+fn index_map_by_keys<'a>(
+    arr: &'a [Value],
+    keys: &[String],
+) -> Option<BTreeMap<String, &'a Map<String, Value>>> {
+    let mut map = BTreeMap::new();
+    for elem in arr {
+        let em = elem.as_object()?;
+        if !keys
+            .iter()
+            .all(|key_name| em.get(key_name).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+        let kkey = format_map_key(em, keys);
+        if map.insert(kkey, em).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
 fn compute_update_field_deltas(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
@@ -4088,10 +4401,10 @@ fn compute_update_field_deltas(
                 let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
                 union_fields_v1(added_or_modified, &extracted);
             }
-            (Some(bv), None) => {
-                let single = Map::from_iter([(k.to_string(), bv.clone())]);
-                let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
-                union_fields_v1(removed, &extracted);
+            (Some(_), None) => {
+                // Empty object instructs subtract_fields_v1 to drop the entire
+                // field (and any nested ownership) from prior owners.
+                removed.insert(fkey, Value::Object(Map::new()));
             }
             (Some(bv), Some(av)) if bv == av => {}
             (Some(Value::Object(bm)), Some(Value::Object(am))) => {
@@ -4113,7 +4426,110 @@ fn compute_update_field_deltas(
                     removed.insert(fkey, Value::Object(child_rem));
                 }
             }
+            (Some(Value::Array(ba)), Some(Value::Array(aa))) => {
+                match registry.list_topology(gvr, &child_ptr) {
+                    Some(ListTopology::Set) => {
+                        let mut child_add = Map::new();
+                        let mut child_rem = Map::new();
+                        for elem in aa {
+                            if !ba.contains(elem) {
+                                let vkey = format!(
+                                    "v:{}",
+                                    serde_json::to_string(elem).unwrap_or_default()
+                                );
+                                child_add.insert(vkey, Value::Object(Map::new()));
+                            }
+                        }
+                        for elem in ba {
+                            if !aa.contains(elem) {
+                                let vkey = format!(
+                                    "v:{}",
+                                    serde_json::to_string(elem).unwrap_or_default()
+                                );
+                                child_rem.insert(vkey, Value::Object(Map::new()));
+                            }
+                        }
+                        if !child_add.is_empty() {
+                            added_or_modified.insert(fkey.clone(), Value::Object(child_add));
+                        }
+                        if !child_rem.is_empty() {
+                            removed.insert(fkey, Value::Object(child_rem));
+                        }
+                    }
+                    Some(ListTopology::MapByKeys(list_keys)) => {
+                        if let (Some(bmap), Some(amap)) = (
+                            index_map_by_keys(ba, list_keys),
+                            index_map_by_keys(aa, list_keys),
+                        ) {
+                            let mut all_kkeys: BTreeSet<&str> = BTreeSet::new();
+                            for kk in bmap.keys() {
+                                all_kkeys.insert(kk.as_str());
+                            }
+                            for kk in amap.keys() {
+                                all_kkeys.insert(kk.as_str());
+                            }
+                            let mut child_add = Map::new();
+                            let mut child_rem = Map::new();
+                            for kk in all_kkeys {
+                                match (bmap.get(kk), amap.get(kk)) {
+                                    (None, Some(am)) => {
+                                        let inner = extract_fields_v1_best_effort(
+                                            registry, gvr, am, &child_ptr,
+                                        );
+                                        child_add.insert(kk.to_string(), Value::Object(inner));
+                                    }
+                                    (Some(_), None) => {
+                                        // Empty map deletes the entire `k:...` entry
+                                        // from prior owners so stale ownership cannot
+                                        // linger after an item is removed.
+                                        child_rem.insert(kk.to_string(), Value::Object(Map::new()));
+                                    }
+                                    (Some(bm), Some(am)) if bm == am => {}
+                                    (Some(bm), Some(am)) => {
+                                        let mut elem_add = Map::new();
+                                        let mut elem_rem = Map::new();
+                                        compute_update_field_deltas(
+                                            registry,
+                                            gvr,
+                                            bm,
+                                            am,
+                                            &child_ptr,
+                                            &mut elem_add,
+                                            &mut elem_rem,
+                                        );
+                                        if !elem_add.is_empty() {
+                                            child_add
+                                                .insert(kk.to_string(), Value::Object(elem_add));
+                                        }
+                                        if !elem_rem.is_empty() {
+                                            child_rem
+                                                .insert(kk.to_string(), Value::Object(elem_rem));
+                                        }
+                                    }
+                                    (None, None) => {}
+                                }
+                            }
+                            if !child_add.is_empty() {
+                                added_or_modified.insert(fkey.clone(), Value::Object(child_add));
+                            }
+                            if !child_rem.is_empty() {
+                                removed.insert(fkey, Value::Object(child_rem));
+                            }
+                        } else {
+                            removed.insert(fkey.clone(), Value::Object(Map::new()));
+                            added_or_modified.insert(fkey, Value::Object(Map::new()));
+                        }
+                    }
+                    Some(ListTopology::Atomic) | None => {
+                        removed.insert(fkey.clone(), Value::Object(Map::new()));
+                        added_or_modified.insert(fkey, Value::Object(Map::new()));
+                    }
+                }
+            }
             (Some(_), Some(av)) => {
+                // Scalar change or shape change (e.g., object <-> scalar/array):
+                // clear prior owners at fkey before recording the new shape.
+                removed.insert(fkey.clone(), Value::Object(Map::new()));
                 let single = Map::from_iter([(k.to_string(), av.clone())]);
                 let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
                 union_fields_v1(added_or_modified, &extracted);
@@ -4129,7 +4545,7 @@ fn union_fields_v1(target: &mut Map<String, Value>, delta: &Map<String, Value>) 
             (Some(Value::Object(tm)), Value::Object(dm)) => {
                 if dm.is_empty() {
                     tm.clear();
-                } else if !tm.is_empty() {
+                } else {
                     union_fields_v1(tm, dm);
                 }
             }
@@ -4197,24 +4613,11 @@ fn record_update_ownership(
     }
 
     let mut managed = parse_managed_fields(after);
-    if !before.is_null()
-        && !before_scoped.is_empty()
-        && !managed
-            .iter()
-            .any(|e| subresources_overlap(&e.subresource, sub_key))
-    {
-        let bfa_fields = extract_fields_v1_best_effort(registry, &reg.gvr, &before_scoped, "");
-        if !bfa_fields.is_empty() {
-            managed.push(ManagedFieldEntry {
-                manager: "before-first-apply".into(),
-                operation: "Update".into(),
-                api_version: reg.gvr.api_version(),
-                subresource: sub_key.to_string(),
-                fields_type: "FieldsV1".into(),
-                fields_v1: bfa_fields,
-                time: None,
-            });
-        }
+    if !before.is_null() && managed.is_empty() {
+        // Matches Kubernetes v1.34 skipNonAppliedManager.Update: do not start
+        // tracking updates on an existing object with no managedFields until its
+        // first Apply (which will synthesize `before-first-apply` over live fields).
+        return;
     }
     for entry in &mut managed {
         if !subresources_overlap(&entry.subresource, sub_key) {
@@ -4398,11 +4801,15 @@ fn prune_ssa_array(
                             continue;
                         }
                         if let Some(elem_mut) = live_arr[idx].as_object_mut() {
+                            let mut prunable_old = old_elem.clone();
+                            for key_name in keys {
+                                prunable_old.remove(&format!("f:{key_name}"));
+                            }
                             prune_ssa_omitted(
                                 registry,
                                 gvr,
                                 elem_mut,
-                                old_elem,
+                                &prunable_old,
                                 &Map::new(),
                                 &elem_others,
                                 norm_ptr,
