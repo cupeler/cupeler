@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
@@ -459,10 +459,12 @@ struct ServerRestoreGuard<'a> {
     slot: Arc<Mutex<Option<InMemoryApiServer>>>,
     clock_slot: Arc<Mutex<Option<ClockSnapshot>>>,
     mode: Arc<Mutex<ActiveTransport>>,
+    active_run_id: Arc<AtomicU64>,
 }
 
 impl Drop for ServerRestoreGuard<'_> {
     fn drop(&mut self) {
+        self.active_run_id.store(0, Ordering::SeqCst);
         if let Some(restored) = lock_unpoison(&self.slot).take() {
             *self.target = restored;
         }
@@ -475,11 +477,16 @@ impl Drop for ServerRestoreGuard<'_> {
 /// a [`kube::Client`] wired directly to a temporarily slotted
 /// [`InMemoryApiServer`].
 pub struct KubeHarness {
+    default_ns: String,
+    paused: bool,
     rt: tokio::runtime::Runtime,
+    baseline_alive_tasks: usize,
     slot: Arc<Mutex<Option<InMemoryApiServer>>>,
     clock: Arc<Mutex<Option<ClockSnapshot>>>,
     mode: Arc<Mutex<ActiveTransport>>,
     in_flight_mutating: Arc<AtomicUsize>,
+    active_run_id: Arc<AtomicU64>,
+    next_run_id: u64,
     client: kube::Client,
 }
 
@@ -500,10 +507,9 @@ impl KubeHarness {
     /// runtime (never `start_paused`, even when `paused-time` is enabled).
     #[must_use]
     pub fn new(default_ns: impl Into<String>) -> Self {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("build current_thread tokio runtime");
-        Self::with_runtime(rt, default_ns.into())
+        let default_ns = default_ns.into();
+        let rt = Self::build_runtime(false);
+        Self::with_runtime(rt, default_ns, false)
     }
 
     /// Creates a new [`KubeHarness`] backed by a `current_thread` Tokio
@@ -512,33 +518,50 @@ impl KubeHarness {
     #[cfg(feature = "paused-time")]
     #[must_use]
     pub fn new_paused(default_ns: impl Into<String>) -> Self {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .expect("build paused current_thread tokio runtime");
-        Self::with_runtime(rt, default_ns.into())
+        let default_ns = default_ns.into();
+        let rt = Self::build_runtime(true);
+        Self::with_runtime(rt, default_ns, true)
     }
 
-    fn with_runtime(rt: tokio::runtime::Runtime, default_ns: String) -> Self {
+    fn build_runtime(paused: bool) -> tokio::runtime::Runtime {
+        #[cfg(feature = "paused-time")]
+        if paused {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused current_thread tokio runtime");
+        }
+        let _ = paused;
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current_thread tokio runtime")
+    }
+
+    fn with_runtime(rt: tokio::runtime::Runtime, default_ns: String, paused: bool) -> Self {
         let slot: Arc<Mutex<Option<InMemoryApiServer>>> = Arc::new(Mutex::new(None));
         let clock: Arc<Mutex<Option<ClockSnapshot>>> = Arc::new(Mutex::new(None));
         let mode: Arc<Mutex<ActiveTransport>> = Arc::new(Mutex::new(ActiveTransport::Idle));
         let in_flight_mutating = Arc::new(AtomicUsize::new(0));
+        let active_run_id = Arc::new(AtomicU64::new(0));
 
         let svc_slot = Arc::clone(&slot);
         let svc_clock = Arc::clone(&clock);
         let svc_mode = Arc::clone(&mode);
         let svc_in_flight = Arc::clone(&in_flight_mutating);
+        let svc_active_run = Arc::clone(&active_run_id);
 
         let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let call_run_id = svc_active_run.load(Ordering::SeqCst);
+            let is_orphan = call_run_id == 0;
+
             // Detect concurrent in-flight mutating overlap synchronously at
             // Service::call (before returning the async future) so
             // tokio::join! fan-out dispatched via tower::buffer::Buffer is
             // caught even if the caller drops or swallows errors.
             let is_mutating = matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
             let mut in_flight_guard = None;
-            if is_mutating {
+            if !is_orphan && is_mutating {
                 let prev = svc_in_flight.fetch_add(1, Ordering::SeqCst);
                 if prev >= 1
                     && let Some(server) = lock_unpoison(&svc_slot).as_mut()
@@ -557,9 +580,21 @@ impl KubeHarness {
             let slot = Arc::clone(&svc_slot);
             let clock = Arc::clone(&svc_clock);
             let mode = Arc::clone(&svc_mode);
+            let active_run = Arc::clone(&svc_active_run);
 
             async move {
                 let _guard = in_flight_guard;
+                if is_orphan || active_run.load(Ordering::SeqCst) != call_run_id {
+                    if let Some(server) = lock_unpoison(&slot).as_mut() {
+                        server.latch_modeling_gap(Inconclusive(
+                            "request from a previous run or leaked background task intercepted"
+                                .into(),
+                        ));
+                    }
+                    return Ok::<_, Infallible>(build_http_response(&internal_error_response(
+                        "orphaned request from a previous run rejected",
+                    )));
+                }
                 let captured = capture_http_request(req).await;
                 let (captured, body_err) = match captured {
                     Ok(c) => (c, None),
@@ -580,6 +615,20 @@ impl KubeHarness {
                     }
                     return Ok::<_, Infallible>(build_http_response(&internal_error_response(
                         "failed to collect request body",
+                    )));
+                }
+
+                // Re-verify run ID right before dispatching in case a task was
+                // resumed after its originating run ended.
+                if active_run.load(Ordering::SeqCst) != call_run_id {
+                    if let Some(server) = lock_unpoison(&slot).as_mut() {
+                        server.latch_modeling_gap(Inconclusive(
+                            "request from a previous run or leaked background task intercepted"
+                                .into(),
+                        ));
+                    }
+                    return Ok::<_, Infallible>(build_http_response(&internal_error_response(
+                        "orphaned request from a previous run rejected",
                     )));
                 }
 
@@ -691,17 +740,32 @@ impl KubeHarness {
 
         let client = {
             let _enter = rt.enter();
-            kube::Client::new(svc, default_ns)
+            kube::Client::new(svc, default_ns.clone())
         };
+        rt.block_on(tokio::task::yield_now());
+        let baseline_alive_tasks = rt.metrics().num_alive_tasks();
 
         Self {
+            default_ns,
+            paused,
             rt,
+            baseline_alive_tasks,
             slot,
             clock,
             mode,
             in_flight_mutating,
+            active_run_id,
+            next_run_id: 0,
             client,
         }
+    }
+
+    fn rebuild_runtime(&mut self) {
+        let next_run_id = self.next_run_id;
+        let rt = Self::build_runtime(self.paused);
+        let mut fresh = Self::with_runtime(rt, self.default_ns.clone(), self.paused);
+        fresh.next_run_id = next_run_id;
+        *self = fresh;
     }
 
     /// Returns a cloned [`kube::Client`] bound to this harness's service slot.
@@ -712,13 +776,14 @@ impl KubeHarness {
 
     /// Moves `server` into this harness for the duration of `f` in
     /// [`TransportMode::Atomic`], restoring it via a `Drop` guard (even on
-    /// panic) and checking [`InMemoryApiServer::take_modeling_gap`] before
-    /// returning.
+    /// panic) and checking [`InMemoryApiServer::take_modeling_gap`] and leaked
+    /// background tasks before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`Inconclusive`] if any modeling gap or concurrent mutating
-    /// overlap was latched during `f` (even if `f` returned `Ok`).
+    /// Returns [`Inconclusive`] if any modeling gap, concurrent mutating
+    /// overlap, or leaked `tokio::spawn` background task was detected during
+    /// `f` (even if `f` returned `Ok`).
     pub fn run_atomic<I, F, R>(
         &mut self,
         server: &mut InMemoryApiServer,
@@ -729,6 +794,9 @@ impl KubeHarness {
     where
         F: AsyncFnOnce(kube::Client, &dyn Clock, &I) -> R,
     {
+        if self.rt.metrics().num_alive_tasks() > self.baseline_alive_tasks {
+            self.rebuild_runtime();
+        }
         debug_assert!(
             lock_unpoison(&self.slot).is_none(),
             "harness slot must be empty on entry"
@@ -738,6 +806,9 @@ impl KubeHarness {
             0,
             "in_flight_mutating must be 0 on entry"
         );
+
+        self.next_run_id = self.next_run_id.wrapping_add(1).max(1);
+        self.active_run_id.store(self.next_run_id, Ordering::SeqCst);
 
         let moved = std::mem::take(server);
         *lock_unpoison(&self.slot) = Some(moved);
@@ -754,6 +825,7 @@ impl KubeHarness {
                 slot: Arc::clone(&self.slot),
                 clock_slot: Arc::clone(&self.clock),
                 mode: Arc::clone(&self.mode),
+                active_run_id: Arc::clone(&self.active_run_id),
             };
             self.rt.block_on(f(client, clock, input))
         };
@@ -763,7 +835,18 @@ impl KubeHarness {
             "harness slot must be empty on exit"
         );
         if let Some(gap) = server.take_modeling_gap() {
+            if self.rt.metrics().num_alive_tasks() > self.baseline_alive_tasks {
+                self.rebuild_runtime();
+            }
             return Err(gap);
+        }
+        let alive = self.rt.metrics().num_alive_tasks();
+        if alive > self.baseline_alive_tasks {
+            let leaked = alive - self.baseline_alive_tasks;
+            self.rebuild_runtime();
+            return Err(Inconclusive(format!(
+                "reconciler left {leaked} leaked background task(s) alive after completion"
+            )));
         }
         Ok(result)
     }
@@ -780,8 +863,8 @@ impl KubeHarness {
     /// # Errors
     ///
     /// Returns [`Inconclusive`] if a modeling gap was latched (checked first,
-    /// before replay errors), or if replay verification / clock consumption
-    /// fails.
+    /// before replay errors), if leaked `tokio::spawn` background tasks remain
+    /// after completion, or if replay verification / clock consumption fails.
     pub fn run_step<I, F, R>(
         &mut self,
         server: &mut InMemoryApiServer,
@@ -793,6 +876,9 @@ impl KubeHarness {
         I: Clone,
         F: AsyncFnOnce(kube::Client, &dyn Clock, &I) -> R,
     {
+        if self.rt.metrics().num_alive_tasks() > self.baseline_alive_tasks {
+            self.rebuild_runtime();
+        }
         debug_assert!(
             lock_unpoison(&self.slot).is_none(),
             "harness slot must be empty on entry"
@@ -841,6 +927,9 @@ impl KubeHarness {
             step_error: None,
         });
 
+        self.next_run_id = self.next_run_id.wrapping_add(1).max(1);
+        self.active_run_id.store(self.next_run_id, Ordering::SeqCst);
+
         let moved = std::mem::take(server);
         *lock_unpoison(&self.slot) = Some(moved);
         *lock_unpoison(&self.clock) = Some(live_snapshot);
@@ -853,6 +942,7 @@ impl KubeHarness {
                 slot: Arc::clone(&self.slot),
                 clock_slot: Arc::clone(&self.clock),
                 mode: Arc::clone(&self.mode),
+                active_run_id: Arc::clone(&self.active_run_id),
             };
             let outcome = self.rt.block_on(async {
                 let mut notified = pin!(pause_notify.notified());
@@ -895,7 +985,18 @@ impl KubeHarness {
         // Always check latched modeling gaps FIRST (even if the reconciler
         // swallowed an error or paused on a later request).
         if let Some(gap) = server.take_modeling_gap() {
+            if self.rt.metrics().num_alive_tasks() > self.baseline_alive_tasks {
+                self.rebuild_runtime();
+            }
             return Err(gap);
+        }
+        let alive = self.rt.metrics().num_alive_tasks();
+        if alive > self.baseline_alive_tasks {
+            let leaked = alive - self.baseline_alive_tasks;
+            self.rebuild_runtime();
+            return Err(Inconclusive(format!(
+                "reconciler left {leaked} leaked background task(s) alive after completion"
+            )));
         }
         if let Some(err) = finished_state.step_error {
             return Err(err);

@@ -2,7 +2,7 @@
 
 - **Branch:** `antigravity/cip-0001-phase2-cupeler-k8s-model`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** PR #12 open; Round 1 Astra P1 finding fixed and verified.
+- **Status:** PR #12 open; Round 1 (Astra P1) and Round 2 (Claude 7 blocking + non-blocking improvements) fixed and verified.
 
 ## Architecture: `crates/cupeler-k8s-model`
 
@@ -15,8 +15,8 @@
   - `clock`: `Clock`, `ManualClock`, `SystemClock`, and `format_unix_secs_rfc3339`.
   - `oracle`: `OracleSanitizeConfig`, `RecoveryEvidence`, `apply_status_strip_rule`, and `clean_cluster_for_oracle`.
 - Dev-only feature-gated modules (`test-harness`, plus optional `paused-time` enabling `tokio/test-util`; strictly for `[dev-dependencies]`):
-  - `api_server`: value-owned in-memory Kubernetes API server (`InMemoryApiServer`, `ResourceRegistry`, `RvDomainTable`, `CounterDomainTable`, `ApiFault`, `WatchDelta`, `TimeRelations`, RBAC hook).
-  - `harness`: `KubeHarness`, `TransportMode`, request/exchange recording and replay utilities.
+  - `api_server`: value-owned in-memory Kubernetes API server (`InMemoryApiServer`, `ResourceRegistry` via `Arc`, `RvDomainTable`, `CounterDomainTable`, `ApiFault`, `WatchDelta`, `TimeRelations`, RBAC hook).
+  - `harness`: `KubeHarness`, `TransportMode`, request/exchange recording and replay utilities with run-ID isolation and leaked-task detection.
 
 ## `cupeler-core` Migration
 
@@ -37,16 +37,26 @@
 
 ## Review Fixes
 
-- **Round 1 (Astra P1 on `61026bd`):** `InMemoryApiServer::enqueue_initial_list` now clears any stale pre-restart watch queue for `gvr` before building the fresh snapshot `ADDED` queue (and omits empty queue entries when no live objects exist for `gvr`), leaving other GVRs' watch queues untouched. Added regression test `enqueue_initial_list_clears_stale_watch_backlog_and_preserves_other_gvrs`.
+- **Round 1 (Astra P1 on `61026bd` -> `bcaa2dd`):** `InMemoryApiServer::enqueue_initial_list` now clears any stale pre-restart watch queue for `gvr` before building the fresh snapshot `ADDED` queue (and omits empty queue entries when no live objects exist for `gvr`), leaving other GVRs' watch queues untouched. Added regression test `enqueue_initial_list_clears_stale_watch_backlog_and_preserves_other_gvrs`.
+- **Round 2 (Claude review on `bcaa2dd` — 7 blocking + non-blocking improvements):**
+  - Unconditional `PUT` & `POST` RV: added `allow_unconditional_update` (`false` for CRDs, `Lease`, `PodDisruptionBudget`; `true` for `Deployment`, `Service`, `ConfigMap`, `Secret`, `Event`, `HorizontalPodAutoscaler`) rejecting RV-less `PUT` (including `/status` and `/scale`) with `422`; rejected `POST` with non-empty `metadata.resourceVersion` (`400`).
+  - Unmodeled request gap latches: latched `Inconclusive` (HTTP `500`, zero mutation) for `dryRun`, `resourceVersionMatch`, non-`Ignore` `fieldValidation`, `POST` with `metadata.generateName`, `DELETE` collection, unsupported `fieldSelector` keys (while malformed syntax stays `400`), non-`Background` `propagationPolicy`, `orphanDependents`, and `gracePeriodSeconds`.
+  - `Update` ownership tracking for SSA: tracked `(manager, operation, subresource)` across `POST`, `PUT`, merge-patch, JSON-patch, and `/scale` (cross-subresource overlap with main `spec.replicas`), plus lazy `before-first-apply` synthesis in both `handle_ssa_patch` and `record_update_ownership` before stealing deltas on seeded objects.
+  - Leaked `tokio::spawn` isolation: `KubeHarness` now tags each run with `active_run_id`, rejects orphaned requests outside their originating run, checks `rt.metrics().num_alive_tasks()` against `baseline_alive_tasks` after `run_atomic`/`run_step`, rebuilds the runtime on leaks, and returns `Err(Inconclusive)`.
+  - `managedFields`-only SSA applies fall through to `finalize_update` (bumping RV, emitting `MODIFIED` watch, recording ledger write); identical repeats remain no-ops.
+  - `seed_object` raises `self.rv` and `self.next_uid` from seeded numeric RVs and `uid-<N>` UIDs to prevent duplicates.
+  - `project_state_key` returns `Err(gap.clone())` when `modeling_gap` is latched (removed `modeling_gap` from `ServerStateKey`).
+  - Non-blocking & body notes: `loadBalancerSourceRanges` switched to `ListTopology::Atomic`; added `CrdWithoutStatusSubresource` and `SpecOnly` (`PodDisruptionBudget`) generation strategies and kept generation bumping on spec edits while deleting; stripped client-supplied `metadata.deletionTimestamp`; enforced JSON-Patch RV/UID CAS (`409`); required both `patch` + `create` RBAC verbs for SSA create; added `created_or_deleted_objects()`, `inject_write_fault()`, `TimeRelations::with_age_threshold()`, and `Arc<ResourceRegistry>` with `OnceLock` cached default builtins.
+  - Deferred by design: live apiserver SSA parity comparison stays tracked for Phase 4 (`cupeler-kine-harness`); staggered `join!` fan-out stays deferred per CIP-0001 §9 Q4; `cupeler-core` keeps `cupeler_types::ObjectKey`-keyed `StoredObject`/`ClusterSnapshot` so `cupeler-types` has zero dependency on `cupeler-k8s-model`.
 
 ## Verification Results
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`: PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**386 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 14, `cupeler-sandbox` 36, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**392 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 20, `cupeler-sandbox` 36, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.47% lines** [31,344/33,895], **92.32% regions**; `cupeler-k8s-model`: **88.55% lines** [4,472/5,050]; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
-- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 59.81s)
-- Dev-only feature isolation check (`cargo tree`): PASS (negative regex verified non-vacuous against `--features test-harness`)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.41% lines** [32,044/34,675], **92.35% regions**; `cupeler-k8s-model`: **88.70% lines** [5,171/5,830], `api_server.rs`: **87.57% lines**; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
+- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 58.93s)
+- Dev-only feature isolation check (`cargo tree`): PASS
 - Also includes the 3 acknowledged Phase 1 follow-up polish items on `cupeler-esr` (`graph.rs` docstrings, `explore.rs` plain `assert!` + cap-state safety violation preservation, `esr_mutations.rs` tests, `docs/cip-0001-phase1-notes.md`).

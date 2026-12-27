@@ -446,7 +446,7 @@ fn rest_basics_conflicts_selectors_pagination_rbac_and_gc() {
         .collect();
     assert_eq!(not_names, vec!["cm-c"]);
 
-    // Invalid selectors / limit / continue.
+    // Unsupported fieldSelector key latches a modeling gap; malformed syntax returns 400.
     assert_eq!(
         server
             .handle_http(
@@ -459,8 +459,28 @@ fn rest_basics_conflicts_selectors_pagination_rbac_and_gc() {
                 &clock
             )
             .status,
+        500
+    );
+    assert!(
+        server
+            .take_modeling_gap()
+            .is_some_and(|g| g.0.contains("fieldSelector"))
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "GET",
+                    "/api/v1/configmaps?fieldSelector=badterm",
+                    None,
+                    None
+                ),
+                &clock
+            )
+            .status,
         400
     );
+    assert!(server.take_modeling_gap().is_none());
     assert_eq!(
         server
             .handle_http(
@@ -607,7 +627,7 @@ fn rest_basics_conflicts_selectors_pagination_rbac_and_gc() {
     );
     assert_eq!(
         custom_reg.get(&cluster_gvr).map(|r| r.generation_strategy),
-        Some(GenerationStrategy::NoGeneration)
+        Some(GenerationStrategy::CrdWithoutStatusSubresource)
     );
     let mut cluster_server = InMemoryApiServer::new(custom_reg);
     let cw_resp = cluster_server.handle_http(
@@ -3005,4 +3025,1085 @@ fn timestamp_only_status_rewrite_reports_write_loop() {
         ),
         other => panic!("expected EsrViolation::WriteLoop, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Round 2 Review Regression Tests (Claude findings on bcaa2dd)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round2_unconditional_update_and_post_rv_rejection() {
+    let mut reg = registry_with_crds();
+    let nostat_gvr = GvrSelector::new("example.io", "v1", "nostats");
+    reg.register_crd(nostat_gvr.clone(), "NoStat", true, false, BTreeMap::new());
+    let mut server = InMemoryApiServer::new(reg);
+    let clock = ManualClock::new(1_700_000_000);
+
+    // POST with non-empty metadata.resourceVersion -> 400.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/apis/example.io/v1/namespaces/default/widgets",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "w-bad", "resourceVersion": "5"}})),
+                ),
+                &clock,
+            )
+            .status,
+        400
+    );
+
+    // CRDs, Leases, PDBs reject PUT without resourceVersion (422) on main and /status.
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "w1");
+    server.seed_object(w_key.clone(), json!({"spec": {"a": 1}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/w1",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "w1"}, "spec": {"a": 2}})),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/w1/status",
+                    Some("application/json"),
+                    Some(&json!({"status": {"phase": "Ready"}})),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    let lease_key = ObjectKey::namespaced(
+        GvrSelector::new("coordination.k8s.io", "v1", "leases"),
+        "default",
+        "l1",
+    );
+    server.seed_object(lease_key, json!({"spec": {"holderIdentity": "a"}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/coordination.k8s.io/v1/namespaces/default/leases/l1",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "l1"}, "spec": {"holderIdentity": "b"}})),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    let pdb_key = ObjectKey::namespaced(
+        GvrSelector::new("policy", "v1", "poddisruptionbudgets"),
+        "default",
+        "p1",
+    );
+    server.seed_object(pdb_key, json!({"spec": {"minAvailable": 1}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/policy/v1/namespaces/default/poddisruptionbudgets/p1",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "p1"}, "spec": {"minAvailable": 2}})),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+
+    // Deployment, Service, ConfigMap, Secret allow unconditional PUT without RV (200).
+    for (gvr, path, body) in [
+        (
+            deploy_gvr(),
+            "/apis/apps/v1/namespaces/default/deployments/d1",
+            json!({"metadata": {"name": "d1"}, "spec": {"replicas": 2}}),
+        ),
+        (
+            svc_gvr(),
+            "/api/v1/namespaces/default/services/s1",
+            json!({"metadata": {"name": "s1"}, "spec": {"type": "ClusterIP"}}),
+        ),
+        (
+            cm_gvr(),
+            "/api/v1/namespaces/default/configmaps/c1",
+            json!({"metadata": {"name": "c1"}, "data": {"k": "v"}}),
+        ),
+        (
+            secret_gvr(),
+            "/api/v1/namespaces/default/secrets/sec1",
+            json!({"metadata": {"name": "sec1"}, "stringData": {"k": "v"}}),
+        ),
+    ] {
+        let name = path.rsplit('/').next().unwrap();
+        server.seed_object(ObjectKey::namespaced(gvr, "default", name), json!({}));
+        assert_eq!(
+            server
+                .handle_http(
+                    &req("PUT", path, Some("application/json"), Some(&body)),
+                    &clock,
+                )
+                .status,
+            200,
+            "expected unconditional PUT 200 for {path}"
+        );
+    }
+
+    // PUT on CRD WITH live resourceVersion succeeds via kube::Client too.
+    let mut harness = KubeHarness::new("default");
+    let w_rv = server.get_object(&w_key).unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/w1",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "w1", "resourceVersion": w_rv}, "spec": {"a": 2}})),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let _ = harness.run_atomic(&mut server, &clock, &(), async |client, _c, ()| {
+        let api: Api<kube::api::DynamicObject> = Api::namespaced_with(
+            client,
+            "default",
+            &kube::discovery::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
+                "example.io",
+                "v1",
+                "Widget",
+            )),
+        );
+        let obj = kube::api::DynamicObject::new(
+            "w1",
+            &kube::discovery::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
+                "example.io",
+                "v1",
+                "Widget",
+            )),
+        );
+        assert!(
+            api.replace("w1", &PostParams::default(), &obj)
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn round2_unmodeled_requests_latch_gaps_and_dry_run_never_mutates() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+    let cm_key = ObjectKey::namespaced(cm_gvr(), "default", "cm1");
+    server.seed_object(cm_key.clone(), json!({"data": {"a": "1"}}));
+    server.reset_step_ledger();
+
+    // 1. dryRun=All on PATCH, POST, DELETE must NOT mutate and must latch gap.
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/api/v1/namespaces/default/configmaps/cm1?dryRun=All",
+                    &json!({"data": {"a": "dry"}}),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(!server.mutated_server());
+    assert_eq!(server.get_object(&cm_key).unwrap()["data"]["a"], json!("1"));
+    assert!(
+        server
+            .take_modeling_gap()
+            .is_some_and(|g| g.0.contains("dryRun"))
+    );
+
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps?dryRun=All",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "cm-dry"}})),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(server.take_modeling_gap().is_some());
+
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "DELETE",
+                    "/api/v1/namespaces/default/configmaps/cm1",
+                    Some("application/json"),
+                    Some(&json!({"dryRun": ["All"]})),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(server.get_object(&cm_key).is_some());
+    assert!(
+        server
+            .take_modeling_gap()
+            .is_some_and(|g| g.0.contains("dryRun"))
+    );
+
+    // 2. POST with metadata.generateName latches gap.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/api/v1/namespaces/default/configmaps",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"generateName": "cm-"}})),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(
+        server
+            .take_modeling_gap()
+            .is_some_and(|g| g.0.contains("generateName"))
+    );
+
+    // 3. DELETE collection latches gap.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "DELETE",
+                    "/api/v1/namespaces/default/configmaps",
+                    None,
+                    None
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(server.get_object(&cm_key).is_some());
+    assert!(
+        server
+            .take_modeling_gap()
+            .is_some_and(|g| g.0.contains("delete_collection"))
+    );
+
+    // 4. resourceVersionMatch & strict fieldValidation latch gaps.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "GET",
+                    "/api/v1/configmaps?resourceVersionMatch=Exact",
+                    None,
+                    None
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(server.take_modeling_gap().is_some());
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/api/v1/namespaces/default/configmaps/cm1?fieldValidation=Strict",
+                    &json!({"data": {"a": "x"}}),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert!(server.take_modeling_gap().is_some());
+
+    // 5. propagationPolicy Foreground / Orphan latch gaps; Background succeeds.
+    for policy in ["Foreground", "Orphan"] {
+        assert_eq!(
+            server
+                .handle_http(
+                    &req(
+                        "DELETE",
+                        "/api/v1/namespaces/default/configmaps/cm1",
+                        Some("application/json"),
+                        Some(&json!({"propagationPolicy": policy})),
+                    ),
+                    &clock,
+                )
+                .status,
+            500
+        );
+        assert!(server.get_object(&cm_key).is_some());
+        assert!(
+            server
+                .take_modeling_gap()
+                .is_some_and(|g| g.0.contains("propagationPolicy"))
+        );
+    }
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "DELETE",
+                    "/api/v1/namespaces/default/configmaps/cm1",
+                    Some("application/json"),
+                    Some(&json!({"propagationPolicy": "Background"})),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert!(server.get_object(&cm_key).is_none());
+}
+
+#[test]
+fn round2_ssa_conflicts_with_update_writers_before_first_apply_and_scale() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // Scenario 1: POST with spec.x = 1, then non-forced SSA spec.x = 2 -> 409.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "POST",
+                    "/apis/example.io/v1/namespaces/default/widgets",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "u1"}, "spec": {"x": 1}})),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u1?fieldManager=ctrl",
+                    &json!({"spec": {"x": 2}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // Scenario 2: SSA spec.y = 1, user merge-patches spec.y = 9, non-forced SSA spec.y = 1 -> 409.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u2?fieldManager=ctrl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u2",
+                    &json!({"spec": {"y": 9}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u2?fieldManager=ctrl",
+                    &json!({"spec": {"y": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // Scenario 3: SSA labels.mine, user patches labels.theirs, SSA omits labels -> keeps labels.theirs!
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u3?fieldManager=ctrl",
+                    &json!({"metadata": {"labels": {"mine": "1"}}, "spec": {"keep": true}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u3",
+                    &json!({"metadata": {"labels": {"theirs": "2"}}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/u3?fieldManager=ctrl",
+                    &json!({"spec": {"keep": true}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let u3_key = ObjectKey::namespaced(widget_gvr(), "default", "u3");
+    let u3 = server.get_object(&u3_key).unwrap();
+    assert!(u3["metadata"]["labels"].get("mine").is_none());
+    assert_eq!(u3["metadata"]["labels"]["theirs"], json!("2"));
+
+    // Scenario 4: seeded object (no managedFields) gets lazy before-first-apply -> non-forced SSA 409.
+    let seed_key = ObjectKey::namespaced(widget_gvr(), "default", "seeded");
+    server.seed_object(seed_key, json!({"spec": {"x": 10}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/seeded?fieldManager=ctrl",
+                    &json!({"spec": {"x": 20}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // Scenario 4b: partial merge-patch on a seeded object keeps untouched seeded fields owned by before-first-apply.
+    let seed_partial_key = ObjectKey::namespaced(widget_gvr(), "default", "seeded-partial");
+    server.seed_object(seed_partial_key, json!({"spec": {"x": 1}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/seeded-partial",
+                    &json!({"spec": {"y": 9}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/seeded-partial?fieldManager=ctrl",
+                    &json!({"spec": {"x": 2}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // Scenario 5: /scale write conflicts with main SSA on spec.replicas.
+    let d_key = ObjectKey::namespaced(deploy_gvr(), "default", "d-scale");
+    server.seed_object(d_key, json!({"spec": {"replicas": 1}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/apps/v1/namespaces/default/deployments/d-scale/scale?fieldManager=hpa",
+                    &json!({"spec": {"replicas": 5}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/apps/v1/namespaces/default/deployments/d-scale?fieldManager=ctrl",
+                    &json!({"spec": {"replicas": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+}
+
+#[test]
+fn round2_spawned_task_leak_is_rejected_and_isolated_from_next_state() {
+    let mut harness = KubeHarness::new("default");
+    let clock = ManualClock::new(1_700_000_000);
+    let mut s1 = InMemoryApiServer::new(registry_with_crds());
+    let mut s2 = InMemoryApiServer::new(registry_with_crds());
+    let cm_key = ObjectKey::namespaced(cm_gvr(), "default", "leak");
+
+    // run_atomic with fire-and-forget tokio::spawn must return Err(Inconclusive)
+    // and never leak into s2.
+    let res = harness.run_atomic(&mut s1, &clock, &(), async |client, _c, ()| {
+        let api: Api<ConfigMap> = Api::namespaced(client, "default");
+        let _handle = tokio::spawn(async move {
+            let mut cm = ConfigMap::default();
+            cm.metadata.name = Some("leak".into());
+            let _ = api.create(&PostParams::default(), &cm).await;
+        });
+    });
+    assert!(res.is_err(), "leaked task in run_atomic must fail closed");
+
+    let s2_res = harness.run_atomic(&mut s2, &clock, &(), async |client, _c, ()| {
+        let api: Api<ConfigMap> = Api::namespaced(client, "default");
+        let _ = api.get_opt("other").await;
+    });
+    assert!(s2_res.is_ok());
+    assert!(s2.get_object(&cm_key).is_none());
+    assert!(!s2.mutated_server());
+
+    // run_step with leaked tokio::spawn must also return Err(Inconclusive) and isolate s2.
+    let replay = StepReplay::new(());
+    let step_res = harness.run_step(&mut s1, &clock, &replay, async |client, _c, ()| {
+        let api: Api<ConfigMap> = Api::namespaced(client, "default");
+        let _handle = tokio::spawn(async move {
+            let mut cm = ConfigMap::default();
+            cm.metadata.name = Some("leak".into());
+            let _ = api.create(&PostParams::default(), &cm).await;
+        });
+    });
+    assert!(
+        step_res.is_err(),
+        "leaked task in run_step must fail closed"
+    );
+    assert!(s2.get_object(&cm_key).is_none());
+}
+
+#[test]
+fn round2_managed_fields_only_apply_seed_counters_and_project_state_key_gap() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "mf");
+
+    // 1. managedFields-only co-ownership apply must bump RV, emit watch, and record write.
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mf?fieldManager=mgr-a",
+                    &json!({"spec": {"x": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let rv1 = server.get_object(&w_key).unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = server.pop_watch(&widget_gvr());
+    server.reset_step_ledger();
+
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mf?fieldManager=mgr-b",
+                    &json!({"spec": {"x": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let rv2 = server.get_object(&w_key).unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(rv1, rv2, "managedFields-only apply must bump RV");
+    assert!(server.mutated_server());
+    assert!(server.pop_watch(&widget_gvr()).is_some());
+
+    // Old rv1 now conflicts with 409.
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/apis/example.io/v1/namespaces/default/widgets/mf",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "mf", "resourceVersion": rv1}, "spec": {"x": 2}})),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // Repeating identical apply from mgr-b stays a no-op (only time would differ).
+    server.reset_step_ledger();
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/mf?fieldManager=mgr-b",
+                    &json!({"spec": {"x": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert!(!server.mutated_server());
+
+    // 2. seed_object raises self.rv and self.next_uid to prevent duplicates.
+    let mut seeded = InMemoryApiServer::new(registry_with_crds());
+    let k1 = ObjectKey::namespaced(cm_gvr(), "default", "s1");
+    let k2 = ObjectKey::namespaced(cm_gvr(), "default", "s2");
+    seeded.seed_object(
+        k1.clone(),
+        json!({"metadata": {"resourceVersion": "3", "uid": "uid-5"}, "data": {"a": "1"}}),
+    );
+    seeded.seed_object(k2.clone(), json!({"data": {"a": "2"}}));
+    assert_eq!(
+        seeded.get_object(&k2).unwrap()["metadata"]["resourceVersion"],
+        json!("4")
+    );
+    assert_eq!(
+        seeded.get_object(&k2).unwrap()["metadata"]["uid"],
+        json!("uid-6")
+    );
+    let _ = seeded.handle_http(
+        &merge_req(
+            "/api/v1/namespaces/default/configmaps/s1",
+            &json!({"data": {"a": "changed"}}),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        seeded.get_object(&k1).unwrap()["metadata"]["resourceVersion"],
+        json!("5")
+    );
+    assert_eq!(
+        seeded
+            .handle_http(
+                &req(
+                    "PUT",
+                    "/api/v1/namespaces/default/configmaps/s1",
+                    Some("application/json"),
+                    Some(&json!({"metadata": {"name": "s1", "resourceVersion": "3"}, "data": {"a": "stale"}})),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 3. project_state_key returns Err(Inconclusive) when a gap is latched directly via handle_http.
+    let mut gap_server = InMemoryApiServer::new(registry_with_crds());
+    let _ = gap_server.handle_http(
+        &ssa_req(
+            "/apis/example.io/v1/namespaces/default/widgets/g1?fieldManager=m",
+            &json!({"spec": {"unknownList": [1, 2]}}),
+        ),
+        &clock,
+    );
+    let err = gap_server
+        .project_state_key(
+            &RvDomainTable::new(),
+            &CounterDomainTable::new(),
+            &TimeRelations::new(1_700_000_000),
+        )
+        .expect_err("latched gap must fail project_state_key");
+    assert!(err.0.contains("unknown SSA list topology"));
+
+    // End-to-end: an EsrModel calling handle_http directly yields Inconclusive(ModelError).
+    #[derive(Clone)]
+    struct DirectHttpGapModel {
+        server: InMemoryApiServer,
+        done: bool,
+    }
+    impl EsrModel for DirectHttpGapModel {
+        type Context = ();
+        type Step = ();
+        type StateKey = cupeler_k8s_model::ServerStateKey;
+        type Observable = bool;
+
+        fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+            self.server.project_state_key(
+                &RvDomainTable::new(),
+                &CounterDomainTable::new(),
+                &TimeRelations::new(1_700_000_000),
+            )
+        }
+        fn observable(&self) -> Self::Observable {
+            self.done
+        }
+        fn enabled(&self) -> Vec<Self::Step> {
+            if self.done { Vec::new() } else { vec![()] }
+        }
+        fn edge_kind(_: &Self::Step) -> EdgeKind {
+            EdgeKind::User
+        }
+        fn apply(&mut self, (): &mut (), _: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+            let clk = ManualClock::new(1_700_000_000);
+            let _ = self.server.handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/g2?fieldManager=m",
+                    &json!({"spec": {"unknownList": [1, 2]}}),
+                ),
+                &clk,
+            );
+            self.done = true;
+            Ok(StepOutcome::no_op())
+        }
+        fn prepare_clean_start(&self) -> Self {
+            self.clone()
+        }
+    }
+    let report = cupeler_esr::explore_model(
+        DirectHttpGapModel {
+            server: InMemoryApiServer::new(registry_with_crds()),
+            done: false,
+        },
+        ExploreConfig {
+            max_states: 16,
+            oracle_max_steps: 8,
+            check_bisimulation: false,
+        },
+    );
+    assert!(matches!(
+        report.outcome,
+        EsrOutcome::Inconclusive {
+            reason: InconclusiveReason::ModelError(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn round2_nonblocking_improvements_and_mutant_killers() {
+    let mut reg = registry_with_crds();
+    let nostat_gvr = GvrSelector::new("example.io", "v1", "nostats");
+    reg.register_crd(nostat_gvr.clone(), "NoStat", true, false, BTreeMap::new());
+    let mut server = InMemoryApiServer::new(reg);
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. Service loadBalancerSourceRanges is Atomic (force=true replaces list).
+    let svc_key = ObjectKey::namespaced(svc_gvr(), "default", "lb");
+    server.handle_http(
+        &ssa_req(
+            "/api/v1/namespaces/default/services/lb?fieldManager=a",
+            &json!({"spec": {"loadBalancerSourceRanges": ["10.0.0.0/8"]}}),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/api/v1/namespaces/default/services/lb?fieldManager=b",
+                    &json!({"spec": {"loadBalancerSourceRanges": ["192.168.0.0/16"]}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/api/v1/namespaces/default/services/lb?fieldManager=b&force=true",
+                    &json!({"spec": {"loadBalancerSourceRanges": ["192.168.0.0/16"]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&svc_key).unwrap()["spec"]["loadBalancerSourceRanges"],
+        json!(["192.168.0.0/16"])
+    );
+
+    // 2. Generation strategies: CRD w/o /status, PDB SpecOnly, and spec edit while deleting.
+    let ns_key = ObjectKey::namespaced(nostat_gvr, "default", "n1");
+    server.seed_object(ns_key.clone(), json!({"data": {"a": "1"}}));
+    server.handle_http(
+        &merge_req(
+            "/apis/example.io/v1/namespaces/default/nostats/n1",
+            &json!({"data": {"a": "2"}}),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        server.get_object(&ns_key).unwrap()["metadata"]["generation"],
+        json!(2)
+    );
+
+    let pdb_key = ObjectKey::namespaced(
+        GvrSelector::new("policy", "v1", "poddisruptionbudgets"),
+        "default",
+        "pdb1",
+    );
+    server.seed_object(pdb_key.clone(), json!({"spec": {"minAvailable": 1}}));
+    server.handle_http(
+        &merge_req(
+            "/apis/policy/v1/namespaces/default/poddisruptionbudgets/pdb1",
+            &json!({"spec": {"minAvailable": 2}}),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        server.get_object(&pdb_key).unwrap()["metadata"]["generation"],
+        json!(2)
+    );
+
+    let del_key = ObjectKey::namespaced(widget_gvr(), "default", "del-gen");
+    server.seed_object(
+        del_key.clone(),
+        json!({"metadata": {"finalizers": ["x/f"]}, "spec": {"v": 1}}),
+    );
+    server.handle_http(
+        &req(
+            "DELETE",
+            "/apis/example.io/v1/namespaces/default/widgets/del-gen",
+            None,
+            None,
+        ),
+        &clock,
+    );
+    assert_eq!(
+        server.get_object(&del_key).unwrap()["metadata"]["generation"],
+        json!(2)
+    );
+    server.handle_http(
+        &merge_req(
+            "/apis/example.io/v1/namespaces/default/widgets/del-gen",
+            &json!({"spec": {"v": 2}}),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        server.get_object(&del_key).unwrap()["metadata"]["generation"],
+        json!(3)
+    );
+
+    // 3. Merge-patch setting metadata.deletionTimestamp is stripped; JSON-patch stale RV -> 409.
+    let cm_key = ObjectKey::namespaced(cm_gvr(), "default", "c-meta");
+    server.seed_object(cm_key.clone(), json!({"data": {"k": "v"}}));
+    server.handle_http(
+        &merge_req(
+            "/api/v1/namespaces/default/configmaps/c-meta",
+            &json!({"metadata": {"deletionTimestamp": "2024-01-01T00:00:00Z"}}),
+        ),
+        &clock,
+    );
+    assert!(
+        server.get_object(&cm_key).unwrap()["metadata"]
+            .get("deletionTimestamp")
+            .is_none()
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/api/v1/namespaces/default/configmaps/c-meta",
+                    &json!([{"op": "replace", "path": "/metadata/resourceVersion", "value": "999"}]),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 4. PUT/PATCH UID mismatch -> 409.
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/api/v1/namespaces/default/configmaps/c-meta",
+                    &json!({"metadata": {"uid": "wrong-uid"}, "data": {"k": "v2"}}),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 5. SSA create requires BOTH patch and create RBAC verbs.
+    server.set_rbac_policy(Some(Arc::new(|r| r.verb == "patch")));
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rbac-new?fieldManager=m",
+                    &json!({"spec": {"v": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        403
+    );
+    server.set_rbac_policy(Some(Arc::new(|r| {
+        matches!(r.verb.as_str(), "patch" | "create")
+    })));
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rbac-new?fieldManager=m",
+                    &json!({"spec": {"v": 1}}),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    server.set_rbac_policy(None);
+
+    // 6. created_or_deleted_objects() stays true even when create+delete cancel out.
+    server.reset_step_ledger();
+    assert!(!server.created_or_deleted_objects());
+    server.handle_http(
+        &req(
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some("application/json"),
+            Some(&json!({"metadata": {"name": "ephemeral"}})),
+        ),
+        &clock,
+    );
+    server.handle_http(
+        &req(
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/ephemeral",
+            None,
+            None,
+        ),
+        &clock,
+    );
+    assert!(server.created_or_deleted_objects());
+
+    // 7. inject_write_fault skips GET and fires on subsequent PATCH (committing write).
+    server.inject_write_fault(ApiFault::ServerError500, false, Some(1));
+    assert_eq!(
+        server
+            .handle_http(
+                &req(
+                    "GET",
+                    "/api/v1/namespaces/default/configmaps/c-meta",
+                    None,
+                    None
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/api/v1/namespaces/default/configmaps/c-meta",
+                    &json!({"data": {"k": "committed"}}),
+                ),
+                &clock,
+            )
+            .status,
+        500
+    );
+    assert_eq!(
+        server.get_object(&cm_key).unwrap()["data"]["k"],
+        json!("committed")
+    );
+
+    // 8. TimeRelations::with_age_threshold distinguishes waiting vs expired age states.
+    let mut s_old = InMemoryApiServer::new(registry_with_crds());
+    let mut s_new = InMemoryApiServer::new(registry_with_crds());
+    let k = ObjectKey::namespaced(widget_gvr(), "default", "ttl");
+    s_old.seed_object(
+        k.clone(),
+        json!({"metadata": {"creationTimestamp": "1970-01-01T00:00:10Z"}, "spec": {"x": 1}}),
+    );
+    s_new.seed_object(
+        k,
+        json!({"metadata": {"creationTimestamp": "1970-01-01T00:01:20Z"}, "spec": {"x": 1}}),
+    );
+    let tr = TimeRelations::new(100).with_age_threshold("/metadata/creationTimestamp", 30);
+    assert_ne!(
+        s_old
+            .project_state_key(&RvDomainTable::new(), &CounterDomainTable::new(), &tr)
+            .unwrap(),
+        s_new
+            .project_state_key(&RvDomainTable::new(), &CounterDomainTable::new(), &tr)
+            .unwrap()
+    );
+
+    // 9. Differing specs yield different ServerStateKeys; RvDomainTable::record_from_server records live RVs.
+    let mut sa = InMemoryApiServer::new(registry_with_crds());
+    let mut sb = InMemoryApiServer::new(registry_with_crds());
+    let wk = ObjectKey::namespaced(widget_gvr(), "default", "diff");
+    sa.seed_object(wk.clone(), json!({"spec": {"v": 1}}));
+    sb.seed_object(wk, json!({"spec": {"v": 2}}));
+    let mut rv_dom = RvDomainTable::new();
+    rv_dom.record_from_server(&sa);
+    assert!(rv_dom.rank(&widget_gvr(), Some("1")).unwrap() >= 1);
+    assert_ne!(
+        sa.project_state_key(
+            &RvDomainTable::new(),
+            &CounterDomainTable::new(),
+            &TimeRelations::new(100)
+        )
+        .unwrap(),
+        sb.project_state_key(
+            &RvDomainTable::new(),
+            &CounterDomainTable::new(),
+            &TimeRelations::new(100)
+        )
+        .unwrap()
+    );
 }

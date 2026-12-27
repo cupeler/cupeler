@@ -81,29 +81,52 @@ are required.
     SSA validation, extraction, conflict detection, merge, or pruning must be
     registered as `Atomic`, `MapByKeys`, or `Set`),
   - `application/strategic-merge-patch+json`, non-JSON or non-object SSA bodies,
-  - streaming watch queries (`?watch=true`),
+  - streaming watch queries (`?watch=true`), `dryRun`, `resourceVersionMatch`,
+    non-`Ignore` `fieldValidation`, `POST` with `metadata.generateName`,
+    `DELETE` collection, unsupported `fieldSelector` keys, non-`Background`
+    `propagationPolicy`, `orphanDependents`, and `gracePeriodSeconds`,
   - concurrent in-flight mutating HTTP overlap detected synchronously at
-    `Service::call` (before returning the async future).
-- **Per-resource `generation` and graceful deletion:** `CrdWithStatusSubresource`
-  bumps `generation` only on changes outside `.metadata` and `.status`;
-  `AppsV1Deployment` bumps on `.spec` or `.metadata.annotations` changes (never
-  on identical repeats); `NoGeneration` never bumps on non-deletion updates.
-  Universally, the **first** `DELETE` that sets `metadata.deletionTimestamp` on
-  a finalized object increments `metadata.generation` by 1 when `generation > 0`;
-  repeated `DELETE` calls while `deletionTimestamp` is set are no-ops.
-- **Endpoint isolation & diff ledger:** When `has_status_subresource` is `true`,
-  main-resource writes ignore `.status` and `/status` writes ignore non-`.status`
-  fields. `/scale` reads and writes `spec.replicas` / `status.replicas` for
-  resources with `has_scale_subresource`. `last_changed_paths()` records RFC 6901
+    `Service::call` (before returning the async future) and leaked background
+    `tokio::spawn` tasks detected via runtime task count + run-ID tagging.
+- **Per-resource `generation`, unconditional updates, and graceful deletion:**
+  `CrdWithStatusSubresource` bumps `generation` only on changes outside
+  `.metadata` and `.status`; `CrdWithoutStatusSubresource` bumps on any change
+  outside `.metadata`; `SpecOnly` (e.g., `PodDisruptionBudget`) bumps only on
+  `.spec` changes; `AppsV1Deployment` bumps on `.spec` or
+  `.metadata.annotations` changes (never on identical repeats); `NoGeneration`
+  never bumps on non-deletion updates. Spec/body changes continue bumping
+  `generation` while `deletionTimestamp` is set (finalizer-only cleanup does
+  not). `PUT` (including `/status` and `/scale`) without
+  `metadata.resourceVersion` returns `422` when `allow_unconditional_update` is
+  `false` (CRDs, `Lease`, `PodDisruptionBudget`). `POST` with a non-empty
+  `metadata.resourceVersion` returns `400`. Universally, the **first** `DELETE`
+  that sets `metadata.deletionTimestamp` on a finalized object increments
+  `metadata.generation` by 1 when `generation > 0`; repeated `DELETE` calls
+  while `deletionTimestamp` is set are no-ops.
+- **Endpoint isolation, fault injection, & diff ledger:** When
+  `has_status_subresource` is `true`, main-resource writes ignore `.status` and
+  `/status` writes ignore non-`.status` fields. `/scale` reads and writes
+  `spec.replicas` / `status.replicas` (sharing `spec.replicas` field ownership
+  with main-resource writes). `inject_write_fault(fault, skip_writes, count)`
+  matches mutating requests only so preceding `GET`/`LIST` calls do not
+  consume a lost-write-response fault. `last_changed_paths()` records RFC 6901
   JSON pointers (ignoring only `/metadata/resourceVersion` and
-  `/metadata/managedFields`, preserving `lastTransitionTime`) so
-  `cupeler_esr::PeriodicWriteRule` allowlists can be checked directly.
+  `/metadata/managedFields`, preserving `lastTransitionTime`), and
+  `created_or_deleted_objects()` reports any create/delete since the last
+  `reset_step_ledger()` (even if canceled out), so
+  `cupeler_esr::PeriodicWriteRule` allowlists can be checked safely.
 - **Revision, counter, and time-relation projections:** `RvDomainTable` and
   `CounterDomainTable` map absent values to `0` and present values (including
-  `"0"` / `0`) to 1-based ranks (`>= 1`). `TimeRelations` and condition
-  timestamps project into bounded `DeadlineRelation` / `TimestampRelation`
-  values so timestamp-only write loops cannot hide behind collapsed raw
-  timestamps.
+  `"0"` / `0`) to 1-based ranks (`>= 1`). `project_state_key` omits exact
+  `metadata.creationTimestamp` and `metadata.deletionTimestamp` age by default
+  (`deletionTimestamp` keeps only a present/absent bit); controllers depending
+  on object age or deletion timeouts should declare those paths via
+  `TimeRelations::with_timestamp` or
+  `TimeRelations::with_age_threshold(pointer, threshold_secs)`. Condition
+  timestamps always project into bounded `TimestampRelation` values so
+  timestamp-only write loops cannot hide behind collapsed raw timestamps.
+  If a modeling gap is latched (including via direct `handle_http` calls),
+  `project_state_key` fails closed by returning `Err(Inconclusive)`.
 - **`TransportMode::Step` record/replay:** `KubeHarness::run_step` replays
   `clock_reads`, `exchanges`, and `pending_request` strictly (divergences and
   clock-read count mismatches return `Err(Inconclusive)`), then switches to the

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cupeler_esr::checker::Inconclusive;
 use cupeler_esr::projection::{DeadlineRelation, RankTable, TimestampRelation};
@@ -64,6 +64,12 @@ pub enum GenerationStrategy {
     /// Custom resource with a `/status` subresource: bumps generation only on
     /// changes outside `.metadata` and `.status`.
     CrdWithStatusSubresource,
+    /// Custom resource without a `/status` subresource: bumps generation on any
+    /// change outside `.metadata`.
+    CrdWithoutStatusSubresource,
+    /// Built-in resource that bumps generation strictly when `.spec` changes
+    /// (e.g., `policy/v1` `PodDisruptionBudget`).
+    SpecOnly,
     /// Built-in `apps/v1` `Deployment`: bumps generation when `.spec` or
     /// `.metadata.annotations` change (and not on identical no-op repeats).
     AppsV1Deployment,
@@ -97,6 +103,13 @@ pub struct ResourceRegistration {
     pub has_status_subresource: bool,
     /// Whether `/scale` subresource is served.
     pub has_scale_subresource: bool,
+    /// Whether `PUT` (including `/status` and `/scale`) may omit
+    /// `metadata.resourceVersion`.
+    ///
+    /// Matches Kubernetes `AllowUnconditionalUpdate()`: `false` for CRDs,
+    /// `Lease`, and `PodDisruptionBudget`; `true` for `Deployment`, `Service`,
+    /// `ConfigMap`, `Secret`, `Event`, and `HorizontalPodAutoscaler`.
+    pub allow_unconditional_update: bool,
     /// Non-deletion `metadata.generation` update rule.
     pub generation_strategy: GenerationStrategy,
     /// Known SSA list topologies keyed by normalized RFC 6901 pointer (array
@@ -112,6 +125,11 @@ pub struct ResourceRegistration {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceRegistry {
     entries: BTreeMap<GvrSelector, ResourceRegistration>,
+}
+
+fn default_builtins_arc() -> Arc<ResourceRegistry> {
+    static DEFAULT_REG: OnceLock<Arc<ResourceRegistry>> = OnceLock::new();
+    Arc::clone(DEFAULT_REG.get_or_init(|| Arc::new(ResourceRegistry::with_default_builtins())))
 }
 
 impl ResourceRegistry {
@@ -185,6 +203,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: true,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::AppsV1Deployment,
             list_topologies: deploy_lists,
         });
@@ -197,7 +216,10 @@ impl ResourceRegistry {
         );
         svc_lists.insert("/spec/externalIPs".into(), ListTopology::Atomic);
         svc_lists.insert("/spec/clusterIPs".into(), ListTopology::Atomic);
-        svc_lists.insert("/spec/loadBalancerSourceRanges".into(), ListTopology::Set);
+        svc_lists.insert(
+            "/spec/loadBalancerSourceRanges".into(),
+            ListTopology::Atomic,
+        );
         svc_lists.insert("/spec/ipFamilies".into(), ListTopology::Atomic);
         svc_lists.insert(
             "/status/conditions".into(),
@@ -210,6 +232,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: svc_lists,
         });
@@ -221,6 +244,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
         });
@@ -232,6 +256,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
         });
@@ -243,6 +268,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
         });
@@ -254,6 +280,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            allow_unconditional_update: false,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
         });
@@ -270,7 +297,8 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
-            generation_strategy: GenerationStrategy::NoGeneration,
+            allow_unconditional_update: false,
+            generation_strategy: GenerationStrategy::SpecOnly,
             list_topologies: pdb_lists,
         });
 
@@ -288,6 +316,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
+            allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: hpa_lists,
         });
@@ -319,7 +348,7 @@ impl ResourceRegistry {
         let generation_strategy = if has_status {
             GenerationStrategy::CrdWithStatusSubresource
         } else {
-            GenerationStrategy::NoGeneration
+            GenerationStrategy::CrdWithoutStatusSubresource
         };
         self.entries.insert(
             gvr.clone(),
@@ -329,6 +358,7 @@ impl ResourceRegistry {
                 namespaced,
                 has_status_subresource: has_status,
                 has_scale_subresource: false,
+                allow_unconditional_update: false,
                 generation_strategy,
                 list_topologies,
             },
@@ -410,6 +440,7 @@ impl ApiFault {
 struct InjectedFault {
     fault: ApiFault,
     skip_writes: bool,
+    mutating_only: bool,
     remaining: Option<usize>,
 }
 
@@ -655,6 +686,9 @@ pub struct TimeRelationSpec {
     /// `true` to compare as a deadline (`DeadlineRelation`), `false` to compare
     /// as a stored timestamp (`TimestampRelation`).
     pub is_deadline: bool,
+    /// When `Some(secs)`, compares `now` against `stamp + secs` as a
+    /// [`DeadlineRelation`] (for TTL or finalizer-timeout expiration checks).
+    pub age_threshold_secs: Option<u64>,
 }
 
 /// Current model tick plus declared bounded timestamp/deadline projections.
@@ -682,6 +716,7 @@ impl TimeRelations {
         self.specs.push(TimeRelationSpec {
             pointer: pointer.into(),
             is_deadline: true,
+            age_threshold_secs: None,
         });
         self
     }
@@ -692,6 +727,21 @@ impl TimeRelations {
         self.specs.push(TimeRelationSpec {
             pointer: pointer.into(),
             is_deadline: false,
+            age_threshold_secs: None,
+        });
+        self
+    }
+
+    /// Adds an age-threshold projection comparing `now` against
+    /// `stamp.saturating_add(threshold_secs)` as a [`DeadlineRelation`]
+    /// (e.g., for TTL or force-finalizer-removal controllers checking
+    /// `creationTimestamp` / `deletionTimestamp` age).
+    #[must_use]
+    pub fn with_age_threshold(mut self, pointer: impl Into<String>, threshold_secs: u64) -> Self {
+        self.specs.push(TimeRelationSpec {
+            pointer: pointer.into(),
+            is_deadline: true,
+            age_threshold_secs: Some(threshold_secs),
         });
         self
     }
@@ -744,7 +794,6 @@ pub struct ServerStateKey {
     objects: Vec<ObjectStateKey>,
     watch_queues: Vec<(GvrSelector, Vec<WatchDeltaKey>)>,
     faults: Vec<InjectedFault>,
-    modeling_gap: Option<String>,
 }
 
 /// Value-owned in-memory Kubernetes API server.
@@ -758,19 +807,20 @@ pub struct InMemoryApiServer {
     rv: u64,
     next_uid: u64,
     incarnations: BTreeMap<ObjectKey, u64>,
-    registry: ResourceRegistry,
+    registry: Arc<ResourceRegistry>,
     watch_queues: BTreeMap<GvrSelector, VecDeque<WatchDelta>>,
     rbac_policy: RbacPolicySlot,
     faults: VecDeque<InjectedFault>,
     last_writes: Vec<(ObjectKey, Option<String>)>,
     last_changed_paths: Vec<(ObjectKey, Vec<String>)>,
+    created_or_deleted_objects: bool,
     mutated_server: bool,
     modeling_gap: Option<Inconclusive>,
 }
 
 impl Default for InMemoryApiServer {
     fn default() -> Self {
-        Self::new(ResourceRegistry::with_default_builtins())
+        Self::with_registry_arc(default_builtins_arc())
     }
 }
 
@@ -778,6 +828,10 @@ impl InMemoryApiServer {
     /// Creates an empty server backed by `registry`.
     #[must_use]
     pub fn new(registry: ResourceRegistry) -> Self {
+        Self::with_registry_arc(Arc::new(registry))
+    }
+
+    fn with_registry_arc(registry: Arc<ResourceRegistry>) -> Self {
         Self {
             objects: BTreeMap::new(),
             rv: 0,
@@ -789,6 +843,7 @@ impl InMemoryApiServer {
             faults: VecDeque::new(),
             last_writes: Vec::new(),
             last_changed_paths: Vec::new(),
+            created_or_deleted_objects: false,
             mutated_server: false,
             modeling_gap: None,
         }
@@ -800,9 +855,10 @@ impl InMemoryApiServer {
         &self.registry
     }
 
-    /// Returns a mutable reference to the active [`ResourceRegistry`].
+    /// Returns a mutable reference to the active [`ResourceRegistry`], cloning
+    /// on write if shared via `Arc`.
     pub fn registry_mut(&mut self) -> &mut ResourceRegistry {
-        &mut self.registry
+        Arc::make_mut(&mut self.registry)
     }
 
     /// Sets (or clears) the optional impersonation/RBAC policy callback.
@@ -810,7 +866,7 @@ impl InMemoryApiServer {
         self.rbac_policy = RbacPolicySlot(policy);
     }
 
-    /// Queues an injectable [`ApiFault`].
+    /// Queues an injectable [`ApiFault`] matching any request (reads or writes).
     ///
     /// - `skip_writes`: when `true`, the fault returns immediately without
     ///   applying the write; when `false`, mutating requests are still
@@ -824,6 +880,22 @@ impl InMemoryApiServer {
         self.faults.push_back(InjectedFault {
             fault,
             skip_writes,
+            mutating_only: false,
+            remaining: count,
+        });
+    }
+
+    /// Queues an injectable [`ApiFault`] matching **mutating** HTTP requests
+    /// (`POST`, `PUT`, `PATCH`, `DELETE`) only, so preceding `GET`/`LIST`
+    /// calls do not consume a lost-write-response fault.
+    pub fn inject_write_fault(&mut self, fault: ApiFault, skip_writes: bool, count: Option<usize>) {
+        if count == Some(0) {
+            return;
+        }
+        self.faults.push_back(InjectedFault {
+            fault,
+            skip_writes,
+            mutating_only: true,
             remaining: count,
         });
     }
@@ -836,9 +908,11 @@ impl InMemoryApiServer {
     /// Seeds `obj` directly under `key`, populating missing `metadata.name`,
     /// `metadata.namespace`, `metadata.uid`, `metadata.resourceVersion`, and
     /// `metadata.generation` defaults. Does not set `mutated_server`.
+    ///
+    /// When `obj` already carries a numeric `metadata.resourceVersion` or a
+    /// `uid-<N>` `metadata.uid`, the server's internal monotonic counters are
+    /// raised to prevent subsequent writes from reusing seeded values.
     pub fn seed_object(&mut self, key: ObjectKey, mut obj: Value) {
-        let rv = self.alloc_rv();
-        let uid = self.alloc_uid();
         let inc = self.incarnations.entry(key.clone()).or_insert(0);
         *inc += 1;
 
@@ -849,6 +923,40 @@ impl InMemoryApiServer {
             map.entry("kind")
                 .or_insert_with(|| Value::String(reg.kind.clone()));
         }
+        let existing_rv = map
+            .get("metadata")
+            .and_then(|m| m.get("resourceVersion"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let existing_uid = map
+            .get("metadata")
+            .and_then(|m| m.get("uid"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let rv_str = match existing_rv {
+            Some(s) => {
+                if let Ok(parsed) = s.parse::<u64>() {
+                    self.rv = self.rv.max(parsed);
+                }
+                s
+            }
+            None => self.alloc_rv().to_string(),
+        };
+        let uid_str = match existing_uid {
+            Some(s) => {
+                if let Some(num_str) = s.strip_prefix("uid-")
+                    && let Ok(parsed) = num_str.parse::<u64>()
+                {
+                    self.next_uid = self.next_uid.max(parsed.saturating_add(1));
+                }
+                s
+            }
+            None => self.alloc_uid(),
+        };
+
         let meta = ensure_metadata(map);
         meta.insert("name".into(), Value::String(key.name.clone()));
         match &key.namespace {
@@ -859,9 +967,8 @@ impl InMemoryApiServer {
                 meta.remove("namespace");
             }
         }
-        meta.entry("uid").or_insert_with(|| Value::String(uid));
-        meta.entry("resourceVersion")
-            .or_insert_with(|| Value::String(rv.to_string()));
+        meta.insert("uid".into(), Value::String(uid_str));
+        meta.insert("resourceVersion".into(), Value::String(rv_str));
         meta.entry("generation")
             .or_insert_with(|| Value::Number(1.into()));
 
@@ -894,14 +1001,24 @@ impl InMemoryApiServer {
         self.rv
     }
 
-    /// Clears per-step write/diff ledgers and `mutated_server`.
+    /// Clears per-step write/diff ledgers, `created_or_deleted_objects`, and
+    /// `mutated_server`.
     ///
     /// Does NOT clear `modeling_gap` — modeling gaps stay latched until
     /// consumed by [`Self::take_modeling_gap`].
     pub fn reset_step_ledger(&mut self) {
         self.last_writes.clear();
         self.last_changed_paths.clear();
+        self.created_or_deleted_objects = false;
         self.mutated_server = false;
+    }
+
+    /// Returns `true` if any object was created or deleted since the last
+    /// [`Self::reset_step_ledger`] (even if a create and delete canceled out in
+    /// the final snapshot).
+    #[must_use]
+    pub fn created_or_deleted_objects(&self) -> bool {
+        self.created_or_deleted_objects
     }
 
     /// Returns `true` if any authoritative server mutation occurred since the
@@ -1048,19 +1165,27 @@ impl InMemoryApiServer {
 
     /// Projects this server into a comparable, finite [`ServerStateKey`].
     ///
-    /// Latched modeling gaps are included in the key; RV/counter domain lookup
-    /// failures return `Err`.
+    /// Note: `metadata.creationTimestamp` and `metadata.deletionTimestamp`
+    /// exact age is omitted from the key by default (`deletionTimestamp` keeps
+    /// only a present/absent bit). Controllers whose behavior depends on
+    /// object age or deletion timeout MUST declare those paths via
+    /// [`TimeRelations::with_timestamp`] or
+    /// [`TimeRelations::with_age_threshold`].
     ///
     /// # Errors
     ///
-    /// Returns [`Inconclusive`] if a declared RV or counter domain is missing
-    /// a present value.
+    /// Returns [`Inconclusive`] if a modeling gap is latched or if a declared
+    /// RV or counter domain is missing a present value.
     pub fn project_state_key(
         &self,
         domains: &RvDomainTable,
         counters: &CounterDomainTable,
         time_relations: &TimeRelations,
     ) -> Result<ServerStateKey, Inconclusive> {
+        if let Some(gap) = &self.modeling_gap {
+            return Err(gap.clone());
+        }
+
         let mut uid_map = BTreeMap::new();
         for obj in self.objects.values() {
             if let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) {
@@ -1113,7 +1238,6 @@ impl InMemoryApiServer {
             objects,
             watch_queues,
             faults: self.faults.iter().cloned().collect(),
-            modeling_gap: self.modeling_gap.as_ref().map(|g| g.0.clone()),
         })
     }
 
@@ -1131,6 +1255,42 @@ impl InMemoryApiServer {
         {
             let err = Inconclusive(format!(
                 "streaming watch endpoint is not modeled ({} {})",
+                req.method, req.uri
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+
+        if parsed.query.get("dryRun").is_some_and(|v| !v.is_empty()) {
+            let err = Inconclusive(format!(
+                "dryRun is not modeled ({} {})",
+                req.method, req.uri
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if parsed
+            .query
+            .get("resourceVersionMatch")
+            .is_some_and(|v| !v.is_empty())
+        {
+            let err = Inconclusive(format!(
+                "resourceVersionMatch is not modeled ({} {})",
+                req.method, req.uri
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if parsed
+            .query
+            .get("fieldValidation")
+            .is_some_and(|v| !v.is_empty() && v != "Ignore")
+        {
+            let err = Inconclusive(format!(
+                "fieldValidation is not modeled ({} {})",
                 req.method, req.uri
             ));
             let msg = err.0.clone();
@@ -1156,7 +1316,7 @@ impl InMemoryApiServer {
                 .unwrap_or("system:serviceaccount:default:controller")
                 .to_string();
             let rbac_req = RbacRequest {
-                user,
+                user: user.clone(),
                 verb: verb.to_string(),
                 gvr: parsed.gvr.clone(),
                 namespace: parsed.namespace.clone(),
@@ -1170,10 +1330,43 @@ impl InMemoryApiServer {
                     &format!("user {:?} cannot {verb} {}", rbac_req.user, parsed.gvr),
                 );
             }
+            // Server-Side Apply creating a non-existent object requires BOTH
+            // `patch` and `create` verbs in Kubernetes.
+            let is_ssa = req.method == "PATCH"
+                && header_value(&req.headers, "content-type")
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/apply-patch+yaml");
+            if is_ssa
+                && parsed.subresource.is_none()
+                && let Some(name) = parsed.name.as_deref()
+            {
+                let key = self.make_key(&reg, &parsed, name);
+                if !self.objects.contains_key(&key) {
+                    let create_req = RbacRequest {
+                        user,
+                        verb: "create".to_string(),
+                        gvr: parsed.gvr.clone(),
+                        namespace: parsed.namespace.clone(),
+                        name: parsed.name.clone(),
+                        subresource: None,
+                    };
+                    if !policy(&create_req) {
+                        return status_response(
+                            403,
+                            "Forbidden",
+                            &format!("user {:?} cannot create {}", create_req.user, parsed.gvr),
+                        );
+                    }
+                }
+            }
         }
 
         let is_mutating = matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-        let active_fault = self.pop_fault();
+        let active_fault = self.pop_fault(is_mutating);
         if let Some(ref f) = active_fault
             && (f.skip_writes || !is_mutating)
         {
@@ -1212,6 +1405,12 @@ impl InMemoryApiServer {
             ("PATCH", Some(name), Some("scale")) if reg.has_scale_subresource => {
                 self.handle_patch_scale(&reg, &parsed, name, req, clock)
             }
+            ("DELETE", None, None) => {
+                let err = Inconclusive(format!("delete_collection is not modeled for {}", reg.gvr));
+                let msg = err.0.clone();
+                self.latch_modeling_gap(err);
+                status_response(500, "InternalError", &msg)
+            }
             ("DELETE", Some(name), None) => {
                 self.handle_delete(&reg, &parsed, name, &req.body, clock)
             }
@@ -1234,14 +1433,20 @@ impl InMemoryApiServer {
         response
     }
 
-    fn pop_fault(&mut self) -> Option<InjectedFault> {
-        let front = self.faults.front_mut()?;
-        let fired = front.clone();
-        if let Some(rem) = front.remaining.as_mut() {
+    fn pop_fault(&mut self, is_mutating: bool) -> Option<InjectedFault> {
+        let idx = self
+            .faults
+            .iter()
+            .position(|f| !f.mutating_only || is_mutating)?;
+        let fired = self.faults[idx].clone();
+        let expired = if let Some(rem) = self.faults[idx].remaining.as_mut() {
             *rem = rem.saturating_sub(1);
-            if *rem == 0 {
-                self.faults.pop_front();
-            }
+            *rem == 0
+        } else {
+            false
+        };
+        if expired {
+            self.faults.remove(idx);
         }
         Some(fired)
     }
@@ -1271,7 +1476,7 @@ impl InMemoryApiServer {
         }
     }
 
-    fn handle_list(&self, reg: &ResourceRegistration, parsed: &ParsedUri) -> RecordedResponse {
+    fn handle_list(&mut self, reg: &ResourceRegistration, parsed: &ParsedUri) -> RecordedResponse {
         let label_sel = parsed.query.get("labelSelector").map(String::as_str);
         let field_sel = parsed.query.get("fieldSelector").map(String::as_str);
 
@@ -1281,7 +1486,14 @@ impl InMemoryApiServer {
         };
         let field_terms = match field_sel.map(parse_field_selector).transpose() {
             Ok(t) => t.unwrap_or_default(),
-            Err(msg) => return status_response(400, "BadRequest", &msg),
+            Err(FieldSelectorError::InvalidSyntax(msg)) => {
+                return status_response(400, "BadRequest", &msg);
+            }
+            Err(FieldSelectorError::UnsupportedKey(msg)) => {
+                let err = Inconclusive(msg.clone());
+                self.latch_modeling_gap(err);
+                return status_response(500, "InternalError", &msg);
+            }
         };
 
         let matching: Vec<Value> = self
@@ -1348,14 +1560,39 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
+        let has_generate_name = obj
+            .pointer("/metadata/generateName")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
         let Some(name) = obj
             .pointer("/metadata/name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
         else {
+            if has_generate_name {
+                let err = Inconclusive(format!(
+                    "metadata.generateName is not modeled for {}",
+                    reg.gvr
+                ));
+                let msg = err.0.clone();
+                self.latch_modeling_gap(err);
+                return status_response(500, "InternalError", &msg);
+            }
             return status_response(422, "Invalid", "metadata.name is required");
         };
+
+        if obj
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return status_response(
+                400,
+                "BadRequest",
+                "resourceVersion should not be set on objects to be created",
+            );
+        }
 
         let key = self.make_key(reg, parsed, &name);
         if self.objects.contains_key(&key) {
@@ -1386,11 +1623,24 @@ impl InMemoryApiServer {
         meta.insert("uid".into(), Value::String(uid));
         meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
         meta.insert("generation".into(), Value::Number(1.into()));
+        meta.remove("deletionTimestamp");
         meta.entry("creationTimestamp")
             .or_insert_with(|| Value::String(clock.now_rfc3339()));
 
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &Value::Null,
+            &mut obj,
+            None,
+            &manager,
+            clock,
+        );
+
         let changed = diff_json_pointers(&Value::Null, &obj);
         self.objects.insert(key.clone(), obj.clone());
+        self.created_or_deleted_objects = true;
         self.record_write(key.clone(), None, changed, true);
         self.push_watch("ADDED", key, &obj);
         json_response(201, &obj)
@@ -1403,7 +1653,7 @@ impl InMemoryApiServer {
         name: &str,
         subresource: Option<&str>,
         body: &[u8],
-        _clock: &dyn Clock,
+        clock: &dyn Clock,
     ) -> RecordedResponse {
         let key = self.make_key(reg, parsed, name);
         let Some(before) = self.objects.get(&key).cloned() else {
@@ -1415,9 +1665,22 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
+        let has_rv = incoming
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_rv && !reg.allow_unconditional_update {
+            return status_response(
+                422,
+                "Invalid",
+                "metadata.resourceVersion: must be specified for an update",
+            );
+        }
         if let Err(resp) = check_rv_precondition(&before, &incoming) {
             return resp;
         }
+        let explicitly_edited_managed_fields =
+            subresource != Some("status") && incoming.pointer("/metadata/managedFields").is_some();
 
         let mut after = if subresource == Some("status") {
             let mut next = before.clone();
@@ -1457,6 +1720,18 @@ impl InMemoryApiServer {
             incoming
         };
 
+        if !explicitly_edited_managed_fields {
+            let manager = update_field_manager(parsed);
+            record_update_ownership(
+                &self.registry,
+                reg,
+                &before,
+                &mut after,
+                subresource,
+                &manager,
+                clock,
+            );
+        }
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1479,10 +1754,10 @@ impl InMemoryApiServer {
 
         match content_type.as_str() {
             "application/merge-patch+json" => {
-                self.handle_merge_patch(reg, parsed, name, subresource, &req.body)
+                self.handle_merge_patch(reg, parsed, name, subresource, &req.body, clock)
             }
             "application/json-patch+json" => {
-                self.handle_json_patch(reg, parsed, name, subresource, &req.body)
+                self.handle_json_patch(reg, parsed, name, subresource, &req.body, clock)
             }
             "application/apply-patch+yaml" => {
                 self.handle_ssa_patch(reg, parsed, name, subresource, &req.body, clock)
@@ -1511,6 +1786,7 @@ impl InMemoryApiServer {
         name: &str,
         subresource: Option<&str>,
         body: &[u8],
+        clock: &dyn Clock,
     ) -> RecordedResponse {
         let key = self.make_key(reg, parsed, name);
         let Some(before) = self.objects.get(&key).cloned() else {
@@ -1525,6 +1801,8 @@ impl InMemoryApiServer {
         if let Err(resp) = check_rv_precondition(&before, &patch) {
             return resp;
         }
+        let explicitly_edited_managed_fields =
+            subresource != Some("status") && patch.pointer("/metadata/managedFields").is_some();
 
         let mut after = before.clone();
         if subresource == Some("status") {
@@ -1551,6 +1829,18 @@ impl InMemoryApiServer {
             preserve_immutable_metadata(&before, &mut after, &key);
         }
 
+        if !explicitly_edited_managed_fields {
+            let manager = update_field_manager(parsed);
+            record_update_ownership(
+                &self.registry,
+                reg,
+                &before,
+                &mut after,
+                subresource,
+                &manager,
+                clock,
+            );
+        }
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1561,6 +1851,7 @@ impl InMemoryApiServer {
         name: &str,
         subresource: Option<&str>,
         body: &[u8],
+        clock: &dyn Clock,
     ) -> RecordedResponse {
         let key = self.make_key(reg, parsed, name);
         let Some(before) = self.objects.get(&key).cloned() else {
@@ -1573,11 +1864,24 @@ impl InMemoryApiServer {
             }
         };
 
+        let explicitly_edited_managed_fields = subresource != Some("status")
+            && ops.iter().any(|op| {
+                op.get("path").and_then(Value::as_str).is_some_and(|p| {
+                    p == "/metadata/managedFields" || p.starts_with("/metadata/managedFields/")
+                })
+            });
+
         let mut candidate = before.clone();
         for op in &ops {
             if let Err(msg) = apply_json_patch_op(&mut candidate, op) {
                 return status_response(422, "Invalid", &msg);
             }
+        }
+        let rv_or_uid_changed = candidate.pointer("/metadata/resourceVersion")
+            != before.pointer("/metadata/resourceVersion")
+            || candidate.pointer("/metadata/uid") != before.pointer("/metadata/uid");
+        if rv_or_uid_changed && let Err(resp) = check_rv_precondition(&before, &candidate) {
+            return resp;
         }
 
         let mut after = before.clone();
@@ -1605,6 +1909,18 @@ impl InMemoryApiServer {
             preserve_immutable_metadata(&before, &mut after, &key);
         }
 
+        if !explicitly_edited_managed_fields {
+            let manager = update_field_manager(parsed);
+            record_update_ownership(
+                &self.registry,
+                reg,
+                &before,
+                &mut after,
+                subresource,
+                &manager,
+                clock,
+            );
+        }
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
 
@@ -1692,11 +2008,44 @@ impl InMemoryApiServer {
 
         let sub_key = subresource.unwrap_or("");
         let mut managed = parse_managed_fields(&before);
+        let managed_before = serialize_managed_fields_without_time(&managed);
+
+        let is_self_apply = |e: &ManagedFieldEntry| {
+            e.manager == field_manager && e.operation == "Apply" && e.subresource == sub_key
+        };
         let old_fields = managed
             .iter()
-            .find(|e| e.manager == field_manager && e.subresource == sub_key)
+            .find(|e| is_self_apply(e))
             .map(|e| e.fields_v1.clone())
             .unwrap_or_default();
+
+        // Lazily attribute pre-existing unowned fields (e.g., seeded objects)
+        // to `before-first-apply` (operation = "Update") so non-forced SSA
+        // detects conflicts and omitted-field pruning preserves them.
+        if existed
+            && !managed
+                .iter()
+                .any(|e| subresources_overlap(&e.subresource, sub_key))
+            && let Some(before_obj) = before.as_object()
+        {
+            let before_scoped =
+                isolate_ssa_patch(before_obj, reg.has_status_subresource, subresource);
+            if !before_scoped.is_empty() {
+                let bfa_fields =
+                    extract_fields_v1_best_effort(&self.registry, &reg.gvr, &before_scoped, "");
+                if !bfa_fields.is_empty() {
+                    managed.push(ManagedFieldEntry {
+                        manager: "before-first-apply".into(),
+                        operation: "Update".into(),
+                        api_version: reg.gvr.api_version(),
+                        subresource: sub_key.to_string(),
+                        fields_type: "FieldsV1".into(),
+                        fields_v1: bfa_fields,
+                        time: None,
+                    });
+                }
+            }
+        }
 
         // Validate list topologies across previously owned fields being pruned.
         if let Err(err) = validate_fields_v1_topologies(&self.registry, &reg.gvr, &old_fields, "") {
@@ -1714,11 +2063,12 @@ impl InMemoryApiServer {
             }
         };
 
-        // Check conflicts against other managers in the same subresource.
+        // Check conflicts against all other Apply and Update managers across
+        // overlapping subresources (main and /scale share spec.replicas).
         let mut conflicts = Vec::new();
         let mut takeovers: Vec<(usize, Vec<String>)> = Vec::new();
         for (idx, entry) in managed.iter().enumerate() {
-            if entry.manager == field_manager || entry.subresource != sub_key {
+            if is_self_apply(entry) || !subresources_overlap(&entry.subresource, sub_key) {
                 continue;
             }
             let mut entry_takeovers = Vec::new();
@@ -1773,11 +2123,12 @@ impl InMemoryApiServer {
             return status_response(500, "InternalError", &msg);
         }
 
-        // Collect all paths still owned by other managers (same subresource)
-        // so omitted-field pruning drops only our ownership on co-owned fields.
+        // Collect all paths still owned by other managers (overlapping
+        // subresources) so omitted-field pruning drops only our ownership on
+        // co-owned fields.
         let other_owned: Vec<Map<String, Value>> = managed
             .iter()
-            .filter(|e| e.manager != field_manager && e.subresource == sub_key)
+            .filter(|e| !is_self_apply(e) && subresources_overlap(&e.subresource, sub_key))
             .map(|e| e.fields_v1.clone())
             .collect();
 
@@ -1796,10 +2147,7 @@ impl InMemoryApiServer {
         }
 
         // Update managedFields entries.
-        let managed_before = serialize_managed_fields_without_time(&managed);
-        managed.retain(|e| {
-            !(e.manager == field_manager && e.subresource == sub_key) && !e.fields_v1.is_empty()
-        });
+        managed.retain(|e| !is_self_apply(e) && !e.fields_v1.is_empty());
         if !new_fields.is_empty() {
             managed.push(ManagedFieldEntry {
                 manager: field_manager,
@@ -1839,11 +2187,13 @@ impl InMemoryApiServer {
             meta.insert("uid".into(), Value::String(uid));
             meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
             meta.insert("generation".into(), Value::Number(1.into()));
+            meta.remove("deletionTimestamp");
             meta.entry("creationTimestamp")
                 .or_insert_with(|| Value::String(clock.now_rfc3339()));
 
             let changed = diff_json_pointers(&Value::Null, &after);
             self.objects.insert(key.clone(), after.clone());
+            self.created_or_deleted_objects = true;
             self.record_write(
                 key.clone(),
                 subresource.map(ToOwned::to_owned),
@@ -1855,11 +2205,8 @@ impl InMemoryApiServer {
         }
 
         preserve_immutable_metadata(&before, &mut after, &key);
-        if eq_without_rv_and_managed(&before, &after) {
-            if managed_changed {
-                self.objects.insert(key, after.clone());
-            }
-            return json_response(200, &after);
+        if eq_without_rv_and_managed(&before, &after) && !managed_changed {
+            return json_response(200, &before);
         }
         self.finalize_update(reg, key, before, &mut after, subresource)
     }
@@ -1883,7 +2230,7 @@ impl InMemoryApiServer {
         parsed: &ParsedUri,
         name: &str,
         body: &[u8],
-        _clock: &dyn Clock,
+        clock: &dyn Clock,
     ) -> RecordedResponse {
         let key = self.make_key(reg, parsed, name);
         let Some(before) = self.objects.get(&key).cloned() else {
@@ -1895,6 +2242,17 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
+        let has_rv = scale
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_rv && !reg.allow_unconditional_update {
+            return status_response(
+                422,
+                "Invalid",
+                "metadata.resourceVersion: must be specified for an update",
+            );
+        }
         if let Err(resp) = check_rv_precondition(&before, &scale) {
             return resp;
         }
@@ -1907,6 +2265,16 @@ impl InMemoryApiServer {
             )
             .insert("replicas".into(), replicas);
         }
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &before,
+            &mut after,
+            Some("scale"),
+            &manager,
+            clock,
+        );
         let resp = self.finalize_update(reg, key.clone(), before, &mut after, Some("scale"));
         if resp.status == 200 {
             return json_response(200, &build_scale_object(&after));
@@ -1920,7 +2288,7 @@ impl InMemoryApiServer {
         parsed: &ParsedUri,
         name: &str,
         req: &CapturedRequest,
-        _clock: &dyn Clock,
+        clock: &dyn Clock,
     ) -> RecordedResponse {
         let key = self.make_key(reg, parsed, name);
         let Some(before) = self.objects.get(&key).cloned() else {
@@ -1946,6 +2314,9 @@ impl InMemoryApiServer {
                         );
                     }
                 };
+                if let Err(resp) = check_rv_precondition(&before, &patch) {
+                    return resp;
+                }
                 apply_merge_patch(&mut scale, &patch);
             }
             "application/json-patch+json" => {
@@ -1982,6 +2353,16 @@ impl InMemoryApiServer {
             )
             .insert("replicas".into(), replicas);
         }
+        let manager = update_field_manager(parsed);
+        record_update_ownership(
+            &self.registry,
+            reg,
+            &before,
+            &mut after,
+            Some("scale"),
+            &manager,
+            clock,
+        );
         let resp = self.finalize_update(reg, key, before, &mut after, Some("scale"));
         if resp.status == 200 {
             return json_response(200, &build_scale_object(&after));
@@ -2000,6 +2381,17 @@ impl InMemoryApiServer {
         let key = self.make_key(reg, parsed, name);
         let mut expected_uid = parsed.query.get("uid").cloned();
         let mut expected_rv = parsed.query.get("resourceVersion").cloned();
+        let mut propagation_policy = parsed.query.get("propagationPolicy").cloned();
+        let mut has_orphan_dependents = parsed
+            .query
+            .get("orphanDependents")
+            .is_some_and(|v| !v.is_empty());
+        let mut has_grace_period = parsed
+            .query
+            .get("gracePeriodSeconds")
+            .is_some_and(|v| !v.is_empty());
+        let mut has_dry_run = parsed.query.get("dryRun").is_some_and(|v| !v.is_empty());
+
         if !body.is_empty()
             && let Ok(val) = serde_json::from_slice::<Value>(body)
         {
@@ -2015,6 +2407,69 @@ impl InMemoryApiServer {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
             }
+            if propagation_policy.is_none() {
+                propagation_policy = val
+                    .get("propagationPolicy")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            if val
+                .get("orphanDependents")
+                .and_then(Value::as_bool)
+                .is_some()
+            {
+                has_orphan_dependents = true;
+            }
+            if val
+                .get("gracePeriodSeconds")
+                .and_then(Value::as_u64)
+                .is_some()
+            {
+                has_grace_period = true;
+            }
+            if val
+                .get("dryRun")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                has_dry_run = true;
+            }
+        }
+
+        if has_dry_run {
+            let err = Inconclusive(format!("dryRun is not modeled on DELETE {}", reg.gvr));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if let Some(policy) = propagation_policy.as_deref()
+            && policy != "Background"
+        {
+            let err = Inconclusive(format!(
+                "propagationPolicy {policy:?} is not modeled on DELETE {}",
+                reg.gvr
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if has_orphan_dependents {
+            let err = Inconclusive(format!(
+                "orphanDependents is not modeled on DELETE {}",
+                reg.gvr
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
+        }
+        if has_grace_period {
+            let err = Inconclusive(format!(
+                "gracePeriodSeconds is not modeled on DELETE {}",
+                reg.gvr
+            ));
+            let msg = err.0.clone();
+            self.latch_modeling_gap(err);
+            return status_response(500, "InternalError", &msg);
         }
 
         match self.delete_object_internal(
@@ -2067,6 +2522,7 @@ impl InMemoryApiServer {
             ensure_metadata(ensure_object(&mut deleted))
                 .insert("resourceVersion".into(), Value::String(rv.to_string()));
             self.objects.remove(key);
+            self.created_or_deleted_objects = true;
             let changed = diff_json_pointers(&before, &Value::Null);
             self.record_write(key.clone(), None, changed, true);
             self.push_watch("DELETED", key.clone(), &deleted);
@@ -2148,9 +2604,9 @@ impl InMemoryApiServer {
         let meta = ensure_metadata(ensure_object(after));
         meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
 
-        // Apply generation strategy only outside deletionTimestamp writes.
-        if !deleting
-            && subresource != Some("status")
+        // Apply generation strategy on spec/body changes even while deleting
+        // (finalizer-only cleanup touches metadata.finalizers and never bumps).
+        if subresource != Some("status")
             && should_bump_generation(reg.generation_strategy, &before, after)
         {
             let generation = before
@@ -2163,6 +2619,7 @@ impl InMemoryApiServer {
 
         if deleting && !now_finalized {
             self.objects.remove(&key);
+            self.created_or_deleted_objects = true;
             let changed = diff_json_pointers(&before, &Value::Null);
             self.record_write(
                 key.clone(),
@@ -2237,11 +2694,26 @@ fn should_bump_generation(strategy: GenerationStrategy, before: &Value, after: &
         GenerationStrategy::CrdWithStatusSubresource => {
             strip_meta_and_status(before) != strip_meta_and_status(after)
         }
+        GenerationStrategy::CrdWithoutStatusSubresource => {
+            strip_meta_only(before) != strip_meta_only(after)
+        }
+        GenerationStrategy::SpecOnly => before.get("spec") != after.get("spec"),
         GenerationStrategy::AppsV1Deployment => {
             before.get("spec") != after.get("spec")
                 || before.pointer("/metadata/annotations") != after.pointer("/metadata/annotations")
         }
     }
+}
+
+fn strip_meta_only(v: &Value) -> Map<String, Value> {
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "metadata")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn strip_meta_and_status(v: &Value) -> Map<String, Value> {
@@ -2295,6 +2767,9 @@ fn preserve_immutable_metadata(before: &Value, after: &mut Value, key: &ObjectKe
     }
     if let Some(del) = before.pointer("/metadata/deletionTimestamp").cloned() {
         meta.insert("deletionTimestamp".into(), del);
+    } else {
+        // Clients may never set metadata.deletionTimestamp directly.
+        meta.remove("deletionTimestamp");
     }
     if matches!(meta.get("finalizers"), Some(Value::Null))
         || meta
@@ -2620,7 +3095,12 @@ enum FieldTerm {
     NotNamespace(String),
 }
 
-fn parse_field_selector(raw: &str) -> Result<Vec<FieldTerm>, String> {
+enum FieldSelectorError {
+    InvalidSyntax(String),
+    UnsupportedKey(String),
+}
+
+fn parse_field_selector(raw: &str) -> Result<Vec<FieldTerm>, FieldSelectorError> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(Vec::new());
@@ -2631,16 +3111,26 @@ fn parse_field_selector(raw: &str) -> Result<Vec<FieldTerm>, String> {
             match k.trim() {
                 "metadata.name" => terms.push(FieldTerm::NotName(v.trim().into())),
                 "metadata.namespace" => terms.push(FieldTerm::NotNamespace(v.trim().into())),
-                other => return Err(format!("unsupported fieldSelector key {other:?}")),
+                other => {
+                    return Err(FieldSelectorError::UnsupportedKey(format!(
+                        "unsupported fieldSelector key {other:?}"
+                    )));
+                }
             }
         } else if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
             match k.trim() {
                 "metadata.name" => terms.push(FieldTerm::Name(v.trim().into())),
                 "metadata.namespace" => terms.push(FieldTerm::Namespace(v.trim().into())),
-                other => return Err(format!("unsupported fieldSelector key {other:?}")),
+                other => {
+                    return Err(FieldSelectorError::UnsupportedKey(format!(
+                        "unsupported fieldSelector key {other:?}"
+                    )));
+                }
             }
         } else {
-            return Err(format!("invalid fieldSelector term {part:?}"));
+            return Err(FieldSelectorError::InvalidSyntax(format!(
+                "invalid fieldSelector term {part:?}"
+            )));
         }
     }
     Ok(terms)
@@ -3477,6 +3967,302 @@ fn merge_ssa_object(
     Ok(())
 }
 
+fn subresources_overlap(a: &str, b: &str) -> bool {
+    a == b || matches!((a, b), ("", "scale") | ("scale", ""))
+}
+
+fn update_field_manager(parsed: &ParsedUri) -> String {
+    parsed
+        .query
+        .get("fieldManager")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "kube-client-update".into())
+}
+
+fn extract_fields_v1_best_effort(
+    registry: &ResourceRegistry,
+    gvr: &GvrSelector,
+    obj: &Map<String, Value>,
+    norm_ptr: &str,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in obj {
+        let child_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(k));
+        let fkey = format!("f:{k}");
+        match v {
+            Value::Object(m) => {
+                if m.is_empty() {
+                    out.insert(fkey, Value::Object(Map::new()));
+                } else {
+                    out.insert(
+                        fkey,
+                        Value::Object(extract_fields_v1_best_effort(registry, gvr, m, &child_ptr)),
+                    );
+                }
+            }
+            Value::Array(arr) => match registry.list_topology(gvr, &child_ptr) {
+                Some(ListTopology::Atomic) | None => {
+                    out.insert(fkey, Value::Object(Map::new()));
+                }
+                Some(ListTopology::Set) => {
+                    let mut set_map = Map::new();
+                    for elem in arr {
+                        let vkey = format!("v:{}", serde_json::to_string(elem).unwrap_or_default());
+                        set_map.insert(vkey, Value::Object(Map::new()));
+                    }
+                    out.insert(fkey, Value::Object(set_map));
+                }
+                Some(ListTopology::MapByKeys(keys)) => {
+                    let mut list_map = Map::new();
+                    let mut ok = true;
+                    for elem in arr {
+                        let Some(em) = elem.as_object() else {
+                            ok = false;
+                            break;
+                        };
+                        if !keys.iter().all(|key_name| em.contains_key(key_name)) {
+                            ok = false;
+                            break;
+                        }
+                        let kkey = format_map_key(em, keys);
+                        let inner = extract_fields_v1_best_effort(registry, gvr, em, &child_ptr);
+                        list_map.insert(kkey, Value::Object(inner));
+                    }
+                    if ok {
+                        out.insert(fkey, Value::Object(list_map));
+                    } else {
+                        out.insert(fkey, Value::Object(Map::new()));
+                    }
+                }
+            },
+            _ => {
+                out.insert(fkey, Value::Object(Map::new()));
+            }
+        }
+    }
+    out
+}
+
+fn scope_object_for_ownership(
+    obj: &Value,
+    has_status_subresource: bool,
+    subresource: Option<&str>,
+) -> Map<String, Value> {
+    if subresource == Some("scale") {
+        let mut out = Map::new();
+        if let Some(replicas) = obj.pointer("/spec/replicas").cloned() {
+            let mut spec = Map::new();
+            spec.insert("replicas".into(), replicas);
+            out.insert("spec".into(), Value::Object(spec));
+        }
+        return out;
+    }
+    obj.as_object()
+        .map(|m| isolate_ssa_patch(m, has_status_subresource, subresource))
+        .unwrap_or_default()
+}
+
+fn compute_update_field_deltas(
+    registry: &ResourceRegistry,
+    gvr: &GvrSelector,
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    norm_ptr: &str,
+    added_or_modified: &mut Map<String, Value>,
+    removed: &mut Map<String, Value>,
+) {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in before.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in after.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in keys {
+        let child_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(k));
+        let fkey = format!("f:{k}");
+        match (before.get(k), after.get(k)) {
+            (None, Some(av)) => {
+                let single = Map::from_iter([(k.to_string(), av.clone())]);
+                let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
+                union_fields_v1(added_or_modified, &extracted);
+            }
+            (Some(bv), None) => {
+                let single = Map::from_iter([(k.to_string(), bv.clone())]);
+                let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
+                union_fields_v1(removed, &extracted);
+            }
+            (Some(bv), Some(av)) if bv == av => {}
+            (Some(Value::Object(bm)), Some(Value::Object(am))) => {
+                let mut child_add = Map::new();
+                let mut child_rem = Map::new();
+                compute_update_field_deltas(
+                    registry,
+                    gvr,
+                    bm,
+                    am,
+                    &child_ptr,
+                    &mut child_add,
+                    &mut child_rem,
+                );
+                if !child_add.is_empty() {
+                    added_or_modified.insert(fkey.clone(), Value::Object(child_add));
+                }
+                if !child_rem.is_empty() {
+                    removed.insert(fkey, Value::Object(child_rem));
+                }
+            }
+            (Some(_), Some(av)) => {
+                let single = Map::from_iter([(k.to_string(), av.clone())]);
+                let extracted = extract_fields_v1_best_effort(registry, gvr, &single, norm_ptr);
+                union_fields_v1(added_or_modified, &extracted);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+fn union_fields_v1(target: &mut Map<String, Value>, delta: &Map<String, Value>) {
+    for (k, dv) in delta {
+        match (target.get_mut(k), dv) {
+            (Some(Value::Object(tm)), Value::Object(dm)) => {
+                if dm.is_empty() {
+                    tm.clear();
+                } else if !tm.is_empty() {
+                    union_fields_v1(tm, dm);
+                }
+            }
+            _ => {
+                target.insert(k.clone(), dv.clone());
+            }
+        }
+    }
+}
+
+fn subtract_fields_v1(target: &mut Map<String, Value>, delta: &Map<String, Value>) {
+    let keys: Vec<String> = delta.keys().cloned().collect();
+    for k in keys {
+        let Some(Value::Object(dm)) = delta.get(&k) else {
+            target.remove(&k);
+            continue;
+        };
+        if dm.is_empty() {
+            target.remove(&k);
+            continue;
+        }
+        let remove_parent = if let Some(Value::Object(tm)) = target.get_mut(&k) {
+            if tm.is_empty() {
+                false
+            } else {
+                subtract_fields_v1(tm, dm);
+                tm.is_empty()
+            }
+        } else {
+            false
+        };
+        if remove_parent {
+            target.remove(&k);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_update_ownership(
+    registry: &ResourceRegistry,
+    reg: &ResourceRegistration,
+    before: &Value,
+    after: &mut Value,
+    subresource: Option<&str>,
+    manager: &str,
+    clock: &dyn Clock,
+) {
+    let sub_key = subresource.unwrap_or("");
+    let before_scoped = scope_object_for_ownership(before, reg.has_status_subresource, subresource);
+    let after_scoped = scope_object_for_ownership(after, reg.has_status_subresource, subresource);
+
+    let mut added_or_modified = Map::new();
+    let mut removed = Map::new();
+    compute_update_field_deltas(
+        registry,
+        &reg.gvr,
+        &before_scoped,
+        &after_scoped,
+        "",
+        &mut added_or_modified,
+        &mut removed,
+    );
+    if added_or_modified.is_empty() && removed.is_empty() {
+        return;
+    }
+
+    let mut managed = parse_managed_fields(after);
+    if !before.is_null()
+        && !before_scoped.is_empty()
+        && !managed
+            .iter()
+            .any(|e| subresources_overlap(&e.subresource, sub_key))
+    {
+        let bfa_fields = extract_fields_v1_best_effort(registry, &reg.gvr, &before_scoped, "");
+        if !bfa_fields.is_empty() {
+            managed.push(ManagedFieldEntry {
+                manager: "before-first-apply".into(),
+                operation: "Update".into(),
+                api_version: reg.gvr.api_version(),
+                subresource: sub_key.to_string(),
+                fields_type: "FieldsV1".into(),
+                fields_v1: bfa_fields,
+                time: None,
+            });
+        }
+    }
+    for entry in &mut managed {
+        if !subresources_overlap(&entry.subresource, sub_key) {
+            continue;
+        }
+        if entry.manager == manager && entry.operation == "Update" && entry.subresource == sub_key {
+            continue;
+        }
+        if !added_or_modified.is_empty() {
+            subtract_fields_v1(&mut entry.fields_v1, &added_or_modified);
+        }
+        if !removed.is_empty() {
+            subtract_fields_v1(&mut entry.fields_v1, &removed);
+        }
+    }
+
+    if let Some(existing) = managed
+        .iter_mut()
+        .find(|e| e.manager == manager && e.operation == "Update" && e.subresource == sub_key)
+    {
+        if !removed.is_empty() {
+            subtract_fields_v1(&mut existing.fields_v1, &removed);
+        }
+        if !added_or_modified.is_empty() {
+            union_fields_v1(&mut existing.fields_v1, &added_or_modified);
+        }
+        existing.time = Some(clock.now_rfc3339());
+    } else if !added_or_modified.is_empty() {
+        managed.push(ManagedFieldEntry {
+            manager: manager.to_string(),
+            operation: "Update".into(),
+            api_version: reg.gvr.api_version(),
+            subresource: sub_key.to_string(),
+            fields_type: "FieldsV1".into(),
+            fields_v1: added_or_modified,
+            time: Some(clock.now_rfc3339()),
+        });
+    }
+
+    managed.retain(|e| !e.fields_v1.is_empty());
+    let meta = ensure_metadata(ensure_object(after));
+    if managed.is_empty() {
+        meta.remove("managedFields");
+    } else {
+        meta.insert("managedFields".into(), serialize_managed_fields(&managed));
+    }
+}
+
 fn prune_ssa_omitted(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
@@ -3527,6 +4313,14 @@ fn prune_ssa_omitted(
                             &child_ptr,
                         )?;
                     }
+                }
+            } else if let (Some(os), Some(Value::Object(live_obj))) =
+                (old_sub, live.get_mut(field_name))
+                && !os.is_empty()
+            {
+                prune_ssa_omitted(registry, gvr, live_obj, os, &Map::new(), &[], &child_ptr)?;
+                if live_obj.is_empty() {
+                    live.remove(field_name);
                 }
             } else {
                 live.remove(field_name);
@@ -3708,6 +4502,7 @@ fn project_object_key(
             obj,
             &spec.pointer,
             spec.is_deadline,
+            spec.age_threshold_secs,
             time_relations.now_secs,
             &mut rels,
         );
@@ -3724,7 +4519,7 @@ fn project_object_key(
                 if let Some(raw_val) = cond.get(*ts_key) {
                     rels.push((
                         ptr,
-                        project_time_value(raw_val, false, time_relations.now_secs),
+                        project_time_value(raw_val, false, None, time_relations.now_secs),
                     ));
                 }
             }
@@ -3920,6 +4715,7 @@ fn project_single_json_payload(
             &mut out,
             &spec.pointer,
             spec.is_deadline,
+            spec.age_threshold_secs,
             time_relations.now_secs,
         );
     }
@@ -3957,13 +4753,22 @@ fn collect_time_relations(
     val: &Value,
     pointer: &str,
     is_deadline: bool,
+    age_threshold_secs: Option<u64>,
     now_secs: u64,
     out: &mut Vec<(String, ProjectedTime)>,
 ) {
     let Ok(tokens) = parse_json_pointer(pointer) else {
         return;
     };
-    collect_time_tokens(val, &tokens, "", is_deadline, now_secs, out);
+    collect_time_tokens(
+        val,
+        &tokens,
+        "",
+        is_deadline,
+        age_threshold_secs,
+        now_secs,
+        out,
+    );
 }
 
 fn collect_time_tokens(
@@ -3971,11 +4776,12 @@ fn collect_time_tokens(
     tokens: &[String],
     concrete_ptr: &str,
     is_deadline: bool,
+    age_threshold_secs: Option<u64>,
     now_secs: u64,
     out: &mut Vec<(String, ProjectedTime)>,
 ) {
     if tokens.is_empty() {
-        let proj = project_time_value(val, is_deadline, now_secs);
+        let proj = project_time_value(val, is_deadline, age_threshold_secs, now_secs);
         out.push((concrete_ptr.to_string(), proj));
         return;
     }
@@ -3985,33 +4791,69 @@ fn collect_time_tokens(
         Value::Object(map) => {
             if let Some(child) = map.get(head) {
                 let next_ptr = format!("{concrete_ptr}/{}", escape_json_pointer_token(head));
-                collect_time_tokens(child, rest, &next_ptr, is_deadline, now_secs, out);
+                collect_time_tokens(
+                    child,
+                    rest,
+                    &next_ptr,
+                    is_deadline,
+                    age_threshold_secs,
+                    now_secs,
+                    out,
+                );
             }
         }
         Value::Array(arr) => {
             if head == "*" {
                 for (i, item) in arr.iter().enumerate() {
                     let next_ptr = format!("{concrete_ptr}/{i}");
-                    collect_time_tokens(item, rest, &next_ptr, is_deadline, now_secs, out);
+                    collect_time_tokens(
+                        item,
+                        rest,
+                        &next_ptr,
+                        is_deadline,
+                        age_threshold_secs,
+                        now_secs,
+                        out,
+                    );
                 }
             } else if let Ok(i) = head.parse::<usize>()
                 && let Some(item) = arr.get(i)
             {
                 let next_ptr = format!("{concrete_ptr}/{i}");
-                collect_time_tokens(item, rest, &next_ptr, is_deadline, now_secs, out);
+                collect_time_tokens(
+                    item,
+                    rest,
+                    &next_ptr,
+                    is_deadline,
+                    age_threshold_secs,
+                    now_secs,
+                    out,
+                );
             }
         }
         _ => {}
     }
 }
 
-fn project_time_value(val: &Value, is_deadline: bool, now_secs: u64) -> ProjectedTime {
+fn project_time_value(
+    val: &Value,
+    is_deadline: bool,
+    age_threshold_secs: Option<u64>,
+    now_secs: u64,
+) -> ProjectedTime {
     let parsed = match val {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => parse_timestamp_secs_str(s),
         _ => None,
     };
     match parsed {
+        Some(secs) if age_threshold_secs.is_some() => {
+            let threshold = age_threshold_secs.unwrap_or(0);
+            ProjectedTime::Deadline(DeadlineRelation::from_now_and_deadline(
+                now_secs,
+                secs.saturating_add(threshold),
+            ))
+        }
         Some(secs) if is_deadline => {
             ProjectedTime::Deadline(DeadlineRelation::from_now_and_deadline(now_secs, secs))
         }
@@ -4062,22 +4904,24 @@ fn replace_time_pointer_with_wildcard(
     val: &mut Value,
     pointer: &str,
     is_deadline: bool,
+    age_threshold_secs: Option<u64>,
     now_secs: u64,
 ) {
     let Ok(tokens) = parse_json_pointer(pointer) else {
         return;
     };
-    replace_time_tokens_with_wildcard(val, &tokens, is_deadline, now_secs);
+    replace_time_tokens_with_wildcard(val, &tokens, is_deadline, age_threshold_secs, now_secs);
 }
 
 fn replace_time_tokens_with_wildcard(
     val: &mut Value,
     tokens: &[String],
     is_deadline: bool,
+    age_threshold_secs: Option<u64>,
     now_secs: u64,
 ) {
     if tokens.is_empty() {
-        let proj = project_time_value(val, is_deadline, now_secs);
+        let proj = project_time_value(val, is_deadline, age_threshold_secs, now_secs);
         *val = json!({"__esr_time": format!("{proj:?}")});
         return;
     }
@@ -4086,18 +4930,36 @@ fn replace_time_tokens_with_wildcard(
     match val {
         Value::Object(map) => {
             if let Some(child) = map.get_mut(head) {
-                replace_time_tokens_with_wildcard(child, rest, is_deadline, now_secs);
+                replace_time_tokens_with_wildcard(
+                    child,
+                    rest,
+                    is_deadline,
+                    age_threshold_secs,
+                    now_secs,
+                );
             }
         }
         Value::Array(arr) => {
             if head == "*" {
                 for item in arr {
-                    replace_time_tokens_with_wildcard(item, rest, is_deadline, now_secs);
+                    replace_time_tokens_with_wildcard(
+                        item,
+                        rest,
+                        is_deadline,
+                        age_threshold_secs,
+                        now_secs,
+                    );
                 }
             } else if let Ok(i) = head.parse::<usize>()
                 && let Some(item) = arr.get_mut(i)
             {
-                replace_time_tokens_with_wildcard(item, rest, is_deadline, now_secs);
+                replace_time_tokens_with_wildcard(
+                    item,
+                    rest,
+                    is_deadline,
+                    age_threshold_secs,
+                    now_secs,
+                );
             }
         }
         _ => {}
