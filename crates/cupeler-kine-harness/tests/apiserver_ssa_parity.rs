@@ -69,6 +69,10 @@ fn parity_gvr() -> GvrSelector {
     GvrSelector::new("parity.cupeler.org", "v1", "parityitems")
 }
 
+fn k8s_group_parity_gvr() -> GvrSelector {
+    GvrSelector::new("parity.networking.k8s.io", "v1", "k8sgroupparityitems")
+}
+
 fn parity_registry() -> ResourceRegistry {
     let mut reg = ResourceRegistry::with_default_builtins();
     let mut lists = BTreeMap::new();
@@ -86,28 +90,42 @@ fn parity_registry() -> ResourceRegistry {
         namespaced: true,
         has_status_subresource: true,
         has_scale_subresource: true,
+        is_crd: true,
         allow_unconditional_update: false,
         generation_strategy: GenerationStrategy::CrdWithStatusSubresource,
         list_topologies: lists,
     });
+
+    let mut k8s_group_lists = BTreeMap::new();
+    k8s_group_lists.insert(
+        "/spec/entries".into(),
+        ListTopology::MapByKeys(vec!["name".into()]),
+    );
+    reg.register_crd(
+        k8s_group_parity_gvr(),
+        "K8sGroupParityItem",
+        true,
+        true,
+        k8s_group_lists,
+    );
     reg
 }
 
 #[allow(dead_code)]
-fn parity_crd_json() -> Value {
+fn crd_json(group: &str, kind: &str, list_kind: &str, plural: &str, singular: &str) -> Value {
     json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
         "metadata": {
-            "name": "parityitems.parity.cupeler.org"
+            "name": format!("{plural}.{group}")
         },
         "spec": {
-            "group": "parity.cupeler.org",
+            "group": group,
             "names": {
-                "kind": "ParityItem",
-                "listKind": "ParityItemList",
-                "plural": "parityitems",
-                "singular": "parityitem"
+                "kind": kind,
+                "listKind": list_kind,
+                "plural": plural,
+                "singular": singular
             },
             "scope": "Namespaced",
             "versions": [{
@@ -179,8 +197,30 @@ fn parity_crd_json() -> Value {
     })
 }
 
+#[allow(dead_code)]
+fn parity_crd_json() -> Value {
+    crd_json(
+        "parity.cupeler.org",
+        "ParityItem",
+        "ParityItemList",
+        "parityitems",
+        "parityitem",
+    )
+}
+
+#[allow(dead_code)]
+fn k8s_group_parity_crd_json() -> Value {
+    crd_json(
+        "parity.networking.k8s.io",
+        "K8sGroupParityItem",
+        "K8sGroupParityItemList",
+        "k8sgroupparityitems",
+        "k8sgroupparityitem",
+    )
+}
+
 async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
-    let api: Api<ParityItem> = Api::namespaced(client, "default");
+    let api: Api<ParityItem> = Api::namespaced(client.clone(), "default");
     let mgr_a = PatchParams::apply("mgr-a");
     let mgr_b = PatchParams::apply("mgr-b");
     let mgr_a_force = PatchParams::apply("mgr-a").force();
@@ -516,6 +556,408 @@ async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
     let p2_after = api.get("p2").await.expect("get p2");
     assert_eq!(p2_after.spec.entries.len(), 1);
     assert_eq!(p2_after.spec.entries[0].v, Some(2));
+
+    // 7. CRD inside a *.k8s.io group (parity.networking.k8s.io) must behave as a CRD
+    //    and return 422 Invalid when omitting a co-owned sole-item list (not as a built-in).
+    let k8s_group_ar = kube::api::ApiResource::from_gvk(&kube::api::GroupVersionKind::gvk(
+        "parity.networking.k8s.io",
+        "v1",
+        "K8sGroupParityItem",
+    ));
+    let k8s_group_api: Api<kube::api::DynamicObject> =
+        Api::namespaced_with(client.clone(), "default", &k8s_group_ar);
+    k8s_group_api
+        .patch(
+            "k1",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.networking.k8s.io/v1",
+                "kind": "K8sGroupParityItem",
+                "metadata": {"name": "k1"},
+                "spec": {
+                    "replicas": 1,
+                    "entries": [{"name": "e1", "v": 1}]
+                }
+            })),
+        )
+        .await
+        .expect("mgr-a create k1");
+    k8s_group_api
+        .patch(
+            "k1",
+            &PatchParams {
+                field_manager: Some("u2".into()),
+                ..PatchParams::default()
+            },
+            &Patch::Merge(&json!({
+                "spec": {
+                    "entries": [{"name": "e1", "v": 2}]
+                }
+            })),
+        )
+        .await
+        .expect("u2 merge patch k1");
+    let k1_err = k8s_group_api
+        .patch(
+            "k1",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.networking.k8s.io/v1",
+                "kind": "K8sGroupParityItem",
+                "metadata": {"name": "k1"},
+                "spec": {
+                    "replicas": 1
+                }
+            })),
+        )
+        .await
+        .expect_err("*.k8s.io CRD omitting co-owned sole-item list must return 422");
+    assert!(
+        matches!(k1_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 Invalid on *.k8s.io CRD, got {k1_err:?}"
+    );
+    let k1_after = k8s_group_api.get("k1").await.expect("get k1");
+    assert_eq!(
+        k1_after.data.pointer("/spec/entries/0/v"),
+        Some(&json!(2)),
+        "k1 must remain unchanged after 422"
+    );
+
+    // 8. Empty-list co-owner + drop whole `spec`: mgr-a applies entries:[e1],
+    //    mgr-c applies spec:{entries:[]}, mgr-a omits spec -> 200 and spec removed.
+    let dyn_ar = kube::api::ApiResource::from_gvk(&kube::api::GroupVersionKind::gvk(
+        "parity.cupeler.org",
+        "v1",
+        "ParityItem",
+    ));
+    let dyn_api: Api<kube::api::DynamicObject> =
+        Api::namespaced_with(client.clone(), "default", &dyn_ar);
+    let mgr_c = PatchParams::apply("mgr-c");
+    dyn_api
+        .patch(
+            "p3",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p3"},
+                "spec": {
+                    "entries": [{"name": "e1", "v": 1}]
+                }
+            })),
+        )
+        .await
+        .expect("mgr-a create p3");
+    dyn_api
+        .patch(
+            "p3",
+            &mgr_c,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p3"},
+                "spec": {
+                    "entries": []
+                }
+            })),
+        )
+        .await
+        .expect("mgr-c apply empty entries on p3");
+    let p3_after = dyn_api
+        .patch(
+            "p3",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p3"}
+            })),
+        )
+        .await
+        .expect("mgr-a drop spec when mgr-c only applied empty entries must succeed");
+    assert!(
+        p3_after.data.get("spec").is_none(),
+        "expected spec removed on p3, got {:?}",
+        p3_after.data
+    );
+
+    // 9. Empty-object co-owner `spec: {}` + drop whole `spec`: mgr-a applies entries:[e1],
+    //    mgr-c applies spec:{}, mgr-a omits spec -> 422 Invalid.
+    dyn_api
+        .patch(
+            "p4",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p4"},
+                "spec": {
+                    "entries": [{"name": "e1", "v": 1}]
+                }
+            })),
+        )
+        .await
+        .expect("mgr-a create p4");
+    dyn_api
+        .patch(
+            "p4",
+            &mgr_c,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p4"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect("mgr-c apply empty spec object on p4");
+    let p4_err = dyn_api
+        .patch(
+            "p4",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p4"}
+            })),
+        )
+        .await
+        .expect_err("mgr-a drop spec when mgr-c owns empty spec object must return 422");
+    assert!(
+        matches!(p4_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 Invalid on p4, got {p4_err:?}"
+    );
+
+    // 10. Built-in Deployment container `env`: mgr-a applies env, u2 merge-patches value,
+    //     mgr-a omits env -> 200 and env is removed.
+    let deploy_api: Api<k8s_openapi::api::apps::v1::Deployment> =
+        Api::namespaced(client, "default");
+    deploy_api
+        .patch(
+            "web",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web"},
+                "spec": {
+                    "selector": {"matchLabels": {"app": "web"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "web"}},
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "image": "nginx:1",
+                                "env": [{"name": "FOO", "value": "1"}]
+                            }]
+                        }
+                    }
+                }
+            })),
+        )
+        .await
+        .expect("mgr-a create deployment web");
+    deploy_api
+        .patch(
+            "web",
+            &PatchParams {
+                field_manager: Some("u2".into()),
+                ..PatchParams::default()
+            },
+            &Patch::Merge(&json!({
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "image": "nginx:1",
+                                "env": [{"name": "FOO", "value": "2"}]
+                            }]
+                        }
+                    }
+                }
+            })),
+        )
+        .await
+        .expect("u2 merge patch deployment env");
+    let web_after = deploy_api
+        .patch(
+            "web",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web"},
+                "spec": {
+                    "selector": {"matchLabels": {"app": "web"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "web"}},
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "image": "nginx:1"
+                            }]
+                        }
+                    }
+                }
+            })),
+        )
+        .await
+        .expect("mgr-a omit env on built-in Deployment must succeed");
+    let env = web_after
+        .spec
+        .template
+        .spec
+        .and_then(|ps| ps.containers.into_iter().next())
+        .and_then(|c| c.env);
+    assert!(env.is_none(), "expected env removed, got {env:?}");
+
+    // 11. Explicit empty list (`entries: []`) and explicit empty object (`spec: {}`)
+    //     on a CRD match live kube-apiserver v1.34.3 across sole-owner and co-owned cases.
+    let u2_merge = PatchParams {
+        field_manager: Some("u2".into()),
+        ..PatchParams::default()
+    };
+    dyn_api
+        .patch(
+            "p5-sole-list",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p5-sole-list"},
+                "spec": {"entries": [{"name": "e1", "v": 1}]}
+            })),
+        )
+        .await
+        .expect("create p5-sole-list");
+    let p5_after = dyn_api
+        .patch(
+            "p5-sole-list",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p5-sole-list"},
+                "spec": {"entries": []}
+            })),
+        )
+        .await
+        .expect("sole owner explicit entries:[] must succeed");
+    assert!(
+        p5_after.data.get("spec").is_none(),
+        "expected spec removed on p5-sole-list, got {:?}",
+        p5_after.data
+    );
+
+    dyn_api
+        .patch(
+            "p6-co-list",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p6-co-list"},
+                "spec": {"entries": [{"name": "e1", "v": 1}]}
+            })),
+        )
+        .await
+        .expect("create p6-co-list");
+    dyn_api
+        .patch(
+            "p6-co-list",
+            &u2_merge,
+            &Patch::Merge(&json!({"spec": {"entries": [{"name": "e1", "v": 2}]}})),
+        )
+        .await
+        .expect("u2 merge p6-co-list");
+    let p6_err = dyn_api
+        .patch(
+            "p6-co-list",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p6-co-list"},
+                "spec": {"entries": []}
+            })),
+        )
+        .await
+        .expect_err("co-owned explicit entries:[] must return 422");
+    assert!(
+        matches!(p6_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p6-co-list, got {p6_err:?}"
+    );
+
+    dyn_api
+        .patch(
+            "p7-sole-obj",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p7-sole-obj"},
+                "spec": {"entries": [{"name": "e1", "v": 1}]}
+            })),
+        )
+        .await
+        .expect("create p7-sole-obj");
+    let p7_err = dyn_api
+        .patch(
+            "p7-sole-obj",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p7-sole-obj"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect_err("sole owner explicit spec:{} emptying spec must return 422");
+    assert!(
+        matches!(p7_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p7-sole-obj, got {p7_err:?}"
+    );
+
+    dyn_api
+        .patch(
+            "p8-co-obj",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p8-co-obj"},
+                "spec": {"entries": [{"name": "e1", "v": 1}]}
+            })),
+        )
+        .await
+        .expect("create p8-co-obj");
+    dyn_api
+        .patch(
+            "p8-co-obj",
+            &u2_merge,
+            &Patch::Merge(&json!({"spec": {"entries": [{"name": "e1", "v": 2}]}})),
+        )
+        .await
+        .expect("u2 merge p8-co-obj");
+    let p8_err = dyn_api
+        .patch(
+            "p8-co-obj",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p8-co-obj"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect_err("co-owned explicit spec:{} must return 422");
+    assert!(
+        matches!(p8_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p8-co-obj, got {p8_err:?}"
+    );
 }
 
 #[test]
@@ -546,9 +988,12 @@ fn live_apiserver_ssa_and_status_patcher_parity_suite() {
             }
         }),
     ));
-    let apiserver =
-        LocalApiserver::start(LocalApiserverConfig::default(), &seed, &[parity_crd_json()])
-            .expect("start local kine + kube-apiserver");
+    let apiserver = LocalApiserver::start(
+        LocalApiserverConfig::default(),
+        &seed,
+        &[parity_crd_json(), k8s_group_parity_crd_json()],
+    )
+    .expect("start local kine + kube-apiserver");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

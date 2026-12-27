@@ -115,9 +115,30 @@ jobs:
           repo_root="$PWD"
           smoke="$(mktemp -d)"
           trap 'rm -rf "$smoke"' EXIT
-          mkdir -p "$smoke/src" "$smoke/tests"
-          cp "$repo_root/Cargo.lock" "$smoke/Cargo.lock"
-          cat > "$smoke/Cargo.toml" <<EOF
+          mkdir -p "$smoke/consumer/src" "$smoke/consumer/tests" "$smoke/unpacked" "$smoke/pkg-test"
+
+          cargo package \
+            -p cupeler-esr \
+            -p cupeler-k8s-model \
+            -p cupeler-kube-runtime \
+            -p cupeler-kine-harness \
+            --no-verify --locked --target-dir "$smoke/pkg-target"
+          cargo package -p cupeler-esr --locked --target-dir "$smoke/verify-target"
+
+          for tarball in "$smoke/pkg-target/package"/cupeler-*-0.1.0.crate; do
+            tar -xzf "$tarball" -C "$smoke/unpacked"
+          done
+
+          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+            manifest="$smoke/unpacked/$crate-0.1.0/Cargo.toml"
+            if grep -qE 'cupeler-types|workspace *= *true' "$manifest"; then
+              echo "ERROR: packaged $crate Cargo.toml contains cupeler-types or workspace = true" >&2
+              exit 1
+            fi
+          done
+
+          cp "$repo_root/Cargo.lock" "$smoke/consumer/Cargo.lock"
+          cat > "$smoke/consumer/Cargo.toml" <<EOF
           [workspace]
 
           [package]
@@ -126,8 +147,8 @@ jobs:
           edition = "2024"
 
           [dependencies]
-          cupeler-k8s-model = { path = "$repo_root/crates/cupeler-k8s-model" }
-          cupeler-kube-runtime = { path = "$repo_root/crates/cupeler-kube-runtime" }
+          cupeler-k8s-model = "0.1.0"
+          cupeler-kube-runtime = "0.1.0"
           k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
           kube = { version = "5", default-features = false, features = ["derive", "client", "runtime"] }
           schemars = "1"
@@ -135,12 +156,18 @@ jobs:
           serde_json = "1"
 
           [dev-dependencies]
-          cupeler-esr = { path = "$repo_root/crates/cupeler-esr" }
-          cupeler-k8s-model = { path = "$repo_root/crates/cupeler-k8s-model", features = ["paused-time"] }
-          cupeler-kine-harness = { path = "$repo_root/crates/cupeler-kine-harness" }
+          cupeler-esr = "0.1.0"
+          cupeler-k8s-model = { version = "0.1.0", features = ["paused-time"] }
+          cupeler-kine-harness = "0.1.0"
           tokio = { version = "1", features = ["rt-multi-thread"] }
+
+          [patch.crates-io]
+          cupeler-esr = { path = "$smoke/unpacked/cupeler-esr-0.1.0" }
+          cupeler-k8s-model = { path = "$smoke/unpacked/cupeler-k8s-model-0.1.0" }
+          cupeler-kube-runtime = { path = "$smoke/unpacked/cupeler-kube-runtime-0.1.0" }
+          cupeler-kine-harness = { path = "$smoke/unpacked/cupeler-kine-harness-0.1.0" }
           EOF
-          cat > "$smoke/src/lib.rs" <<'EOF'
+          cat > "$smoke/consumer/src/lib.rs" <<'EOF'
           use std::sync::Arc;
           use cupeler_k8s_model::Clock;
           use cupeler_kube_runtime::{ReconcileOutcome, StatusPatcher, run_finalizer};
@@ -188,7 +215,7 @@ jobs:
               .map_err(|e| e.to_string())
           }
           EOF
-          cat > "$smoke/tests/smoke.rs" <<'EOF'
+          cat > "$smoke/consumer/tests/smoke.rs" <<'EOF'
           use std::collections::BTreeMap;
           use std::sync::Arc;
           use cupeler_esr::{EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model_with_context};
@@ -284,7 +311,7 @@ jobs:
               let _pki = ScratchPki::generate_for_localhost(1_700_000_000).expect("pki");
           }
           EOF
-          smoke_tree="$(cargo tree --manifest-path "$smoke/Cargo.toml" -e normal,features --offline)"
+          smoke_tree="$(cargo tree --manifest-path "$smoke/consumer/Cargo.toml" -e normal,features --offline)"
           if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$smoke_tree"; then
             echo "ERROR: external consumer normal deps enable test-harness/paused-time" >&2
             exit 1
@@ -293,7 +320,19 @@ jobs:
             echo "ERROR: external consumer normal deps enable tokio test-util" >&2
             exit 1
           fi
-          cargo test --manifest-path "$smoke/Cargo.toml" --offline
+          cargo test --manifest-path "$smoke/consumer/Cargo.toml" --offline
+
+          cp -R "$smoke/unpacked/cupeler-k8s-model-0.1.0" "$smoke/pkg-test/cupeler-k8s-model-0.1.0"
+          cp "$repo_root/Cargo.lock" "$smoke/pkg-test/Cargo.lock"
+          cat > "$smoke/pkg-test/Cargo.toml" <<'EOF'
+          [workspace]
+          resolver = "3"
+          members = ["cupeler-k8s-model-0.1.0"]
+
+          [patch.crates-io]
+          cupeler-esr = { path = "../unpacked/cupeler-esr-0.1.0" }
+          EOF
+          cargo test --manifest-path "$smoke/pkg-test/Cargo.toml" --all-features --offline
 
       - name: Build docs
         run: cargo doc --workspace --no-deps --all-features --locked
@@ -633,6 +672,44 @@ jobs:
       - name: Check
         run: cargo check --workspace --all-targets --all-features --locked
 
+  # Runs the opt-in live kine + kube-apiserver SSA parity suite using
+  # checksum-pinned upstream binaries (kine v0.14.5 + kube-apiserver v1.34.3).
+  live-apiserver-parity:
+    name: Live apiserver SSA parity
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Download checksum-pinned kine and kube-apiserver
+        run: |
+          set -euo pipefail
+          bins="$(mktemp -d)"
+          echo "LIVE_BINS=$bins" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o "$bins/kine" \
+            https://github.com/k3s-io/kine/releases/download/v0.14.5/kine-amd64
+          curl -fsSL --retry 3 -o "$bins/kube-apiserver" \
+            https://dl.k8s.io/release/v1.34.3/bin/linux/amd64/kube-apiserver
+          sha256sum -c - <<EOF
+          ea9740908c8692ca276d70a9273d1e6b2d46452ad64149cdec706b6f4e8186a4  $bins/kine
+          3f676e71f2c933bc7cabb771f7c8d1c07803fcf1475affc9844587d780baee24  $bins/kube-apiserver
+          EOF
+          chmod +x "$bins/kine" "$bins/kube-apiserver"
+
+      - name: Run live apiserver SSA parity test
+        env:
+          KINE_BIN: ${{ env.LIVE_BINS }}/kine
+          KUBE_APISERVER_BIN: ${{ env.LIVE_BINS }}/kube-apiserver
+        run: cargo test -p cupeler-kine-harness --test apiserver_ssa_parity --locked -- --ignored --nocapture
+
   # The one check to require in branch protection. A job skipped for a
   # docs-only change satisfies a required check, except a matrix job: it
   # reports under its unexpanded name, so a required `Format, lint, test,
@@ -641,7 +718,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, rust, docs, coverage, msrv]
+    needs: [changes, rust, docs, coverage, msrv, live-apiserver-parity]
     runs-on: ubuntu-24.04
     steps:
       - name: Check job results

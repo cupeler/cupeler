@@ -41,18 +41,20 @@ checks directly from `cargo test -- --ignored`.
    ```bash
    cargo test -p cupeler-kine-harness --test apiserver_ssa_parity
    ```
-2. **Live local `kine` + `kube-apiserver` (opt-in `#[ignore]`):** boots
-   `LocalApiserver` using `kine` and `kube-apiserver` from `PATH` (or
-   `KINE_BIN` / `KUBE_APISERVER_BIN`). Note: standard CI runners do not install
-   `kine` or `kube-apiserver`, so the `#[ignore]` test is **not** executed in
-   default CI.
+2. **Live local `kine` + `kube-apiserver` (`#[ignore]` locally, runs in CI):**
+   boots `LocalApiserver` using `kine` and `kube-apiserver` from `PATH` (or
+   `KINE_BIN` / `KUBE_APISERVER_BIN`). CI runs this test on every code PR and
+   push to `main` in the checksum-pinned `Live apiserver SSA parity` job
+   (`kine v0.14.5` + `kube-apiserver v1.34.3`).
    ```bash
    cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored
    ```
 
 The suite covers `MapByKeys` item omission/retention, SSA conflict and `force`
 takeover, `cupeler_kube_runtime::StatusPatcher::with_ssa`, custom-resource
-`/scale` RV-less `PUT`, and `DELETE` `uid` precondition checks.
+`/scale` RV-less `PUT`, `DELETE` `uid` precondition checks, `*.k8s.io` CRDs,
+empty-list vs. empty-object ownership when dropping `spec`, built-in
+`Deployment` container `env` omission, and explicit `[]` / `{}` applies.
 
 ## Versioning & MSRV
 

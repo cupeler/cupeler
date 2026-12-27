@@ -103,6 +103,9 @@ pub struct ResourceRegistration {
     pub has_status_subresource: bool,
     /// Whether `/scale` subresource is served.
     pub has_scale_subresource: bool,
+    /// Whether this resource is a CustomResourceDefinition (CRD) rather than a
+    /// Kubernetes built-in type.
+    pub is_crd: bool,
     /// Whether `PUT` (including `/status` and `/scale`) may omit
     /// `metadata.resourceVersion`.
     ///
@@ -203,6 +206,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: true,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::AppsV1Deployment,
             list_topologies: deploy_lists,
@@ -232,6 +236,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: svc_lists,
@@ -244,6 +249,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
@@ -256,6 +262,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
@@ -268,6 +275,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
@@ -280,6 +288,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: false,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: false,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: common_metadata_lists(),
@@ -297,6 +306,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: false,
             generation_strategy: GenerationStrategy::SpecOnly,
             list_topologies: pdb_lists,
@@ -316,6 +326,7 @@ impl ResourceRegistry {
             namespaced: true,
             has_status_subresource: true,
             has_scale_subresource: false,
+            is_crd: false,
             allow_unconditional_update: true,
             generation_strategy: GenerationStrategy::NoGeneration,
             list_topologies: hpa_lists,
@@ -358,6 +369,7 @@ impl ResourceRegistry {
                 namespaced,
                 has_status_subresource: has_status,
                 has_scale_subresource: false,
+                is_crd: true,
                 allow_unconditional_update: false,
                 generation_strategy,
                 list_topologies,
@@ -387,6 +399,12 @@ impl ResourceRegistry {
     #[must_use]
     pub fn get(&self, gvr: &GvrSelector) -> Option<&ResourceRegistration> {
         self.entries.get(gvr)
+    }
+
+    /// Returns whether `gvr` is registered as a CRD rather than a built-in.
+    #[must_use]
+    pub fn is_crd(&self, gvr: &GvrSelector) -> bool {
+        self.entries.get(gvr).is_some_and(|reg| reg.is_crd)
     }
 
     /// Looks up the SSA list topology for a normalized JSON pointer on `gvr`.
@@ -2072,15 +2090,6 @@ impl InMemoryApiServer {
             return status_response(500, "InternalError", &msg);
         }
 
-        let new_fields = match extract_fields_v1(&self.registry, &reg.gvr, &scoped_patch, "") {
-            Ok(f) => f,
-            Err(err) => {
-                let msg = err.0.clone();
-                self.latch_modeling_gap(err);
-                return status_response(500, "InternalError", &msg);
-            }
-        };
-
         // Check conflicts against all other Apply and Update managers across
         // overlapping subresources (main and /scale share spec.replicas).
         let mut conflicts = Vec::new();
@@ -2140,6 +2149,21 @@ impl InMemoryApiServer {
             self.latch_modeling_gap(err);
             return status_response(500, "InternalError", &msg);
         }
+
+        let new_fields = match extract_fields_v1(
+            &self.registry,
+            &reg.gvr,
+            &scoped_patch,
+            after.as_object(),
+            "",
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                let msg = err.0.clone();
+                self.latch_modeling_gap(err);
+                return status_response(500, "InternalError", &msg);
+            }
+        };
 
         // Collect all paths still owned by other managers (overlapping
         // subresources) so omitted-field pruning drops only our ownership on
@@ -4029,6 +4053,7 @@ fn extract_fields_v1(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
     obj: &Map<String, Value>,
+    live_obj: Option<&Map<String, Value>>,
     norm_ptr: &str,
 ) -> Result<Map<String, Value>, Inconclusive> {
     let mut out = Map::new();
@@ -4040,10 +4065,11 @@ fn extract_fields_v1(
                 if m.is_empty() {
                     out.insert(fkey, Value::Object(Map::new()));
                 } else {
-                    out.insert(
-                        fkey,
-                        Value::Object(extract_fields_v1(registry, gvr, m, &child_ptr)?),
-                    );
+                    let child_live = live_obj.and_then(|l| l.get(k)).and_then(Value::as_object);
+                    let child = extract_fields_v1(registry, gvr, m, child_live, &child_ptr)?;
+                    if !child.is_empty() {
+                        out.insert(fkey, Value::Object(child));
+                    }
                 }
             }
             Value::Array(arr) => {
@@ -4052,11 +4078,18 @@ fn extract_fields_v1(
                         "unknown SSA list topology at {child_ptr} for {gvr}"
                     ))
                 })?;
+                let live_non_empty = live_obj
+                    .and_then(|l| l.get(k))
+                    .and_then(Value::as_array)
+                    .is_some_and(|la| !la.is_empty());
                 match topo {
                     ListTopology::Atomic => {
                         out.insert(fkey, Value::Object(Map::new()));
                     }
                     ListTopology::Set => {
+                        if arr.is_empty() && live_non_empty {
+                            continue;
+                        }
                         let mut set_map = Map::new();
                         for elem in arr {
                             let vkey =
@@ -4066,6 +4099,10 @@ fn extract_fields_v1(
                         out.insert(fkey, Value::Object(set_map));
                     }
                     ListTopology::MapByKeys(keys) => {
+                        if arr.is_empty() && live_non_empty {
+                            continue;
+                        }
+                        let live_arr = live_obj.and_then(|l| l.get(k)).and_then(Value::as_array);
                         let mut list_map = Map::new();
                         for elem in arr {
                             let em = elem.as_object().ok_or_else(|| {
@@ -4074,7 +4111,14 @@ fn extract_fields_v1(
                                 ))
                             })?;
                             let kkey = format_map_key(em, keys);
-                            let inner = extract_fields_v1(registry, gvr, em, &child_ptr)?;
+                            let live_elem = live_arr.and_then(|la| {
+                                la.iter().find_map(|le| {
+                                    le.as_object()
+                                        .filter(|lm| element_matches_map_key(lm, keys, &kkey))
+                                })
+                            });
+                            let inner =
+                                extract_fields_v1(registry, gvr, em, live_elem, &child_ptr)?;
                             list_map.insert(kkey, Value::Object(inner));
                         }
                         out.insert(fkey, Value::Object(list_map));
@@ -4799,9 +4843,7 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_obj.is_empty() {
-                            if !is_builtin_group(&gvr.group)
-                                && child_others.iter().any(|m| !m.is_empty())
-                            {
+                            if registry.is_crd(gvr) {
                                 return Err(PruneError::Invalid(format!(
                                     "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
                                 )));
@@ -4822,9 +4864,7 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_arr.is_empty() {
-                            if !is_builtin_group(&gvr.group)
-                                && child_others.iter().any(|m| !m.is_empty())
-                            {
+                            if registry.is_crd(gvr) {
                                 return Err(PruneError::Invalid(format!(
                                     "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
                                 )));
@@ -4865,6 +4905,7 @@ fn prune_ssa_omitted(
         }
         if let Some(live_val) = live.get_mut(field_name) {
             if let Some(live_obj) = live_val.as_object_mut() {
+                let was_non_empty = !live_obj.is_empty();
                 prune_ssa_omitted(
                     registry,
                     gvr,
@@ -4876,6 +4917,11 @@ fn prune_ssa_omitted(
                     &child_fields_path,
                     removed_paths,
                 )?;
+                if was_non_empty && live_obj.is_empty() && ns.is_empty() && registry.is_crd(gvr) {
+                    return Err(PruneError::Invalid(format!(
+                        "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
+                    )));
+                }
             } else if let Some(live_arr) = live_val.as_array_mut() {
                 prune_ssa_array(
                     registry,

@@ -3,14 +3,27 @@
 - **Branch:** `antigravity/cip-0001-phase4-kine-harness-and-audit`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
 - **Downstream Guide:** [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md)
-- **Status:** Phase 4 in progress — workspace extraction and Round 1 review fixes complete; remaining items listed below.
+- **Status:** Phase 4 in progress — all in-repository work complete (PR #14 merged at `62410dc`, follow-ups on `antigravity/cip-0001-phase4-followups`); only external adoption and publication remain.
 
 ## Remaining Work to Complete CIP-0001 Phase 4
 
-1. **`minkgw/minkgw` prototype adoption:** validate the extracted crates end-to-end against `minkgw-controller` / `minkgw-model-check` following [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md).
-2. **`0.1.0` crates.io publication:** publish `cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness` (`cupeler-k8s-model`'s `cupeler-types` dev-dependency now uses a path-only declaration so packaging omits the unversioned workspace ref).
-3. **Packaged-crate CI smoke check:** once published (or using `cargo package`), verify an external consumer resolves `version = "0.1.0"` cleanly without path overrides.
-4. **Optional checksum-pinned live apiserver CI job:** add an opt-in or scheduled CI job downloading checksum-pinned `kine` + `kube-apiserver` binaries to run `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`.
+1. **`minkgw/minkgw` prototype adoption (external repo):** validate the extracted crates end-to-end against `minkgw-controller` / `minkgw-model-check` following [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md).
+2. **`0.1.0` crates.io publication (external registry):** publish `cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness` in dependency order (all four now package and pass standalone smoke checks with zero `cupeler-types` or `workspace = true` references).
+
+## Phase 4 Follow-Ups
+
+- **SSA parity refinements (`PRRT_kwDOWTgljc7JTM89`, `PRRT_kwDOWTgljc7JTM9A`, plus explicit empty `[]`/`{}`):**
+  - Added `ResourceRegistration::is_crd` (and `ResourceRegistry::is_crd`), replacing `is_builtin_group` in `prune_ssa_omitted` so CRDs inside `*.k8s.io` groups (e.g., `gateway.networking.k8s.io`) enforce CRD `422 Invalid` semantics.
+  - Moved `extract_fields_v1` after `merge_ssa_object` and passed `after.as_object()`: empty `Set`/`MapByKeys` lists applied against a non-empty live list record no ownership entry, and non-empty objects whose recursive child map is empty are omitted (while explicit `{}` still records `{}`).
+  - Handled explicit empty object `spec: {}` emptying a previously non-empty CRD object with `422 Invalid`, matching live `kube-apiserver v1.34.3` across sole-owner and co-owned cases (`entries: []` sole -> `200`, `entries: []` co-owned -> `422`, `spec: {}` sole/co-owned -> `422`).
+  - Expanded `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` with Cases 7–11 (`*.k8s.io` CRD, empty-list co-owner drop `/spec`, empty-object `spec: {}` co-owner drop `/spec`, built-in `Deployment` container `env`, and explicit `[]`/`{}` sole/co-owned parity).
+  - Added `ssa_k8s_io_crd_and_drop_spec_empty_list_vs_empty_object` in `crates/cupeler-k8s-model/tests/k8s_model_tests.rs`.
+- **Standalone packaging hygiene:**
+  - Removed the last `cupeler-types` dev-dependency from `crates/cupeler-k8s-model/Cargo.toml` (replacing with a local `Cupel` test CRD in `k8s_model_tests.rs` and moving `wire_format_matches_cupeler_types` into `crates/cupeler-core/src/model_conv.rs`).
+  - Switched `crates/cupeler-kine-harness/Cargo.toml` to `homepage.workspace = true`.
+  - Upgraded CI `Check external consumer smoke build` to `cargo package` all four `0.1.0` crates, verify no `cupeler-types` / `workspace = true` leakage, test `cupeler-esr` with full `cargo package` verification, test an external consumer declaring literal `version = "0.1.0"` deps via `[patch.crates-io]`, and run `cupeler-k8s-model-0.1.0`'s standalone test suite.
+- **Live apiserver CI job:**
+  - Added `live-apiserver-parity` (`Live apiserver SSA parity`) in `.github/workflows/ci.yml` downloading checksum-pinned `kine v0.14.5` (`linux/amd64`) and `kube-apiserver v1.34.3` (`linux/amd64`) to run `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity --locked -- --ignored --nocapture`, wired into `ci-passed`.
 
 ## Deliverables
 
@@ -72,12 +85,13 @@
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`: PASS (0 warnings)
 - Dev-only feature isolation (`cargo tree` for `cupeler`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, `cupeler-kube-runtime`, `cupeler-kine-harness`, and `cupeler-k8s-model --no-default-features`): PASS
-- External consumer smoke build (offline standalone crate with `cupeler-k8s-model` default features + `cupeler-kube-runtime` in `[dependencies]`, `cupeler-esr` + `cupeler-k8s-model/paused-time` + `cupeler-kine-harness` in `[dev-dependencies]`): PASS
+- External consumer smoke build (offline packaged `0.1.0` `.crate` tarballs with zero `cupeler-types` / `workspace = true` refs, full `cargo package` verify on `cupeler-esr`, external consumer declaring literal `version = "0.1.0"` deps via `[patch.crates-io]`, and standalone `cupeler-k8s-model-0.1.0` test suite): PASS
 - Dockerfile builder stage inputs check (`cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"`): PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**421 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 28, `cupeler-kine-harness` 13 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 8, `cupeler-sandbox` 30, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**423 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 79, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 29, `cupeler-kine-harness` 13 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 8, `cupeler-sandbox` 30, `cupeler-types` 8)
+- `KINE_BIN=... KUBE_APISERVER_BIN=... cargo test -p cupeler-kine-harness --test apiserver_ssa_parity --offline --locked -- --ignored --nocapture`: PASS (**1 passed, 0 failed**, Cases 1–11 against `kine v0.14.5` + `kube-apiserver v1.34.3`)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `cargo run -p cupeler-esr --example job_lease --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
 - `cargo check --offline --locked --bin cupeler`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.07% lines** [34,049/36,980], **92.00% regions**)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.14% lines** [34,139/37,051], **92.05% regions**)
 - `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed)

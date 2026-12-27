@@ -2,7 +2,7 @@
 
 - **CIP:** 0001
 - **Title:** Reusable Crates for Idiomatic Verified Rust Kubernetes Controllers
-- **Status:** Phase 4 in progress — workspace extraction complete ([`cupeler-esr`](cip-0001-phase1-notes.md), [`cupeler-k8s-model`](cip-0001-phase2-notes.md), [`cupeler-kube-runtime`](cip-0001-phase3-notes.md), [`cupeler-kine-harness`](cip-0001-phase4-notes.md)); remaining: `minkgw/minkgw` prototype adoption, `0.1.0` crates.io publication, and packaged-crate smoke check — see [`docs/cip-0001-phase4-notes.md`](cip-0001-phase4-notes.md) (downstream guide: [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md))
+- **Status:** Phase 4 in progress — all in-repository work complete ([`cupeler-esr`](cip-0001-phase1-notes.md), [`cupeler-k8s-model`](cip-0001-phase2-notes.md), [`cupeler-kube-runtime`](cip-0001-phase3-notes.md), [`cupeler-kine-harness`](cip-0001-phase4-notes.md), packaged-crate CI smoke check, and checksum-pinned live apiserver parity CI job); remaining external steps: `minkgw/minkgw` prototype adoption and `0.1.0` crates.io publication — see [`docs/cip-0001-phase4-notes.md`](cip-0001-phase4-notes.md) (downstream guide: [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md))
 - **Created:** 2026-12-25
 - **Affected Components:** Workspace `Cargo.toml`, `cupeler-types`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, proposed new crates (`cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, optional `cupeler-kine-harness`)
 - **Schema / Deployment Impact:** None (`cupeler.org/v1alpha1` `Cupel` CRD, `deploy/` manifests, and CLI remain unchanged)
