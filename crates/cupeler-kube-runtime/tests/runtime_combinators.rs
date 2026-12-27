@@ -1069,7 +1069,7 @@ fn concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_l
 }
 
 #[test]
-fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
+fn mid_closure_leadership_loss_dominates_both_outcomes_and_skips_publish() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1129,7 +1129,7 @@ fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
             "expected LeadershipLost on Err after mid-closure revoke, got {res1:?}"
         );
 
-        // 2. Mid-closure revocation + Ok -> Ok preserved intact.
+        // 2. Mid-closure revocation + Ok -> BlockingReconcileError::LeadershipLost.
         let slot2 = ActiveEpochSlot::new();
         let epoch2 = slot2.activate_new();
         let ctx2 = ReconcileContext::new(
@@ -1141,15 +1141,18 @@ fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
         let state2 = Arc::clone(&ctx2.state);
         let res2 = run_blocking_with_context(&ctx2, state2, |_guard, ep| {
             ep.revoke();
-            Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+            Ok::<_, std::io::Error>(ReconcileOutcome::RequeueImmediate)
         })
         .await;
         assert!(
-            matches!(res2, Ok(ref report) if matches!(report.value, ReconcileOutcome::AwaitChange)),
-            "expected Ok to be preserved after mid-closure revoke, got {res2:?}"
+            matches!(
+                res2,
+                Err(cupeler_kube_runtime::BlockingReconcileError::LeadershipLost(_))
+            ),
+            "expected LeadershipLost on Ok after mid-closure revoke, got {res2:?}"
         );
 
-        // 3. Through run_leader_supervisor: mid-closure revoke + plain Err must NOT bump reconcile_errors_total.
+        // 3. Through run_leader_supervisor (blocking): mid-closure revoke + plain Err publishes nothing.
         let sup_metrics = Arc::new(RuntimeMetrics::with_prefix("sup_mid_ll"));
         let epoch_slot = ActiveEpochSlot::new();
         let (leader_tx, leader_rx) = watch::channel(false);
@@ -1169,7 +1172,7 @@ fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
             epoch_slot.clone(),
             stop_rx,
             dummy_client.clone(),
-            epoch_slot.guard_client(dummy_client),
+            epoch_slot.guard_client(dummy_client.clone()),
             Some("default".into()),
             1,
             Arc::new(tokio::sync::Mutex::new(())),
@@ -1203,12 +1206,103 @@ fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
         .await
         .expect("reconcile invoked");
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sup_metrics.reconciles_total.load(Ordering::Relaxed), 0);
         assert_eq!(
             sup_metrics.reconcile_errors_total.load(Ordering::Relaxed),
             0,
             "mid-closure LeadershipLost must not increment reconcile_errors_total"
         );
+        assert_eq!(
+            sup_metrics
+                .outcome_await_change_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            sup_metrics
+                .outcome_requeue_immediate_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            sup_metrics
+                .outcome_requeue_after_total
+                .load(Ordering::Relaxed),
+            0
+        );
         let _ = stop_tx.send(true);
         sup.await.unwrap();
+
+        // 4. Through run_leader_supervisor (direct async): revoke + Ok(RequeueImmediate) publishes no success or requeue.
+        let async_metrics = Arc::new(RuntimeMetrics::with_prefix("sup_mid_ll_async"));
+        let async_slot = ActiveEpochSlot::new();
+        let (a_leader_tx, a_leader_rx) = watch::channel(false);
+        let (_a_health_tx, a_health_rx) = watch::channel(true);
+        let (a_stop_tx, a_stop_rx) = watch::channel(false);
+        let a_entered = Arc::new(AtomicUsize::new(0));
+        let a_entered_c = Arc::clone(&a_entered);
+        let async_sup = tokio::spawn(run_leader_supervisor::<ConfigMap, _, _, _, std::io::Error>(
+            a_leader_rx,
+            a_health_rx,
+            async_slot.clone(),
+            a_stop_rx,
+            dummy_client.clone(),
+            async_slot.guard_client(dummy_client),
+            Some("default".into()),
+            1,
+            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(
+                move |_obj, ctx: ReconcileContext<Arc<tokio::sync::Mutex<()>>>| {
+                    let entered = Arc::clone(&a_entered_c);
+                    async move {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        ctx.epoch.revoke();
+                        Ok(ReconcileOutcome::RequeueImmediate)
+                    }
+                },
+            ),
+            Arc::clone(&async_metrics),
+            1,
+        ));
+
+        let _ = a_leader_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a_entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("async reconcile invoked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            a_entered.load(Ordering::SeqCst),
+            1,
+            "stale Ok(RequeueImmediate) must not requeue"
+        );
+        assert_eq!(async_metrics.reconciles_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            async_metrics.reconcile_errors_total.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            async_metrics
+                .outcome_requeue_immediate_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            async_metrics
+                .outcome_await_change_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            async_metrics
+                .last_reconcile_duration_ms
+                .load(Ordering::Relaxed),
+            0
+        );
+        let _ = a_stop_tx.send(true);
+        async_sup.await.unwrap();
     });
 }

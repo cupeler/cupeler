@@ -61,6 +61,10 @@
 - **`PRRT_kwDOWTgljc7JSbEF` (Claude P3):** moved `wait_for_readyz`'s internal Tokio runtime onto a dedicated `std::thread::spawn` communicating via `std::sync::mpsc` so `LocalApiserver::start` does not panic when called inside an active Tokio runtime; added `wait_for_readyz_works_inside_active_tokio_runtime`.
 - **`PRRT_kwDOWTgljc7JSbEG` (Claude P3):** wrote `tls.key`, `sa.key`, and `kubeconfig` with mode `0o600` on Unix via `write_secret_file` and asserted permissions in unit tests.
 
+## Review Fixes (Round 2)
+
+- **`PRRT_kwDOWTgljc7JS8ly` (Astra blocking):** made epoch invalidation dominate both `Ok` and `Err` outcomes. `run_blocking_inner` now checks `!epoch_for_blocking.is_active()` unconditionally after `f(...)` and returns `BlockingReconcileError::LeadershipLost`, and `run_controller_epoch` checks `!rctx.epoch.is_active()` before matching `Ok(outcome)` so neither blocking nor async reconcilers record `reconcile_success` or publish `Action::from(outcome)` after leadership loss. Renamed `mid_closure_leadership_loss_converts_err_only_and_skips_error_metric` to `mid_closure_leadership_loss_dominates_both_outcomes_and_skips_publish` and expanded it to verify `LeadershipLost` for both `Err` and `Ok`, zero published metrics on blocking `Err`, and zero published metrics/requeue on direct async `Ok(RequeueImmediate)`.
+
 ## Verification Results
 
 - `cargo fmt --all -- --check`: PASS
@@ -73,5 +77,5 @@
 - `cargo run -p cupeler-esr --example job_lease --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
 - `cargo check --offline --locked --bin cupeler`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.13% lines** [34,049/36,957], **92.03% regions**)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.10% lines** [34,043/36,964], **92.02% regions**)
 - `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed)

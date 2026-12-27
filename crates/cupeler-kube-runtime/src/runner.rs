@@ -279,13 +279,11 @@ where
             return Err(BlockingReconcileError::LeadershipLost(LeadershipLostError));
         }
         let mut guard = guard;
-        match f(&mut guard, &epoch_for_blocking) {
-            Ok(val) => Ok(val),
-            Err(_) if !epoch_for_blocking.is_active() => {
-                Err(BlockingReconcileError::LeadershipLost(LeadershipLostError))
-            }
-            Err(err) => Err(BlockingReconcileError::Reconcile(err)),
+        let result = f(&mut guard, &epoch_for_blocking);
+        if !epoch_for_blocking.is_active() {
+            return Err(BlockingReconcileError::LeadershipLost(LeadershipLostError));
         }
+        result.map_err(BlockingReconcileError::Reconcile)
     })
     .await;
     let exec_duration = exec_started.elapsed();
@@ -317,8 +315,9 @@ where
 }
 
 /// Runs a legacy synchronous reconciler under `tokio::task::spawn_blocking`,
-/// checking `epoch` before acquiring the mutex, after acquiring it, and again
-/// inside the blocking task, while recording `last_lock_wait_ms` on `metrics`.
+/// checking `epoch` before acquiring the mutex, after acquiring it, and both
+/// before and after invoking the closure inside the blocking task, while
+/// recording `last_lock_wait_ms` on `metrics`.
 pub async fn run_blocking_with_epoch<T, R, E, F>(
     state: Arc<Mutex<T>>,
     epoch: &LeadershipEpoch,
@@ -523,12 +522,21 @@ async fn run_controller_epoch<K, C, F, ReconcileFut, E>(
                 let lock_wait_ms = rctx
                     .take_lock_wait()
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                if !rctx.epoch.is_active() {
+                    tracing::debug!(
+                        namespace = %ns,
+                        name = %name,
+                        lock_wait_ms,
+                        "aborting reconcile after leadership loss"
+                    );
+                    return Ok(Action::await_change());
+                }
                 match res {
                     Ok(outcome) => {
                         rctx.metrics.record_reconcile_success(outcome, elapsed);
                         Ok(Action::from(outcome))
                     }
-                    Err(err) if is_leadership_lost_err(&err) || !rctx.epoch.is_active() => {
+                    Err(err) if is_leadership_lost_err(&err) => {
                         tracing::debug!(
                             namespace = %ns,
                             name = %name,
