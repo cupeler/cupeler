@@ -151,6 +151,15 @@ pub fn explore_model_with_context<M: EsrModel>(
                 existing_id
             } else {
                 if graph.nodes.len() >= cfg.max_states {
+                    if let Some(detail) = next_safety {
+                        safety_violations.push((
+                            SafetyOrigin::Incoming {
+                                from: u,
+                                label: step_label,
+                            },
+                            detail,
+                        ));
+                    }
                     return finalize_early_inconclusive(
                         &graph,
                         InconclusiveReason::MaxStatesExceeded {
@@ -466,14 +475,14 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
             let out_safety = out.safety_invariant;
 
             let to_id = if let Some(&existing_id) = visited.get(&out.key) {
-                debug_assert!(
+                assert!(
                     out.observable == observables[existing_id],
                     "ReplayWorld key merge violation at node {existing_id}: observables differ \
                      (new={:?}, representative={:?})",
                     out.observable,
                     observables[existing_id]
                 );
-                debug_assert!(
+                assert!(
                     out.resting_invariant.is_some() == resting_invariants[existing_id].is_some(),
                     "ReplayWorld key merge violation at node {existing_id}: resting invariant \
                      differs (new={:?}, representative={:?})",
@@ -495,6 +504,15 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
                 existing_id
             } else {
                 if graph.nodes.len() >= max_states {
+                    if let Some(detail) = out_safety {
+                        safety_violations.push((
+                            SafetyOrigin::Incoming {
+                                from: from_id,
+                                label: step_label,
+                            },
+                            detail,
+                        ));
+                    }
                     return finalize_early_inconclusive(
                         &graph,
                         InconclusiveReason::MaxStatesExceeded { max_states },

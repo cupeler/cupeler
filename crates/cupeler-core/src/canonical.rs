@@ -8,85 +8,6 @@ use serde_json::{Map, Value};
 use crate::ownership::{ParsedIgnorePathRule, parse_ignore_rules, remove_ignored_path};
 use crate::snapshot::StoredObject;
 
-const METADATA_VOLATILE_KEYS: &[&str] = &["resourceVersion", "managedFields", "selfLink"];
-const CHILD_METADATA_VOLATILE_KEYS: &[&str] = &["uid", "creationTimestamp", "generation"];
-const DEFAULT_STATUS_TIMESTAMP_KEYS: &[&str] = &[
-    "lastTransitionTime",
-    "lastUpdateTime",
-    "lastHeartbeatTime",
-    "lastProbeTime",
-];
-
-fn canonicalize_inner(
-    v: &Value,
-    strip_child_identity: bool,
-    depth: usize,
-    in_top_metadata: bool,
-    in_status: bool,
-    in_conditions: bool,
-    extra_status_keys: &[String],
-) -> Value {
-    match v {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, val) in map {
-                if in_top_metadata && METADATA_VOLATILE_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                if strip_child_identity
-                    && in_top_metadata
-                    && CHILD_METADATA_VOLATILE_KEYS.contains(&k.as_str())
-                {
-                    continue;
-                }
-                if in_status
-                    && ((in_conditions && DEFAULT_STATUS_TIMESTAMP_KEYS.contains(&k.as_str()))
-                        || extra_status_keys.iter().any(|ek| ek == k))
-                {
-                    continue;
-                }
-
-                let child_in_top_meta = depth == 0 && k == "metadata";
-                let child_in_status = in_status || (depth == 0 && k == "status");
-                let child_in_conditions = in_conditions || (child_in_status && k == "conditions");
-                let canon = canonicalize_inner(
-                    val,
-                    strip_child_identity,
-                    depth + 1,
-                    child_in_top_meta,
-                    child_in_status,
-                    child_in_conditions,
-                    extra_status_keys,
-                );
-                if depth == 0 && k == "status" {
-                    let empty_obj = canon.as_object().is_some_and(Map::is_empty);
-                    if empty_obj || canon.is_null() {
-                        continue;
-                    }
-                }
-                out.insert(k.clone(), canon);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|elem| {
-                    canonicalize_inner(
-                        elem,
-                        strip_child_identity,
-                        depth + 1,
-                        false,
-                        in_status,
-                        in_conditions,
-                        extra_status_keys,
-                    )
-                })
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
 /// Strips volatile Kubernetes metadata (`metadata.resourceVersion`,
 /// `metadata.managedFields`, `metadata.selfLink`, condition timestamps inside
 /// `status.conditions`, and empty root `status`).
@@ -95,13 +16,17 @@ fn canonicalize_inner(
 /// `managedFields`) are preserved untouched.
 #[must_use]
 pub fn canonicalize_value(v: &Value, is_provisioned_child: bool) -> Value {
-    canonicalize_inner(v, is_provisioned_child, 0, false, false, false, &[])
+    let opts = cupeler_k8s_model::CanonicalizeOptions {
+        strip_generated_identity: is_provisioned_child,
+        ..cupeler_k8s_model::CanonicalizeOptions::default()
+    };
+    cupeler_k8s_model::canonicalize_value(v, &opts)
 }
 
 /// Canonicalizes an extracted `.status` subtree (or `.status.parents[*]` element).
 #[must_use]
 pub fn canonicalize_status(status: &Value, extra_volatile_keys: &[String]) -> Value {
-    canonicalize_status_in_conditions(status, false, extra_volatile_keys)
+    cupeler_k8s_model::canonicalize_status(status, extra_volatile_keys)
 }
 
 /// Canonicalizes an extracted `.status` subtree or slice element, setting
@@ -113,15 +38,7 @@ pub fn canonicalize_status_in_conditions(
     in_conditions: bool,
     extra_volatile_keys: &[String],
 ) -> Value {
-    canonicalize_inner(
-        status,
-        false,
-        1,
-        false,
-        true,
-        in_conditions,
-        extra_volatile_keys,
-    )
+    cupeler_k8s_model::canonicalize_status_in_conditions(status, in_conditions, extra_volatile_keys)
 }
 
 fn remove_path(v: &mut Value, path: &[&str]) {
