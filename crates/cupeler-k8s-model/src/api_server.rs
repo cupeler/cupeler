@@ -1644,6 +1644,7 @@ impl InMemoryApiServer {
         meta.remove("deletionTimestamp");
         meta.entry("creationTimestamp")
             .or_insert_with(|| Value::String(clock.now_rfc3339()));
+        normalize_object_meta(meta);
 
         apply_builtin_port_protocol_defaults(&reg.gvr, &mut obj);
 
@@ -2150,13 +2151,7 @@ impl InMemoryApiServer {
             return status_response(500, "InternalError", &msg);
         }
 
-        let new_fields = match extract_fields_v1(
-            &self.registry,
-            &reg.gvr,
-            &scoped_patch,
-            after.as_object(),
-            "",
-        ) {
+        let new_fields = match extract_fields_v1(&self.registry, &reg.gvr, &scoped_patch, "") {
             Ok(f) => f,
             Err(err) => {
                 let msg = err.0.clone();
@@ -2252,6 +2247,7 @@ impl InMemoryApiServer {
             meta.remove("deletionTimestamp");
             meta.entry("creationTimestamp")
                 .or_insert_with(|| Value::String(clock.now_rfc3339()));
+            normalize_object_meta(meta);
 
             let changed = diff_json_pointers(&Value::Null, &after);
             self.objects.insert(key.clone(), after.clone());
@@ -2865,13 +2861,29 @@ fn preserve_immutable_metadata(before: &Value, after: &mut Value, key: &ObjectKe
         // Clients may never set metadata.deletionTimestamp directly.
         meta.remove("deletionTimestamp");
     }
-    if matches!(meta.get("finalizers"), Some(Value::Null))
-        || meta
-            .get("finalizers")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    {
-        meta.remove("finalizers");
+    normalize_object_meta(meta);
+}
+
+fn normalize_object_meta(meta: &mut Map<String, Value>) {
+    for map_key in ["labels", "annotations"] {
+        if matches!(meta.get(map_key), Some(Value::Null))
+            || meta
+                .get(map_key)
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+        {
+            meta.remove(map_key);
+        }
+    }
+    for list_key in ["finalizers", "ownerReferences"] {
+        if matches!(meta.get(list_key), Some(Value::Null))
+            || meta
+                .get(list_key)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            meta.remove(list_key);
+        }
     }
 }
 
@@ -4053,7 +4065,6 @@ fn extract_fields_v1(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
     obj: &Map<String, Value>,
-    live_obj: Option<&Map<String, Value>>,
     norm_ptr: &str,
 ) -> Result<Map<String, Value>, Inconclusive> {
     let mut out = Map::new();
@@ -4065,8 +4076,7 @@ fn extract_fields_v1(
                 if m.is_empty() {
                     out.insert(fkey, Value::Object(Map::new()));
                 } else {
-                    let child_live = live_obj.and_then(|l| l.get(k)).and_then(Value::as_object);
-                    let child = extract_fields_v1(registry, gvr, m, child_live, &child_ptr)?;
+                    let child = extract_fields_v1(registry, gvr, m, &child_ptr)?;
                     if !child.is_empty() {
                         out.insert(fkey, Value::Object(child));
                     }
@@ -4078,16 +4088,12 @@ fn extract_fields_v1(
                         "unknown SSA list topology at {child_ptr} for {gvr}"
                     ))
                 })?;
-                let live_non_empty = live_obj
-                    .and_then(|l| l.get(k))
-                    .and_then(Value::as_array)
-                    .is_some_and(|la| !la.is_empty());
                 match topo {
                     ListTopology::Atomic => {
                         out.insert(fkey, Value::Object(Map::new()));
                     }
                     ListTopology::Set => {
-                        if arr.is_empty() && live_non_empty {
+                        if arr.is_empty() {
                             continue;
                         }
                         let mut set_map = Map::new();
@@ -4099,10 +4105,9 @@ fn extract_fields_v1(
                         out.insert(fkey, Value::Object(set_map));
                     }
                     ListTopology::MapByKeys(keys) => {
-                        if arr.is_empty() && live_non_empty {
+                        if arr.is_empty() {
                             continue;
                         }
-                        let live_arr = live_obj.and_then(|l| l.get(k)).and_then(Value::as_array);
                         let mut list_map = Map::new();
                         for elem in arr {
                             let em = elem.as_object().ok_or_else(|| {
@@ -4111,14 +4116,7 @@ fn extract_fields_v1(
                                 ))
                             })?;
                             let kkey = format_map_key(em, keys);
-                            let live_elem = live_arr.and_then(|la| {
-                                la.iter().find_map(|le| {
-                                    le.as_object()
-                                        .filter(|lm| element_matches_map_key(lm, keys, &kkey))
-                                })
-                            });
-                            let inner =
-                                extract_fields_v1(registry, gvr, em, live_elem, &child_ptr)?;
+                            let inner = extract_fields_v1(registry, gvr, em, &child_ptr)?;
                             list_map.insert(kkey, Value::Object(inner));
                         }
                         out.insert(fkey, Value::Object(list_map));
@@ -4174,6 +4172,12 @@ fn collect_ssa_conflicts(
                             conflicts.push(format!("{other_manager} owns {child_ptr}"));
                             takeovers.push(format!("/{fkey}"));
                         }
+                    } else if other_sub.is_empty()
+                        && !pm.is_empty()
+                        && live_child.as_object().is_some_and(Map::is_empty)
+                    {
+                        conflicts.push(format!("{other_manager} owns {child_ptr}"));
+                        takeovers.push(format!("/{fkey}"));
                     } else {
                         let mut child_takeovers = Vec::new();
                         collect_ssa_conflicts(
@@ -4191,6 +4195,9 @@ fn collect_ssa_conflicts(
                             takeovers.push(format!("/{fkey}{t}"));
                         }
                     }
+                } else if other_sub.is_empty() && !pm.is_empty() {
+                    conflicts.push(format!("{other_manager} owns {child_ptr}"));
+                    takeovers.push(format!("/{fkey}"));
                 }
             }
             Value::Array(arr) => {
@@ -4796,6 +4803,10 @@ impl From<Inconclusive> for PruneError {
     }
 }
 
+fn is_top_level_object_meta(ptr: &str) -> bool {
+    ptr == "/metadata" || ptr.starts_with("/metadata/")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prune_ssa_omitted(
     registry: &ResourceRegistry,
@@ -4843,7 +4854,7 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_obj.is_empty() {
-                            if registry.is_crd(gvr) {
+                            if registry.is_crd(gvr) && !is_top_level_object_meta(&child_ptr) {
                                 return Err(PruneError::Invalid(format!(
                                     "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
                                 )));
@@ -4864,7 +4875,7 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_arr.is_empty() {
-                            if registry.is_crd(gvr) {
+                            if registry.is_crd(gvr) && !is_top_level_object_meta(&child_ptr) {
                                 return Err(PruneError::Invalid(format!(
                                     "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
                                 )));
@@ -4917,10 +4928,15 @@ fn prune_ssa_omitted(
                     &child_fields_path,
                     removed_paths,
                 )?;
-                if was_non_empty && live_obj.is_empty() && ns.is_empty() && registry.is_crd(gvr) {
-                    return Err(PruneError::Invalid(format!(
-                        "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
-                    )));
+                if was_non_empty && live_obj.is_empty() && ns.is_empty() {
+                    if registry.is_crd(gvr) && !is_top_level_object_meta(&child_ptr) {
+                        return Err(PruneError::Invalid(format!(
+                            "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
+                        )));
+                    }
+                    if is_top_level_object_meta(&child_ptr) {
+                        live.remove(field_name);
+                    }
                 }
             } else if let Some(live_arr) = live_val.as_array_mut() {
                 prune_ssa_array(

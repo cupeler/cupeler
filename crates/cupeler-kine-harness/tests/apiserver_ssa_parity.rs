@@ -30,6 +30,8 @@ struct ParityItemSpec {
     replicas: i32,
     #[serde(default)]
     entries: Vec<ParityEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
@@ -80,6 +82,7 @@ fn parity_registry() -> ResourceRegistry {
         "/spec/entries".into(),
         ListTopology::MapByKeys(vec!["name".into()]),
     );
+    lists.insert("/spec/tags".into(), ListTopology::Set);
     lists.insert(
         "/status/conditions".into(),
         ListTopology::MapByKeys(vec!["type".into()]),
@@ -101,6 +104,7 @@ fn parity_registry() -> ResourceRegistry {
         "/spec/entries".into(),
         ListTopology::MapByKeys(vec!["name".into()]),
     );
+    k8s_group_lists.insert("/spec/tags".into(), ListTopology::Set);
     reg.register_crd(
         k8s_group_parity_gvr(),
         "K8sGroupParityItem",
@@ -154,6 +158,11 @@ fn crd_json(group: &str, kind: &str, list_kind: &str, plural: &str, singular: &s
                                                 "k": {"type": "string"}
                                             }
                                         }
+                                    },
+                                    "tags": {
+                                        "type": "array",
+                                        "x-kubernetes-list-type": "set",
+                                        "items": {"type": "string"}
                                     }
                                 }
                             },
@@ -217,6 +226,19 @@ fn k8s_group_parity_crd_json() -> Value {
         "k8sgroupparityitems",
         "k8sgroupparityitem",
     )
+}
+
+fn find_apply_fields_v1<'a>(obj: &'a kube::api::DynamicObject, manager: &str) -> Option<&'a Value> {
+    obj.metadata
+        .managed_fields
+        .as_ref()?
+        .iter()
+        .find(|entry| {
+            entry.manager.as_deref() == Some(manager) && entry.operation.as_deref() == Some("Apply")
+        })?
+        .fields_v1
+        .as_ref()
+        .map(|f| &f.0)
 }
 
 async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
@@ -957,6 +979,375 @@ async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
     assert!(
         matches!(p8_err, kube::Error::Api(ref s) if s.code == 422),
         "expected 422 on p8-co-obj, got {p8_err:?}"
+    );
+
+    // 12. Empty associative lists (MapByKeys and Set) starting empty alongside sibling
+    //     `replicas: 1` must not acquire ownership, so a later manager omitting `spec`
+    //     cleans up cleanly with 200 OK leaving `spec: {replicas: 1}`.
+    let p9_b = dyn_api
+        .patch(
+            "p9-empty-start-map",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p9-empty-start-map"},
+                "spec": {"replicas": 1, "entries": []}
+            })),
+        )
+        .await
+        .expect("mgr-b create p9-empty-start-map");
+    let p9_b_fields = find_apply_fields_v1(&p9_b, "mgr-b").expect("mgr-b fieldsV1 on p9");
+    assert_eq!(p9_b_fields.pointer("/f:spec/f:replicas"), Some(&json!({})));
+    assert_eq!(p9_b_fields.pointer("/f:spec/f:entries"), None);
+    dyn_api
+        .patch(
+            "p9-empty-start-map",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p9-empty-start-map"},
+                "spec": {"entries": [{"name": "x", "v": 1}]}
+            })),
+        )
+        .await
+        .expect("mgr-a add entry on p9-empty-start-map");
+    let p9_after = dyn_api
+        .patch(
+            "p9-empty-start-map",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p9-empty-start-map"}
+            })),
+        )
+        .await
+        .expect("mgr-a drop spec on p9-empty-start-map must return 200");
+    assert_eq!(p9_after.data.get("spec"), Some(&json!({"replicas": 1})));
+
+    let p10_b = dyn_api
+        .patch(
+            "p10-empty-start-set",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10-empty-start-set"},
+                "spec": {"replicas": 1, "tags": []}
+            })),
+        )
+        .await
+        .expect("mgr-b create p10-empty-start-set");
+    let p10_b_fields = find_apply_fields_v1(&p10_b, "mgr-b").expect("mgr-b fieldsV1 on p10");
+    assert_eq!(p10_b_fields.pointer("/f:spec/f:replicas"), Some(&json!({})));
+    assert_eq!(p10_b_fields.pointer("/f:spec/f:tags"), None);
+    dyn_api
+        .patch(
+            "p10-empty-start-set",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10-empty-start-set"},
+                "spec": {"tags": ["alpha"]}
+            })),
+        )
+        .await
+        .expect("mgr-a add tag on p10-empty-start-set");
+    let p10_after = dyn_api
+        .patch(
+            "p10-empty-start-set",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10-empty-start-set"}
+            })),
+        )
+        .await
+        .expect("mgr-a drop spec on p10-empty-start-set must return 200");
+    assert_eq!(p10_after.data.get("spec"), Some(&json!({"replicas": 1})));
+
+    // 13. CRD top-level ObjectMeta empty-map cleanup (labels and annotations) succeeds
+    //     with 200, removes the emptied map, and retains explicit empty ownership,
+    //     contrasting with Case 11's `spec: {}` 422 controls.
+    dyn_api
+        .patch(
+            "p11-meta-labels-sole",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p11-meta-labels-sole", "labels": {"app": "one"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a create p11-meta-labels-sole");
+    let p11_after = dyn_api
+        .patch(
+            "p11-meta-labels-sole",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p11-meta-labels-sole", "labels": {}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a clear labels on p11-meta-labels-sole must return 200");
+    assert!(p11_after.metadata.labels.is_none());
+    assert_eq!(p11_after.data.get("spec"), Some(&json!({"replicas": 1})));
+    let p11_fields = find_apply_fields_v1(&p11_after, "mgr-a").expect("mgr-a fieldsV1 on p11");
+    assert_eq!(p11_fields.pointer("/f:metadata/f:labels"), Some(&json!({})));
+    assert_eq!(p11_fields.pointer("/f:metadata/f:labels/f:app"), None);
+
+    dyn_api
+        .patch(
+            "p12-meta-ann-sole",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p12-meta-ann-sole", "annotations": {"note": "one"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a create p12-meta-ann-sole");
+    let p12_after = dyn_api
+        .patch(
+            "p12-meta-ann-sole",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p12-meta-ann-sole", "annotations": {}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a clear annotations on p12-meta-ann-sole must return 200");
+    assert!(p12_after.metadata.annotations.is_none());
+    assert_eq!(p12_after.data.get("spec"), Some(&json!({"replicas": 1})));
+    let p12_fields = find_apply_fields_v1(&p12_after, "mgr-a").expect("mgr-a fieldsV1 on p12");
+    assert_eq!(
+        p12_fields.pointer("/f:metadata/f:annotations"),
+        Some(&json!({}))
+    );
+    assert_eq!(p12_fields.pointer("/f:metadata/f:annotations/f:note"), None);
+
+    dyn_api
+        .patch(
+            "p13-meta-labels-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p13-meta-labels-co", "labels": {"app": "one"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a create p13-meta-labels-co");
+    let p13_b = dyn_api
+        .patch(
+            "p13-meta-labels-co",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p13-meta-labels-co", "labels": {}}
+            })),
+        )
+        .await
+        .expect("mgr-b co-own empty labels on p13-meta-labels-co");
+    assert_eq!(
+        p13_b
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("app"))
+            .map(String::as_str),
+        Some("one")
+    );
+    let p13_b_fields = find_apply_fields_v1(&p13_b, "mgr-b").expect("mgr-b fieldsV1 on p13");
+    assert_eq!(
+        p13_b_fields.pointer("/f:metadata/f:labels"),
+        Some(&json!({}))
+    );
+    let p13_after = dyn_api
+        .patch(
+            "p13-meta-labels-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p13-meta-labels-co"},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a omit labels on p13-meta-labels-co must return 200");
+    assert!(p13_after.metadata.labels.is_none());
+    assert_eq!(p13_after.data.get("spec"), Some(&json!({"replicas": 1})));
+    let p13_after_b = find_apply_fields_v1(&p13_after, "mgr-b").expect("mgr-b fieldsV1 after p13");
+    assert_eq!(
+        p13_after_b.pointer("/f:metadata/f:labels"),
+        Some(&json!({}))
+    );
+    let p13_conflict = dyn_api
+        .patch(
+            "p13-meta-labels-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p13-meta-labels-co", "labels": {"app": "two"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect_err("non-force populating mgr-b's empty labels must conflict with 409");
+    assert!(
+        matches!(p13_conflict, kube::Error::Api(ref s) if s.code == 409),
+        "expected 409 on p13-meta-labels-co, got {p13_conflict:?}"
+    );
+    let p13_forced = dyn_api
+        .patch(
+            "p13-meta-labels-co",
+            &mgr_a_force,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p13-meta-labels-co", "labels": {"app": "two"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("force populating labels takes over from mgr-b");
+    assert_eq!(
+        p13_forced
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("app"))
+            .map(String::as_str),
+        Some("two")
+    );
+    assert!(
+        find_apply_fields_v1(&p13_forced, "mgr-b")
+            .and_then(|f| f.pointer("/f:metadata/f:labels"))
+            .is_none(),
+        "mgr-b must lose /f:metadata/f:labels after force takeover"
+    );
+
+    dyn_api
+        .patch(
+            "p14-meta-ann-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p14-meta-ann-co", "annotations": {"note": "one"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a create p14-meta-ann-co");
+    let p14_b = dyn_api
+        .patch(
+            "p14-meta-ann-co",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p14-meta-ann-co", "annotations": {}}
+            })),
+        )
+        .await
+        .expect("mgr-b co-own empty annotations on p14-meta-ann-co");
+    assert_eq!(
+        p14_b
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get("note"))
+            .map(String::as_str),
+        Some("one")
+    );
+    let p14_b_fields = find_apply_fields_v1(&p14_b, "mgr-b").expect("mgr-b fieldsV1 on p14");
+    assert_eq!(
+        p14_b_fields.pointer("/f:metadata/f:annotations"),
+        Some(&json!({}))
+    );
+    let p14_after = dyn_api
+        .patch(
+            "p14-meta-ann-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p14-meta-ann-co"},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a omit annotations on p14-meta-ann-co must return 200");
+    assert!(p14_after.metadata.annotations.is_none());
+    assert_eq!(p14_after.data.get("spec"), Some(&json!({"replicas": 1})));
+    let p14_after_b = find_apply_fields_v1(&p14_after, "mgr-b").expect("mgr-b fieldsV1 after p14");
+    assert_eq!(
+        p14_after_b.pointer("/f:metadata/f:annotations"),
+        Some(&json!({}))
+    );
+    let p14_conflict = dyn_api
+        .patch(
+            "p14-meta-ann-co",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p14-meta-ann-co", "annotations": {"note": "two"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect_err("non-force populating mgr-b's empty annotations must conflict with 409");
+    assert!(
+        matches!(p14_conflict, kube::Error::Api(ref s) if s.code == 409),
+        "expected 409 on p14-meta-ann-co, got {p14_conflict:?}"
+    );
+    let p14_forced = dyn_api
+        .patch(
+            "p14-meta-ann-co",
+            &mgr_a_force,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p14-meta-ann-co", "annotations": {"note": "two"}},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("force populating annotations takes over from mgr-b");
+    assert_eq!(
+        p14_forced
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get("note"))
+            .map(String::as_str),
+        Some("two")
+    );
+    assert!(
+        find_apply_fields_v1(&p14_forced, "mgr-b")
+            .and_then(|f| f.pointer("/f:metadata/f:annotations"))
+            .is_none(),
+        "mgr-b must lose /f:metadata/f:annotations after force takeover"
     );
 }
 

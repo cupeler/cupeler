@@ -95,14 +95,18 @@ are required.
   tracking (including `decodeLiveOrNew` starting-manager handling, per-element
   `MapByKeys`/`Set` update diffs, `MapByKeys` item retention requiring merge key
   field ownership or `.` matching `structured-merge-diff v6.3.0`, returning
-  `422 Invalid` on CRDs (`ResourceRegistration::is_crd`, including CRDs inside
-  `*.k8s.io` groups) when omitting a co-owned field would empty a previously
-  non-empty list or object (built-in types treat it as empty and remove the
-  field), recording empty-list vs. empty-object ownership at apply time (an
-  empty list applied against a non-empty live list records no entry, while an
-  explicit empty object records `{}`), matching `kube-apiserver v1.34.3` on
-  explicit `entries: []` (200 sole / 422 co-owned) and explicit `spec: {}`
-  (422 sole & co-owned when emptying a non-empty object), strict
+  `422 Invalid` on schema-governed CRD fields (`ResourceRegistration::is_crd`,
+  including CRDs inside `*.k8s.io` groups, excluding top-level `ObjectMeta`
+  `/metadata/*`, which normalizes emptied `labels`, `annotations`, `finalizers`,
+  and `ownerReferences` while preserving explicit `f:labels: {}` /
+  `f:annotations: {}` ownership) when omitting a co-owned field would empty a
+  previously non-empty list or object (built-in types treat it as empty and
+  remove the field), skipping empty `Set`/`MapByKeys` lists when computing Apply
+  ownership regardless of live length (keeping `Atomic` lists and the
+  `before-first-apply` Update path intact; explicit empty objects still record
+  `{}`), matching `kube-apiserver v1.34.3` on explicit `entries: []` (200 sole
+  / 422 co-owned) and explicit `spec: {}` (422 sole & co-owned when emptying a
+  non-empty object), strict
   `DeleteOptions.preconditions` typing (returns `400` in the model;
   `kube-apiserver` returns `500`, rejecting either way), custom-resource
   `/scale` RV-less updates, and whole-object `managed.is_empty()` checks for
