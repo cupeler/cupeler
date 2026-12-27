@@ -7,363 +7,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use cupeler_controller::leader::{LeaderConfig, default_lease_identity_from_env};
-use cupeler_controller::logging::{LogFilter, LogFormat, LogLevel};
+use cupeler_controller::logging::{LogFilter, LogFormat, LogLevel, cupeler_log_filter};
 use cupeler_controller::runtime::RuntimeConfig;
+use cupeler_kube_runtime::yaml::{StrictYamlValidator, YamlValidationError};
 use cupeler_sandbox::kube_backend::EgressCanaryConfig;
 use cupeler_types::Cupel;
 use kube::CustomResourceExt;
 use serde::Deserialize;
-use serde::de::{
-    DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
-    VariantAccess, Visitor,
-};
-
-enum PathSeg<'a> {
-    Key(&'a str),
-    Index(usize),
-}
-
-fn format_path(path: &[PathSeg<'_>]) -> String {
-    let mut out = String::new();
-    for seg in path {
-        match seg {
-            PathSeg::Key(k) => {
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                out.push_str(k);
-            }
-            PathSeg::Index(idx) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "[{idx}]");
-            }
-        }
-    }
-    out
-}
-
-/// Serde [`Deserializer`] wrapper over `&serde_json::Value` that records the
-/// dotted path of every field skipped via `deserialize_ignored_any`, as well as
-/// the path of the first deserialization error, tracking unknown fields and
-/// type errors with exact fidelity to `Cupel`'s `Deserialize` impls (including
-/// `ObjectMeta`, nested structs, enums, maps, and `FieldsV1`).
-struct TrackingDeserializer<'de, 'a> {
-    value: &'de serde_json::Value,
-    path: &'a mut Vec<PathSeg<'de>>,
-    ignored: &'a mut Vec<String>,
-    error_path: &'a mut Option<String>,
-}
-
-impl<'de> Deserializer<'de> for TrackingDeserializer<'de, '_> {
-    type Error = serde_json::Error;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_json::Value::Null => visitor.visit_unit(),
-            serde_json::Value::Bool(b) => visitor.visit_bool(*b),
-            serde_json::Value::Number(n) => {
-                if let Some(u) = n.as_u64() {
-                    visitor.visit_u64(u)
-                } else if let Some(i) = n.as_i64() {
-                    visitor.visit_i64(i)
-                } else if let Some(f) = n.as_f64() {
-                    visitor.visit_f64(f)
-                } else {
-                    Err(serde::de::Error::custom("unsupported JSON number"))
-                }
-            }
-            serde_json::Value::String(s) => visitor.visit_borrowed_str(s),
-            serde_json::Value::Array(items) => visitor.visit_seq(TrackingSeqAccess {
-                items,
-                idx: 0,
-                path: self.path,
-                ignored: self.ignored,
-                error_path: self.error_path,
-            }),
-            serde_json::Value::Object(map) => visitor.visit_map(TrackingMapAccess {
-                iter: map.iter(),
-                pending: None,
-                path: self.path,
-                ignored: self.ignored,
-                error_path: self.error_path,
-            }),
-        }
-    }
-
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        if self.value.is_null() {
-            visitor.visit_none()
-        } else {
-            visitor.visit_some(self)
-        }
-    }
-
-    fn deserialize_newtype_struct<V: Visitor<'de>>(
-        self,
-        _name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
-    }
-
-    fn deserialize_enum<V: Visitor<'de>>(
-        self,
-        name: &'static str,
-        variants: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_json::Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
-            serde_json::Value::Object(map) if map.len() == 1 => {
-                let (variant, value) = map.iter().next().expect("single-entry map");
-                visitor.visit_enum(TrackingEnumAccess {
-                    variant: variant.as_str(),
-                    value,
-                    path: self.path,
-                    ignored: self.ignored,
-                    error_path: self.error_path,
-                })
-            }
-            _ => self.value.deserialize_enum(name, variants, visitor),
-        }
-    }
-
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.ignored.push(format_path(self.path));
-        visitor.visit_unit()
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
-    }
-}
-
-fn with_tracked_seg<'de, R, E>(
-    path: &mut Vec<PathSeg<'de>>,
-    error_path: &mut Option<String>,
-    seg: PathSeg<'de>,
-    f: impl FnOnce(&mut Vec<PathSeg<'de>>, &mut Option<String>) -> Result<R, E>,
-) -> Result<R, E> {
-    path.push(seg);
-    let res = f(path, error_path);
-    if res.is_err() && error_path.is_none() {
-        *error_path = Some(format_path(path));
-    }
-    path.pop();
-    res
-}
-
-struct TrackingSeqAccess<'de, 'a> {
-    items: &'de [serde_json::Value],
-    idx: usize,
-    path: &'a mut Vec<PathSeg<'de>>,
-    ignored: &'a mut Vec<String>,
-    error_path: &'a mut Option<String>,
-}
-
-impl<'de> SeqAccess<'de> for TrackingSeqAccess<'de, '_> {
-    type Error = serde_json::Error;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Self::Error> {
-        let Some(item) = self.items.get(self.idx) else {
-            return Ok(None);
-        };
-        let idx = self.idx;
-        self.idx += 1;
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Index(idx),
-            |path, error_path| {
-                seed.deserialize(TrackingDeserializer {
-                    value: item,
-                    path,
-                    ignored: self.ignored,
-                    error_path,
-                })
-            },
-        )
-        .map(Some)
-    }
-}
-
-struct TrackingMapAccess<'de, 'a> {
-    iter: serde_json::map::Iter<'de>,
-    pending: Option<(&'de str, &'de serde_json::Value)>,
-    path: &'a mut Vec<PathSeg<'de>>,
-    ignored: &'a mut Vec<String>,
-    error_path: &'a mut Option<String>,
-}
-
-impl<'de> MapAccess<'de> for TrackingMapAccess<'de, '_> {
-    type Error = serde_json::Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Self::Error> {
-        let Some((k, v)) = self.iter.next() else {
-            return Ok(None);
-        };
-        self.pending = Some((k.as_str(), v));
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Key(k.as_str()),
-            |_, _| seed.deserialize(k.as_str().into_deserializer()),
-        )
-        .map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, Self::Error> {
-        let (k, v) = self
-            .pending
-            .take()
-            .ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Key(k),
-            |path, error_path| {
-                seed.deserialize(TrackingDeserializer {
-                    value: v,
-                    path,
-                    ignored: self.ignored,
-                    error_path,
-                })
-            },
-        )
-    }
-}
-
-struct TrackingEnumAccess<'de, 'a> {
-    variant: &'de str,
-    value: &'de serde_json::Value,
-    path: &'a mut Vec<PathSeg<'de>>,
-    ignored: &'a mut Vec<String>,
-    error_path: &'a mut Option<String>,
-}
-
-impl<'de, 'a> EnumAccess<'de> for TrackingEnumAccess<'de, 'a> {
-    type Error = serde_json::Error;
-    type Variant = TrackingVariantAccess<'de, 'a>;
-
-    fn variant_seed<V: DeserializeSeed<'de>>(
-        self,
-        seed: V,
-    ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let variant = seed.deserialize(self.variant.into_deserializer())?;
-        Ok((
-            variant,
-            TrackingVariantAccess {
-                variant: self.variant,
-                value: self.value,
-                path: self.path,
-                ignored: self.ignored,
-                error_path: self.error_path,
-            },
-        ))
-    }
-}
-
-struct TrackingVariantAccess<'de, 'a> {
-    variant: &'de str,
-    value: &'de serde_json::Value,
-    path: &'a mut Vec<PathSeg<'de>>,
-    ignored: &'a mut Vec<String>,
-    error_path: &'a mut Option<String>,
-}
-
-impl<'de> VariantAccess<'de> for TrackingVariantAccess<'de, '_> {
-    type Error = serde_json::Error;
-
-    fn unit_variant(self) -> Result<(), Self::Error> {
-        Deserialize::deserialize(self.value)
-    }
-
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
-        self,
-        seed: T,
-    ) -> Result<T::Value, Self::Error> {
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Key(self.variant),
-            |path, error_path| {
-                seed.deserialize(TrackingDeserializer {
-                    value: self.value,
-                    path,
-                    ignored: self.ignored,
-                    error_path,
-                })
-            },
-        )
-    }
-
-    fn tuple_variant<V: Visitor<'de>>(
-        self,
-        _len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Key(self.variant),
-            |path, error_path| {
-                TrackingDeserializer {
-                    value: self.value,
-                    path,
-                    ignored: self.ignored,
-                    error_path,
-                }
-                .deserialize_seq(visitor)
-            },
-        )
-    }
-
-    fn struct_variant<V: Visitor<'de>>(
-        self,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        with_tracked_seg(
-            self.path,
-            self.error_path,
-            PathSeg::Key(self.variant),
-            |path, error_path| {
-                TrackingDeserializer {
-                    value: self.value,
-                    path,
-                    ignored: self.ignored,
-                    error_path,
-                }
-                .deserialize_map(visitor)
-            },
-        )
-    }
-}
-
-fn deserialize_tracking_unknown_fields<'de, T: Deserialize<'de>>(
-    value: &'de serde_json::Value,
-) -> (Result<T, serde_json::Error>, Vec<String>, Option<String>) {
-    let mut path = Vec::new();
-    let mut ignored = Vec::new();
-    let mut error_path = None;
-    let result = T::deserialize(TrackingDeserializer {
-        value,
-        path: &mut path,
-        ignored: &mut ignored,
-        error_path: &mut error_path,
-    });
-    (result, ignored, error_path)
-}
 
 /// Parsed arguments for `cupeler run`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -557,7 +207,7 @@ where
     let mut concurrency: u16 = 1;
     let mut log_format: LogFormat = LogFormat::Json;
     let mut log_filter: LogFilter = non_empty_env("RUST_LOG")
-        .map(|s| LogFilter::from_rust_log(&s))
+        .map(|s| cupeler_log_filter(&s))
         .unwrap_or_default();
     let mut egress_canary_host: Option<String> = None;
     let mut egress_canary_port: Option<u16> = None;
@@ -763,35 +413,15 @@ where
 }
 
 fn validate_cupel_document(raw: serde_yaml_ng::Value) -> Result<Cupel, CliError> {
-    let map = raw
-        .as_mapping()
-        .ok_or_else(|| CliError::Validation("Cupel manifest must be a YAML mapping".into()))?;
-    for key in map.keys() {
-        if key.as_str().is_none() {
-            return Err(CliError::Validation("non-string top-level key".into()));
-        }
-    }
-    if raw.get("apiVersion").and_then(|v| v.as_str()) != Some("cupeler.org/v1alpha1") {
-        return Err(CliError::Validation(
-            "apiVersion must be `cupeler.org/v1alpha1`".into(),
-        ));
-    }
-    if raw.get("kind").and_then(|v| v.as_str()) != Some("Cupel") {
-        return Err(CliError::Validation("kind must be `Cupel`".into()));
-    }
-    let raw_json: serde_json::Value =
-        serde_yaml_ng::from_value(raw).map_err(|e| CliError::Validation(e.to_string()))?;
-    let (parsed, ignored, error_path) = deserialize_tracking_unknown_fields::<Cupel>(&raw_json);
-    if let Some(unknown) = ignored
-        .into_iter()
-        .find(|path| !matches!(path.as_str(), "apiVersion" | "kind"))
-    {
-        return Err(CliError::Validation(format!("unknown field `{unknown}`")));
-    }
-    let cupel = parsed.map_err(|e| match error_path.filter(|p| !p.is_empty()) {
-        Some(path) => CliError::Validation(format!("{path}: {e}")),
-        None => CliError::Validation(e.to_string()),
-    })?;
+    let validator = StrictYamlValidator::for_gvk("cupeler.org/v1alpha1", "Cupel");
+    let cupel: Cupel = validator
+        .validate_yaml_value(raw)
+        .map_err(|err| match err {
+            YamlValidationError::NotAMapping => {
+                CliError::Validation("Cupel manifest must be a YAML mapping".into())
+            }
+            other => CliError::Validation(other.to_string()),
+        })?;
     cupel
         .validate()
         .map_err(|errs| CliError::Validation(errs.join("; ")))?;
@@ -1173,6 +803,7 @@ status:
 
     #[test]
     fn tracking_deserializer_tracks_unknown_fields_across_scalars_and_enum_variants() {
+        use cupeler_kube_runtime::yaml::deserialize_tracking_unknown_fields;
         #[derive(Debug, Deserialize, PartialEq)]
         struct Inner {
             signed: i64,
@@ -1383,13 +1014,18 @@ status:
             args.lease_identity, args2.lease_identity,
             "two invocations with same POD_NAME must get distinct lease identities"
         );
+        assert_eq!(args.log_filter.default_level, LogLevel::Warn);
+        assert_eq!(args.log_filter.workspace_prefix.as_deref(), Some("cupeler"));
         assert_eq!(
-            args.log_filter,
-            LogFilter {
-                default_level: LogLevel::Warn,
-                cupeler_directives: vec![("cupeler".into(), LogLevel::Debug)],
-            }
+            args.log_filter.directives,
+            vec![("cupeler".into(), LogLevel::Debug)]
         );
+        assert_eq!(
+            args.log_filter
+                .level_for_target("cupeler_controller::runtime"),
+            LogLevel::Debug
+        );
+        assert_eq!(args.log_filter.level_for_target("kube"), LogLevel::Warn);
 
         // Explicit --log-level overrides RUST_LOG uniformly
         let cmd = parse_args_with_env(["run", "--log-level", "error"], |key| match key {

@@ -1,0 +1,35 @@
+[package]
+name = "cupeler-kube-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Reusable production HA runtime, client-side epoch write-gating, probes/metrics, structured logging, strict YAML validation, and ESR-safe controller combinators for kube-rs."
+
+[lints]
+workspace = true
+
+[dependencies]
+cupeler-k8s-model.workspace = true
+futures.workspace = true
+hostname.workspace = true
+http.workspace = true
+k8s-openapi.workspace = true
+kube = { workspace = true, features = ["runtime", "client"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "net", "io-util", "signal"] }
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+cupeler-esr.workspace = true
+cupeler-k8s-model = { workspace = true, features = ["paused-time"] }
+http-body-util.workspace = true
+schemars.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread"] }

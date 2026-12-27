@@ -3,34 +3,7 @@ use std::io::Write as _;
 use cupeler::cli::{CliError, Command, execute, parse_args};
 use cupeler_controller::logging::init_logging_with_filter;
 use cupeler_controller::runtime::run_controller;
-use futures::future;
-use futures::pin_mut;
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to install SIGTERM handler");
-                future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let term = future::pending::<()>();
-
-    pin_mut!(ctrl_c, term);
-    let _ = future::select(ctrl_c, term).await;
-    tracing::info!("shutdown signal received");
-}
+use cupeler_kube_runtime::runner::shutdown_signal;
 
 fn run_live_controller(args: cupeler::cli::RunArgs) -> i32 {
     let config = args.to_runtime_config();

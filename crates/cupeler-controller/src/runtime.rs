@@ -1,39 +1,41 @@
 //! Live `kube::runtime::Controller` loop wiring `KubeClusterPort`,
-//! `KubeSandboxBackend`, `LeaseElector`, and the HTTP probe/metrics server.
+//! `KubeSandboxBackend`, and [`cupeler_kube_runtime::ControllerRunner`].
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::ClusterSnapshot;
+use cupeler_kube_runtime::ReconcileOutcome as RuntimeOutcome;
+use cupeler_kube_runtime::runner::{
+    BlockingReconcileError, ControllerRunner, ControllerRunnerConfig, ReconcileContext,
+    RunnerError, run_blocking_with_epoch,
+};
 use cupeler_sandbox::backend::{
     ActiveSandboxInfo, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
     UnusableCleanupReport,
 };
 use cupeler_sandbox::kube_backend::{EgressCanaryConfig, KubeSandboxBackend, KubeSandboxConfig};
 use cupeler_types::{Cupel, CupelStatus, GvrSelector, ObjectKey, StatusStripRule, TargetRef};
-use futures::future::{self, Either};
-use futures::{StreamExt, pin_mut};
-use k8s_openapi::api::apps::v1::Deployment;
 use kube::ResourceExt;
-use kube::api::Api;
-use kube::runtime::controller::{Action, Controller};
-use kube::runtime::reflector::ObjectRef;
-use kube::runtime::watcher;
+use kube::runtime::controller::Action;
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, oneshot};
 
-use crate::http_server::{RuntimeMetrics, spawn_http_server};
+pub use cupeler_kube_runtime::epoch::{
+    ActiveEpochSlot, LeadershipEpoch, LeadershipLostError, epoch_guarded_kube_client,
+};
+
+use crate::http_server::{RuntimeMetrics, cupeler_metrics};
 use crate::kube_port::{KubeClusterPort, KubeClusterPortConfig};
-use crate::leader::{LeaderConfig, LeaseElector};
+use crate::leader::LeaderConfig;
 use crate::port::{
     ClusterPort, ObjectPreconditions, PortError, ScrubTargetGuard, TargetExpectedRevision,
     TargetWorkloadStatus,
@@ -72,7 +74,12 @@ impl Default for RuntimeConfig {
             namespace: None,
             controller_namespace: "cupeler-system".into(),
             leader_elect: true,
-            leader: LeaderConfig::default(),
+            leader: LeaderConfig {
+                lease_name: "cupeler-controller-leader".into(),
+                lease_namespace: "cupeler-system".into(),
+                identity: crate::leader::default_lease_identity(),
+                ..LeaderConfig::default()
+            },
             metrics_bind_addr: "0.0.0.0:8080".parse().expect("valid default socket addr"),
             concurrency: 1,
             egress_canary: None,
@@ -150,103 +157,22 @@ pub enum RuntimeError {
     Controller(String),
 }
 
+impl From<RunnerError> for RuntimeError {
+    fn from(err: RunnerError) -> Self {
+        match err {
+            RunnerError::Config(msg) => Self::Config(msg),
+            RunnerError::HttpBind(io) => Self::HttpBind(io),
+            RunnerError::Controller(msg) => Self::Controller(msg),
+        }
+    }
+}
+
 /// Pair of synchronous controller ports driven inside `spawn_blocking`.
 pub struct RuntimePorts<C, S> {
     /// Host cluster port.
     pub cluster: C,
     /// Shadow sandbox backend.
     pub sandboxes: S,
-}
-
-/// Revocable per-epoch leadership token shared across queued and in-flight
-/// reconciliations. Once revoked on leadership loss, all queued reconciles and
-/// subsequent port/sandbox calls fail closed immediately.
-#[derive(Clone, Debug)]
-pub(crate) struct LeadershipEpoch {
-    active: Arc<AtomicBool>,
-}
-
-impl LeadershipEpoch {
-    pub(crate) fn new() -> Self {
-        Self {
-            active: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn revoke(&self) {
-        self.active.store(false, Ordering::Release);
-    }
-}
-
-/// Error returned by the per-request HTTP dispatch guard when leadership has
-/// been revoked before a mutating Kubernetes request leaves the process.
-#[derive(Debug, Error)]
-#[error("leadership lost")]
-pub struct LeadershipLostError;
-
-/// Shared slot holding the currently active [`LeadershipEpoch`], cleared
-/// synchronously as soon as the leader elector loses or releases leadership.
-#[derive(Clone, Default, Debug)]
-pub(crate) struct ActiveEpochSlot {
-    current: Arc<std::sync::Mutex<Option<LeadershipEpoch>>>,
-}
-
-impl ActiveEpochSlot {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn set(&self, epoch: LeadershipEpoch) {
-        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(epoch);
-    }
-
-    pub(crate) fn revoke_and_clear(&self) {
-        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(epoch) = guard.take() {
-            epoch.revoke();
-        }
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(LeadershipEpoch::is_active)
-    }
-}
-
-/// Wraps a `kube::Client` so every non-read HTTP request checks `epoch_slot`
-/// immediately before leaving the process. On inactive epoch, returns
-/// `kube::Error::Service(Box<LeadershipLostError>)` without touching the
-/// underlying transport.
-pub(crate) fn epoch_guarded_kube_client(
-    client: kube::Client,
-    epoch_slot: ActiveEpochSlot,
-) -> kube::Client {
-    let default_ns = client.default_namespace().to_string();
-    let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
-        let client = client.clone();
-        let epoch_slot = epoch_slot.clone();
-        async move {
-            if !matches!(
-                *req.method(),
-                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
-            ) && !epoch_slot.is_active()
-            {
-                return Err(
-                    Box::new(LeadershipLostError) as Box<dyn std::error::Error + Send + Sync>
-                );
-            }
-            client
-                .send(req)
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
-        }
-    });
-    kube::Client::new(svc, default_ns)
 }
 
 /// Wrapper around [`ClusterPort`] that fails closed with
@@ -489,7 +415,7 @@ impl<C: ClusterPort> ClusterPort for EpochGuardedClusterPort<'_, C> {
         &self,
         ns: &str,
         target_ref: &TargetRef,
-    ) -> Result<Option<Arc<Deployment>>, PortError> {
+    ) -> Result<Option<Arc<k8s_openapi::api::apps::v1::Deployment>>, PortError> {
         self.check()?;
         self.inner.target_deployment(ns, target_ref)
     }
@@ -573,9 +499,17 @@ impl fmt::Display for ReconcileTaskError {
 
 impl std::error::Error for ReconcileTaskError {}
 
-impl From<PortError> for ReconcileTaskError {
-    fn from(err: PortError) -> Self {
+impl From<BlockingReconcileError<PortError>> for ReconcileTaskError {
+    fn from(err: BlockingReconcileError<PortError>) -> Self {
         Self(err.to_string())
+    }
+}
+
+fn to_runtime_outcome(outcome: ReconcileOutcome) -> RuntimeOutcome {
+    match outcome {
+        ReconcileOutcome::AwaitChange => RuntimeOutcome::AwaitChange,
+        ReconcileOutcome::RequeueImmediate => RuntimeOutcome::RequeueImmediate,
+        ReconcileOutcome::RequeueAfterSecs(secs) => RuntimeOutcome::requeue_after_secs(secs),
     }
 }
 
@@ -583,76 +517,32 @@ impl From<PortError> for ReconcileTaskError {
 /// `kube::runtime::controller::Action`.
 #[must_use]
 pub fn map_outcome_to_action(outcome: ReconcileOutcome) -> Action {
-    match outcome {
-        ReconcileOutcome::AwaitChange => Action::await_change(),
-        ReconcileOutcome::RequeueImmediate => Action::requeue(Duration::ZERO),
-        ReconcileOutcome::RequeueAfterSecs(secs) => {
-            Action::requeue(Duration::from_secs(secs.max(1)))
-        }
-    }
+    Action::from(to_runtime_outcome(outcome))
 }
 
-struct ControllerCtx<C, S> {
-    ports: Arc<Mutex<RuntimePorts<C, S>>>,
-    metrics: Arc<RuntimeMetrics>,
-    error_requeue_secs: u64,
-    epoch: LeadershipEpoch,
-}
-
-async fn wait_for_true(mut rx: watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn reconcile_one<C, S>(
+async fn reconcile_cupel_with_epoch<C, S>(
     obj: Arc<Cupel>,
-    ctx: Arc<ControllerCtx<C, S>>,
-) -> Result<Action, ReconcileTaskError>
+    ports: Arc<Mutex<RuntimePorts<C, S>>>,
+    epoch: &LeadershipEpoch,
+    metrics: &RuntimeMetrics,
+) -> Result<RuntimeOutcome, ReconcileTaskError>
 where
     C: ClusterPort + Send + 'static,
     S: SandboxBackend + Send + 'static,
 {
     let ns = obj.namespace().unwrap_or_default();
     let name = obj.name_any();
-
-    if !ctx.epoch.is_active() {
-        tracing::debug!(namespace = %ns, name = %name, "skipping reconcile after leadership loss");
-        return Err(ReconcileTaskError("leadership lost".into()));
-    }
-
-    let lock_wait_started = Instant::now();
-    let guard = Arc::clone(&ctx.ports).lock_owned().await;
-    let lock_wait_elapsed = lock_wait_started.elapsed();
-    ctx.metrics.record_lock_wait(lock_wait_elapsed);
-
-    if !ctx.epoch.is_active() {
-        tracing::debug!(namespace = %ns, name = %name, "aborting queued reconcile after leadership loss");
-        return Err(ReconcileTaskError("leadership lost".into()));
-    }
-
     let ns_clone = ns.clone();
     let name_clone = name.clone();
-    let epoch_for_blocking = ctx.epoch.clone();
     let exec_started = Instant::now();
-    let join_res = tokio::task::spawn_blocking(move || {
-        if !epoch_for_blocking.is_active() {
-            return Err(PortError::Conflict("leadership lost".into()));
-        }
-        let mut guard = guard;
-        let ports = &mut *guard;
+    let res = run_blocking_with_epoch(ports, epoch, metrics, move |ports, blocking_epoch| {
         let mut guarded_cluster = EpochGuardedClusterPort {
             inner: &mut ports.cluster,
-            epoch: &epoch_for_blocking,
+            epoch: blocking_epoch,
         };
         let mut guarded_sandboxes = EpochGuardedSandboxBackend {
             inner: &mut ports.sandboxes,
-            epoch: &epoch_for_blocking,
+            epoch: blocking_epoch,
         };
         reconcile_cupel(
             &ns_clone,
@@ -663,139 +553,28 @@ where
     })
     .await;
 
-    let elapsed = exec_started.elapsed();
-    match join_res {
-        Ok(Ok(outcome)) => {
-            ctx.metrics.record_reconcile_success(outcome, elapsed);
+    let duration_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match res {
+        Ok(outcome) => {
             tracing::info!(
                 namespace = %ns,
                 name = %name,
                 outcome = ?outcome,
-                lock_wait_ms = u64::try_from(lock_wait_elapsed.as_millis()).unwrap_or(u64::MAX),
-                duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                duration_ms,
                 "reconciled cupel"
             );
-            Ok(map_outcome_to_action(outcome))
+            Ok(to_runtime_outcome(outcome))
         }
-        Ok(Err(err)) => {
-            ctx.metrics.record_reconcile_error(elapsed);
+        Err(err) => {
             tracing::warn!(
                 namespace = %ns,
                 name = %name,
                 error = %err,
-                lock_wait_ms = u64::try_from(lock_wait_elapsed.as_millis()).unwrap_or(u64::MAX),
-                duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                duration_ms,
                 "cupel reconciliation failed"
             );
             Err(ReconcileTaskError::from(err))
         }
-        Err(join_err) => {
-            ctx.metrics.record_reconcile_error(elapsed);
-            tracing::error!(
-                namespace = %ns,
-                name = %name,
-                error = %join_err,
-                "reconciliation blocking task failed"
-            );
-            Err(ReconcileTaskError(join_err.to_string()))
-        }
-    }
-}
-
-async fn wait_and_mark_ready(
-    store: kube::runtime::reflector::Store<Cupel>,
-    metrics: Arc<RuntimeMetrics>,
-    epoch: LeadershipEpoch,
-    stop_rx: watch::Receiver<bool>,
-) {
-    if *stop_rx.borrow() || !epoch.is_active() {
-        return;
-    }
-    let ready_fut = store.wait_until_ready();
-    let stop_fut = wait_for_true(stop_rx.clone());
-    pin_mut!(ready_fut, stop_fut);
-    match future::select(ready_fut, stop_fut).await {
-        Either::Left((Ok(()), _)) => {
-            if !*stop_rx.borrow() && epoch.is_active() {
-                metrics.set_ready(true);
-                if *stop_rx.borrow() || !epoch.is_active() {
-                    metrics.set_ready(false);
-                } else {
-                    tracing::info!("initial Cupel store sync complete; controller ready");
-                }
-            }
-        }
-        Either::Left((Err(_), _)) | Either::Right(_) => {}
-    }
-}
-
-async fn run_controller_epoch<C, S>(
-    client: kube::Client,
-    namespace: Option<String>,
-    concurrency: u16,
-    ctx: Arc<ControllerCtx<C, S>>,
-    stop_rx: watch::Receiver<bool>,
-) where
-    C: ClusterPort + Send + 'static,
-    S: SandboxBackend + Send + 'static,
-{
-    let cupel_api: Api<Cupel> = match namespace.as_deref().map(str::trim) {
-        Some(ns) => Api::namespaced(client, ns),
-        None => Api::all(client),
-    };
-
-    let rt_config = kube::runtime::Config::default().concurrency(concurrency);
-    // `Controller::new` creates the reflector store + watcher + `StreamBackoff`
-    // without requiring the unstable `unstable-runtime-stream-control` feature.
-    // `store.wait_until_ready()` resolves strictly on `watcher::Event::InitDone`
-    // (including empty `items: []` lists).
-    let ready_stop_rx = stop_rx.clone();
-    let controller = Controller::new(cupel_api, watcher::Config::default())
-        .with_config(rt_config)
-        .graceful_shutdown_on(wait_for_true(stop_rx));
-    let store = controller.store();
-
-    let ready_metrics = Arc::clone(&ctx.metrics);
-    let ready_epoch = ctx.epoch.clone();
-    let ready_task = tokio::spawn(wait_and_mark_ready(
-        store,
-        ready_metrics,
-        ready_epoch,
-        ready_stop_rx,
-    ));
-
-    let metrics_on_exit = Arc::clone(&ctx.metrics);
-    let stream = controller.run(
-        reconcile_one,
-        |_obj: Arc<Cupel>, _err: &ReconcileTaskError, ctx: Arc<ControllerCtx<C, S>>| {
-            Action::requeue(Duration::from_secs(ctx.error_requeue_secs.max(1)))
-        },
-        ctx,
-    );
-
-    pin_mut!(stream);
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok((_obj_ref, _action)) => {}
-            Err(err) => {
-                let obj_desc = match &err {
-                    kube::runtime::controller::Error::ReconcilerFailed(_, r) => obj_ref_label(r),
-                    _ => String::new(),
-                };
-                tracing::debug!(error = %err, object = %obj_desc, "controller stream event error");
-            }
-        }
-    }
-
-    ready_task.abort();
-    let _ = ready_task.await;
-    metrics_on_exit.set_ready(false);
-}
-
-fn obj_ref_label(obj_ref: &ObjectRef<kube::core::DynamicObject>) -> String {
-    match &obj_ref.namespace {
-        Some(ns) => format!("{ns}/{}", obj_ref.name),
-        None => obj_ref.name.clone(),
     }
 }
 
@@ -862,276 +641,35 @@ where
 {
     config.validate()?;
 
-    let metrics = Arc::new(RuntimeMetrics::new());
-    let http_server = spawn_http_server(config.metrics_bind_addr, Arc::clone(&metrics))
-        .await
-        .map_err(RuntimeError::HttpBind)?;
-    let local_addr = http_server.local_addr();
-    if let Some(tx) = bound_addr_tx {
-        let _ = tx.send(local_addr);
-    }
-    metrics.set_live(true);
-    metrics.set_ready(false);
-    tracing::info!(addr = %local_addr, "started HTTP probe and metrics server");
+    let runner_config = ControllerRunnerConfig {
+        namespace: config.namespace,
+        leader_elect: config.leader_elect,
+        leader: config.leader,
+        metrics_bind_addr: config.metrics_bind_addr,
+        metrics_prefix: "cupeler".into(),
+        concurrency: config.concurrency,
+        error_requeue_secs: config.error_requeue_secs,
+    };
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let shutdown_task = tokio::spawn(async move {
-        shutdown.await;
-        let _ = shutdown_tx.send(true);
-    });
+    let mut runner = ControllerRunner::new(runner_config)
+        .with_metrics(Arc::new(cupeler_metrics()))
+        .with_epoch_slot(epoch_slot);
+    if let Some(tx) = bound_addr_tx {
+        runner = runner.with_bound_addr_sender(tx);
+    }
 
     let shared_ports = Arc::new(Mutex::new(ports));
-    let mut exit_err: Option<RuntimeError> = None;
-
-    if !config.leader_elect {
-        let epoch_token = LeadershipEpoch::new();
-        epoch_slot.set(epoch_token.clone());
-        let epoch_ctx = Arc::new(ControllerCtx {
-            ports: shared_ports,
-            metrics: Arc::clone(&metrics),
-            error_requeue_secs: config.error_requeue_secs,
-            epoch: epoch_token,
-        });
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let mut epoch = tokio::spawn(run_controller_epoch(
+    runner
+        .run(
             client,
-            config.namespace,
-            config.concurrency,
-            epoch_ctx,
-            stop_rx,
-        ));
-        let epoch_exited = {
-            let shut_fut = wait_for_true(shutdown_rx);
-            pin_mut!(shut_fut);
-            match future::select(shut_fut, &mut epoch).await {
-                Either::Left(_) => false,
-                Either::Right((join_res, _)) => {
-                    metrics.set_ready(false);
-                    match join_res {
-                        Ok(()) => {
-                            tracing::error!("controller epoch exited unexpectedly");
-                            exit_err = Some(RuntimeError::Controller(
-                                "controller epoch exited unexpectedly".into(),
-                            ));
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "controller epoch task failed");
-                            exit_err = Some(RuntimeError::Controller(err.to_string()));
-                        }
-                    }
-                    true
-                }
-            }
-        };
-        let _ = stop_tx.send(true);
-        metrics.set_ready(false);
-        if !epoch_exited {
-            let _ = epoch.await;
-        }
-        epoch_slot.revoke_and_clear();
-    } else {
-        let elector =
-            LeaseElector::new(client.clone(), config.leader).with_epoch_slot(epoch_slot.clone());
-        let leader_rx = elector.subscribe();
-        let lease_healthy_rx = elector.subscribe_lease_healthy();
-        let (elector_stop_tx, elector_stop_rx) = watch::channel(false);
-        let elector_task = tokio::spawn(elector.run(elector_stop_rx));
-
-        run_leader_supervisor(
-            leader_rx,
-            lease_healthy_rx,
-            epoch_slot.clone(),
-            shutdown_rx,
-            client.clone(),
-            config.namespace.clone(),
-            config.concurrency,
             shared_ports,
-            Arc::clone(&metrics),
-            config.error_requeue_secs,
+            |obj: Arc<Cupel>, ctx: ReconcileContext<Arc<Mutex<RuntimePorts<C, S>>>>| async move {
+                reconcile_cupel_with_epoch(obj, ctx.state, &ctx.epoch, &ctx.metrics).await
+            },
+            shutdown,
         )
-        .await;
-
-        let _ = elector_stop_tx.send(true);
-        let _ = elector_task.await;
-        epoch_slot.revoke_and_clear();
-    }
-
-    metrics.set_ready(false);
-    metrics.set_live(false);
-    http_server.shutdown().await;
-    shutdown_task.abort();
-    match exit_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_leader_supervisor<C, S>(
-    mut leader_rx: watch::Receiver<bool>,
-    mut lease_healthy_rx: watch::Receiver<bool>,
-    epoch_slot: ActiveEpochSlot,
-    mut shutdown_rx: watch::Receiver<bool>,
-    client: kube::Client,
-    namespace: Option<String>,
-    concurrency: u16,
-    shared_ports: Arc<Mutex<RuntimePorts<C, S>>>,
-    metrics: Arc<RuntimeMetrics>,
-    error_requeue_secs: u64,
-) where
-    C: ClusterPort + Send + 'static,
-    S: SandboxBackend + Send + 'static,
-{
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        if *leader_rx.borrow_and_update() {
-            let epoch_token = LeadershipEpoch::new();
-            epoch_slot.set(epoch_token.clone());
-            if !epoch_token.is_active() || !*leader_rx.borrow() {
-                epoch_token.revoke();
-                epoch_slot.revoke_and_clear();
-                continue;
-            }
-            let epoch_ctx = Arc::new(ControllerCtx {
-                ports: Arc::clone(&shared_ports),
-                metrics: Arc::clone(&metrics),
-                error_requeue_secs,
-                epoch: epoch_token.clone(),
-            });
-            metrics.set_leader_elected(true);
-            metrics.set_ready(false);
-            let (epoch_stop_tx, epoch_stop_rx) = watch::channel(false);
-            let mut epoch = tokio::spawn(run_controller_epoch(
-                client.clone(),
-                namespace.clone(),
-                concurrency,
-                epoch_ctx,
-                epoch_stop_rx,
-            ));
-
-            // Wait until process shutdown, loss of leadership, or unexpected epoch exit.
-            let mut should_exit = false;
-            let mut epoch_already_done = false;
-            loop {
-                if *shutdown_rx.borrow() {
-                    should_exit = true;
-                    break;
-                }
-                if !epoch_token.is_active() || !*leader_rx.borrow() {
-                    epoch_token.revoke();
-                    epoch_slot.revoke_and_clear();
-                    break;
-                }
-                let shut_fut = shutdown_rx.changed();
-                let lead_fut = leader_rx.changed();
-                pin_mut!(shut_fut, lead_fut);
-                let sig_fut = future::select(shut_fut, lead_fut);
-                pin_mut!(sig_fut);
-                match future::select(sig_fut, &mut epoch).await {
-                    Either::Left((Either::Left(_), _)) => {
-                        should_exit = true;
-                        break;
-                    }
-                    Either::Left((Either::Right((changed, _)), _)) => {
-                        if changed.is_err() {
-                            epoch_token.revoke();
-                            epoch_slot.revoke_and_clear();
-                            should_exit = true;
-                            break;
-                        }
-                    }
-                    Either::Right((join_res, _)) => {
-                        epoch_already_done = true;
-                        epoch_token.revoke();
-                        epoch_slot.revoke_and_clear();
-                        metrics.set_ready(false);
-                        metrics.set_leader_elected(false);
-                        match join_res {
-                            Ok(()) => {
-                                tracing::error!("leader controller epoch exited unexpectedly");
-                            }
-                            Err(err) => {
-                                tracing::error!(error = %err, "leader controller epoch task failed");
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-
-            let _ = epoch_stop_tx.send(true);
-            metrics.set_ready(false);
-            metrics.set_leader_elected(false);
-            if !epoch_already_done {
-                let mut leader_lost_during_drain = !epoch_token.is_active() || !*leader_rx.borrow();
-                if leader_lost_during_drain {
-                    epoch_token.revoke();
-                    epoch_slot.revoke_and_clear();
-                }
-                loop {
-                    if leader_lost_during_drain {
-                        let _ = epoch.await;
-                        break;
-                    }
-                    let changed = {
-                        let lead_fut = leader_rx.changed();
-                        pin_mut!(lead_fut);
-                        match future::select(lead_fut, &mut epoch).await {
-                            Either::Left((res, _)) => Some(res),
-                            Either::Right(_) => None,
-                        }
-                    };
-                    match changed {
-                        Some(res) => {
-                            if res.is_err() || !epoch_token.is_active() || !*leader_rx.borrow() {
-                                epoch_token.revoke();
-                                epoch_slot.revoke_and_clear();
-                                leader_lost_during_drain = true;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-            epoch_slot.revoke_and_clear();
-            if should_exit {
-                break;
-            }
-            if epoch_already_done {
-                let shut_fut = shutdown_rx.changed();
-                let delay_fut = tokio::time::sleep(Duration::from_secs(1));
-                pin_mut!(shut_fut, delay_fut);
-                if matches!(future::select(shut_fut, delay_fut).await, Either::Left(_)) {
-                    break;
-                }
-            }
-        } else {
-            metrics.set_leader_elected(false);
-            metrics.set_ready(*lease_healthy_rx.borrow_and_update());
-            let shut_fut = shutdown_rx.changed();
-            let lead_fut = leader_rx.changed();
-            let health_fut = lease_healthy_rx.changed();
-            pin_mut!(shut_fut, lead_fut, health_fut);
-            let sig_fut = future::select(shut_fut, lead_fut);
-            pin_mut!(sig_fut);
-            match future::select(sig_fut, health_fut).await {
-                Either::Left((Either::Left(_), _)) => break,
-                Either::Left((Either::Right((changed, _)), _)) => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
-                Either::Right((changed, _)) => {
-                    if changed.is_err() {
-                        metrics.set_ready(false);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+        .await
+        .map_err(RuntimeError::from)
 }
 
 /// Runs the live `cupeler` controller backed by [`KubeClusterPort`] and
@@ -1174,15 +712,20 @@ pub async fn run_controller(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
+    use cupeler_kube_runtime::runner::{run_leader_supervisor, wait_and_mark_ready};
     use cupeler_sandbox::backend::InMemorySandboxBackend;
     use http::{Request, Response, StatusCode};
     use kube::client::Body;
+    use kube::runtime::watcher;
     use serde_json::json;
+    use tokio::sync::watch;
     use tower::service_fn;
 
+    use crate::http_server::spawn_http_server;
     use crate::port::InMemoryCluster;
 
     use super::*;
@@ -1817,17 +1360,16 @@ mod tests {
             };
             let sandboxes = InMemorySandboxBackend::default();
             let epoch = LeadershipEpoch::new();
-            let metrics = Arc::new(RuntimeMetrics::new());
-
-            let ctx = Arc::new(ControllerCtx {
-                ports: Arc::new(Mutex::new(RuntimePorts { cluster, sandboxes })),
-                metrics: Arc::clone(&metrics),
-                error_requeue_secs: 1,
-                epoch: epoch.clone(),
-            });
+            let metrics = Arc::new(cupeler_metrics());
+            let ports = Arc::new(Mutex::new(RuntimePorts { cluster, sandboxes }));
 
             // Start reconcile A (blocks inside get_cupel holding the ports mutex).
-            let task_a = tokio::spawn(reconcile_one(Arc::new(cupel_a), Arc::clone(&ctx)));
+            let ports_a = Arc::clone(&ports);
+            let epoch_a = epoch.clone();
+            let metrics_a = Arc::clone(&metrics);
+            let task_a = tokio::spawn(async move {
+                reconcile_cupel_with_epoch(Arc::new(cupel_a), ports_a, &epoch_a, &metrics_a).await
+            });
             tokio::task::spawn_blocking(move || {
                 a_entered_rx
                     .recv_timeout(Duration::from_secs(2))
@@ -1837,7 +1379,12 @@ mod tests {
             .expect("wait A");
 
             // Queue reconcile B waiting on the mutex (simulating concurrency = 2).
-            let task_b = tokio::spawn(reconcile_one(Arc::new(cupel_b), Arc::clone(&ctx)));
+            let ports_b = Arc::clone(&ports);
+            let epoch_b = epoch.clone();
+            let metrics_b = Arc::clone(&metrics);
+            let task_b = tokio::spawn(async move {
+                reconcile_cupel_with_epoch(Arc::new(cupel_b), ports_b, &epoch_b, &metrics_b).await
+            });
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Simulate leadership loss: revoke epoch BEFORE unblocking A.
@@ -3101,7 +2648,7 @@ mod tests {
     #[test]
     fn readyz_stays_503_when_init_done_arrives_during_shutdown_drain() {
         run_async(async {
-            let metrics = Arc::new(RuntimeMetrics::new());
+            let metrics = Arc::new(cupeler_metrics());
             metrics.set_live(true);
             metrics.set_ready(false);
             let server =
@@ -3282,8 +2829,9 @@ mod tests {
                 cluster,
                 sandboxes: InMemorySandboxBackend::default(),
             }));
-            let metrics = Arc::new(RuntimeMetrics::new());
+            let metrics = Arc::new(cupeler_metrics());
             let epoch_slot = ActiveEpochSlot::new();
+            let guarded_client = epoch_guarded_kube_client(client.clone(), epoch_slot.clone());
 
             let (leader_tx, leader_rx) = watch::channel(false);
             let (_health_tx, lease_healthy_rx) = watch::channel(true);
@@ -3295,9 +2843,15 @@ mod tests {
                 epoch_slot.clone(),
                 shutdown_rx,
                 client,
+                guarded_client,
                 Some("default".into()),
                 1,
                 shared_ports,
+                Arc::new(
+                    |obj: Arc<Cupel>, ctx: ReconcileContext<Arc<Mutex<RuntimePorts<_, _>>>>| async move {
+                        reconcile_cupel_with_epoch(obj, ctx.state, &ctx.epoch, &ctx.metrics).await
+                    },
+                ),
                 Arc::clone(&metrics),
                 1,
             ));
@@ -3322,12 +2876,7 @@ mod tests {
             assert_eq!(list_calls.load(Ordering::SeqCst), 1);
             let reconciles_before = metrics.reconciles_total.load(Ordering::Relaxed);
             let errors_before = metrics.reconcile_errors_total.load(Ordering::Relaxed);
-            let old_epoch = epoch_slot
-                .current
-                .lock()
-                .expect("epoch slot lock")
-                .clone()
-                .expect("active epoch token");
+            let old_epoch = epoch_slot.current().expect("active epoch token");
             assert!(old_epoch.is_active());
 
             // Simulate LeaseElector revoking the active epoch and reacquiring before
