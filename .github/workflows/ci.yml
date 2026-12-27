@@ -91,7 +91,7 @@ jobs:
       - name: Check dev-only feature isolation
         if: matrix.arch == 'x86_64'
         run: |
-          for pkg in cupeler cupeler-core cupeler-controller; do
+          for pkg in cupeler cupeler-core cupeler-controller cupeler-kube-runtime; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
             if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
               echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
