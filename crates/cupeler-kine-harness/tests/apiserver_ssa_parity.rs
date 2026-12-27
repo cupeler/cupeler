@@ -163,6 +163,10 @@ fn crd_json(group: &str, kind: &str, list_kind: &str, plural: &str, singular: &s
                                         "type": "array",
                                         "x-kubernetes-list-type": "set",
                                         "items": {"type": "string"}
+                                    },
+                                    "opts": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "string"}
                                     }
                                 }
                             },
@@ -1455,6 +1459,133 @@ async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
             .and_then(|f| f.pointer("/f:metadata/f:annotations"))
             .is_none(),
         "mgr-b must lose /f:metadata/f:annotations after force takeover"
+    );
+
+    // 14. Present empty objects on CRDs (`spec.opts: {}` and `spec: {}`) do not conflict
+    //     when another manager populates them, and `force` preserves the empty-object
+    //     owner so later omission still returns 422 Invalid (matching kube-apiserver v1.34.3).
+    let mgr_b_force = PatchParams::apply("mgr-b").force();
+    let p15_a = dyn_api
+        .patch(
+            "p15-crd-empty-opts",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p15-crd-empty-opts"},
+                "spec": {"opts": {}}
+            })),
+        )
+        .await
+        .expect("mgr-a create p15-crd-empty-opts");
+    assert_eq!(p15_a.data.get("spec"), Some(&json!({"opts": {}})));
+    assert_eq!(
+        find_apply_fields_v1(&p15_a, "mgr-a").and_then(|f| f.pointer("/f:spec/f:opts")),
+        Some(&json!({}))
+    );
+    let p15_b = dyn_api
+        .patch(
+            "p15-crd-empty-opts",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p15-crd-empty-opts"},
+                "spec": {"opts": {"k": "v"}}
+            })),
+        )
+        .await
+        .expect("mgr-b non-force populating spec.opts:{} must return 200");
+    assert_eq!(p15_b.data.get("spec"), Some(&json!({"opts": {"k": "v"}})));
+    assert_eq!(
+        find_apply_fields_v1(&p15_b, "mgr-a").and_then(|f| f.pointer("/f:spec/f:opts")),
+        Some(&json!({}))
+    );
+    let p15_b_forced = dyn_api
+        .patch(
+            "p15-crd-empty-opts",
+            &mgr_b_force,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p15-crd-empty-opts"},
+                "spec": {"opts": {"k": "v2"}}
+            })),
+        )
+        .await
+        .expect("mgr-b force populating spec.opts must return 200");
+    assert_eq!(
+        find_apply_fields_v1(&p15_b_forced, "mgr-a").and_then(|f| f.pointer("/f:spec/f:opts")),
+        Some(&json!({}))
+    );
+    let p15_omit_err = dyn_api
+        .patch(
+            "p15-crd-empty-opts",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p15-crd-empty-opts"}
+            })),
+        )
+        .await
+        .expect_err("omitting spec when mgr-a still owns spec.opts:{} must return 422");
+    assert!(
+        matches!(p15_omit_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p15-crd-empty-opts, got {p15_omit_err:?}"
+    );
+
+    let p16_a = dyn_api
+        .patch(
+            "p16-crd-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p16-crd-empty-spec"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect("mgr-a create p16-crd-empty-spec");
+    assert_eq!(p16_a.data.get("spec"), Some(&json!({})));
+    assert_eq!(
+        find_apply_fields_v1(&p16_a, "mgr-a").and_then(|f| f.pointer("/f:spec")),
+        Some(&json!({}))
+    );
+    let p16_b = dyn_api
+        .patch(
+            "p16-crd-empty-spec",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p16-crd-empty-spec"},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-b non-force populating spec:{} must return 200");
+    assert_eq!(p16_b.data.get("spec"), Some(&json!({"replicas": 1})));
+    assert_eq!(
+        find_apply_fields_v1(&p16_b, "mgr-a").and_then(|f| f.pointer("/f:spec")),
+        Some(&json!({}))
+    );
+    let p16_omit_err = dyn_api
+        .patch(
+            "p16-crd-empty-spec",
+            &mgr_b,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p16-crd-empty-spec"}
+            })),
+        )
+        .await
+        .expect_err("omitting spec when mgr-a still owns spec:{} must return 422");
+    assert!(
+        matches!(p16_omit_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p16-crd-empty-spec, got {p16_omit_err:?}"
     );
 }
 

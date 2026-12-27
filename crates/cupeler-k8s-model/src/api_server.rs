@@ -4172,7 +4172,8 @@ fn collect_ssa_conflicts(
                             conflicts.push(format!("{other_manager} owns {child_ptr}"));
                             takeovers.push(format!("/{fkey}"));
                         }
-                    } else if other_sub.is_empty()
+                    } else if !registry.is_crd(gvr)
+                        && other_sub.is_empty()
                         && !pm.is_empty()
                         && live_child.as_object().is_some_and(Map::is_empty)
                     {

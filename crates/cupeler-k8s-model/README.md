@@ -119,8 +119,10 @@ are required.
   Service `spec.selector`, Pod/Deployment template `nodeSelector`, and
   Deployment `spec.selector`) are currently merged key-by-key rather than
   tracked as single atomic map fields (`ListTopology` models list granularity
-  only); and (3) synthesized `before-first-apply` Update entries keep empty
-  associative list markers intact. The matching live `kine v0.14.5` +
+  only); (3) synthesized `before-first-apply` Update entries keep empty
+  associative list markers intact; and (4) built-in `Update` writes of an empty
+  map (such as `ConfigMap` `data: {}`) record an empty map entry whereas
+  `kube-apiserver` omits it. The matching live `kine v0.14.5` +
   `kube-apiserver v1.34.3`
   test in that file runs in CI via the checksum-pinned `Live apiserver SSA
   parity` job and locally via

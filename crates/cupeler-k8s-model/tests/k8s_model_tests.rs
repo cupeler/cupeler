@@ -6156,7 +6156,8 @@ fn ssa_empty_associative_list_start_and_crd_object_meta_empty_maps() {
         );
 
         // Fresh empty-object ownership: mgr-b owns normalized absent metadata.{field}
-        // and empty `spec: {}`, so non-force populating either conflicts with 409.
+        // (non-force populating conflicts with 409) and present empty `spec: {}`
+        // (non-force populating succeeds with 200 on CRDs and retains mgr-b ownership).
         let fresh_name = format!("{name}-empty-leaf");
         let fresh_key = ObjectKey::namespaced(widget_gvr(), "default", &fresh_name);
         let fresh_uri = format!("/apis/example.io/v1/namespaces/default/widgets/{fresh_name}");
@@ -6213,9 +6214,109 @@ fn ssa_empty_associative_list_start_and_crd_object_meta_empty_maps() {
                     &clock,
                 )
                 .status,
-            409
+            200
+        );
+        assert_eq!(
+            apply_fields_for(server.get_object(&fresh_key).unwrap(), "mgr-b")
+                .unwrap()
+                .pointer("/f:spec"),
+            Some(&json!({}))
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{fresh_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": fresh_name, "namespace": "default"}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            422
         );
     }
+
+    // 4b. Nested present empty object (`spec.opts: {}`) on a CRD allows non-force and
+    //     force populating without stripping mgr-b's empty-object ownership.
+    let opts_key = ObjectKey::namespaced(widget_gvr(), "default", "crd-empty-opts");
+    let opts_uri = "/apis/example.io/v1/namespaces/default/widgets/crd-empty-opts";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-b"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {"k": "v"}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a&force=true"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {"k": "v2"}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        apply_fields_for(server.get_object(&opts_key).unwrap(), "mgr-b")
+            .unwrap()
+            .pointer("/f:spec/f:opts"),
+        Some(&json!({}))
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
 
     // 5. Co-owned `/metadata/ownerReferences` emptying on a CRD returns 200 and removes
     //    `ownerReferences` (not 422).
