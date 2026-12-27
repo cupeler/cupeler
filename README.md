@@ -24,10 +24,14 @@ and self-verification details.
 
 | Crate | Purpose |
 | --- | --- |
+| `cupeler-esr` | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
+| `cupeler-k8s-model` | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
+| `cupeler-kube-runtime` | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
+| `cupeler-kine-harness` | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
 | `cupeler-types` | `cupeler.org/v1alpha1` [`Cupel`](https://cupeler.org) CRD schema, discovery/status-strip policies, and assay status types. |
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
-| `cupeler-sandbox` | Direct `k3s-io/kine` SQLite pre-seeder preserving parent `uid` and `generation`, pure-Rust ephemeral ECDSA P-256 PKI, default-deny `NetworkPolicy` and Service/Secret manifests, shadow `Pod` builder with `--leader-elect` overrides, external `.status` replay stub, and `SandboxBackend` + live `KubeSandboxBackend`. |
-| `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`), Tarjan-SCC ESR transition-graph checker, and bounded MIP-0003 model verifier with mutation checks. |
+| `cupeler-sandbox` | Isolation manifests (default-deny `NetworkPolicy`, Service/Secret, shadow `Pod` overrides), `SandboxBackend` + live `KubeSandboxBackend`, and `cupeler`-scoped adapters over `cupeler-kine-harness`. |
+| `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`) and bounded MIP-0003 model verifier (`esr_model.rs`). |
 | `cupeler` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`). |
 
 ## Deployment Quickstart
@@ -61,7 +65,9 @@ kubectl apply -f deploy/examples/minkgw-audit.yaml
 `cupeler run` runs the `kube::runtime::Controller` loop with
 `coordination.k8s.io/v1` `Lease` leader election (enabled by default, lease
 `cupeler-controller-leader` in `POD_NAMESPACE` / `cupeler-system`), structured
-JSON/text logging (`--log-format`, `--log-level` / `RUST_LOG`), and an HTTP/1.1
+JSON/text logging (`--log-format`, `--log-level` / `RUST_LOG`; note that
+`LeaseElector` and `ControllerRunner` log under the `cupeler_kube_runtime::leader`
+and `cupeler_kube_runtime::runner` targets), and an HTTP/1.1
 server on `--metrics-bind-addr` (default `0.0.0.0:8080`):
 
 - `/healthz` — liveness probe (`200 ok` while alive, `503` during shutdown)

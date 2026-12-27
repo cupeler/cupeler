@@ -511,11 +511,13 @@ mod tests {
 
             let health = send_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(health.contains("Content-Type: text/plain; charset=utf-8\r\n"));
             assert!(health.ends_with("\r\n\r\nok\n"));
 
             let ready_before =
                 send_raw(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(ready_before.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+            assert!(ready_before.contains("Content-Type: text/plain; charset=utf-8\r\n"));
 
             metrics.set_ready(true);
             metrics.set_leader_elected(true);
@@ -525,6 +527,7 @@ mod tests {
             )
             .await;
             assert!(ready_after.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(ready_after.contains("Content-Type: text/plain; charset=utf-8\r\n"));
 
             metrics.set_live(false);
             let not_live = send_raw(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -546,6 +549,7 @@ mod tests {
 
             let prom = send_raw(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(prom.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
             assert!(prom.contains("cupeler_reconciles_total 4"));
             assert!(prom.contains("cupeler_reconcile_errors_total 1"));
             assert!(prom.contains("cupeler_reconcile_outcomes_total{outcome=\"await_change\"} 1"));
@@ -567,12 +571,26 @@ mod tests {
 
             let nf = send_raw(addr, "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(nf.starts_with("HTTP/1.1 404 Not Found\r\n"));
+            assert!(nf.contains("Content-Type: text/plain; charset=utf-8\r\n"));
 
             let mna = send_raw(addr, "POST /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(mna.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+            assert!(mna.contains("Allow: GET, HEAD\r\n"));
+            assert!(mna.contains("Content-Type: text/plain; charset=utf-8\r\n"));
 
             let bad = send_raw(addr, "GARBAGE\r\n\r\n").await;
             assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert!(bad.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+
+            let extra_tok = send_raw(
+                addr,
+                "GET /healthz HTTP/1.1 EXTRA\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(extra_tok.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+            let bad_ver = send_raw(addr, "GET /healthz HTTP/2.0\r\nHost: localhost\r\n\r\n").await;
+            assert!(bad_ver.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
             let http10 = send_raw(addr, "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n").await;
             assert!(http10.starts_with("HTTP/1.1 200 OK\r\n"));

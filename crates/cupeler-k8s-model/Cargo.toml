@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+readme = "README.md"
 description = "Reusable Kubernetes model types, canonicalization, clock, and dev-only in-memory API server harness for bounded ESR verification."
 
 [lints]

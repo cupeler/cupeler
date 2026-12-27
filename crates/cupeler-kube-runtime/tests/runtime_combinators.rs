@@ -10,10 +10,11 @@ use cupeler_k8s_model::{
 use cupeler_kube_runtime::{
     ActiveEpochSlot, ControllerRunner, ControllerRunnerConfig, FinalizerEvent, FinalizerPatchError,
     IntentError, IntentReceipt, LeaderConfig, ReconcileContext, ReconcileOutcome, RuntimeMetrics,
-    RvFinalizerPatcher, StatusPatcher, WriteAheadIntent, is_leadership_lost, run_finalizer,
-    run_leader_supervisor, wait_and_mark_ready,
+    RvFinalizerPatcher, StatusPatchError, StatusPatcher, WriteAheadIntent, is_leadership_lost,
+    run_blocking_with_context, run_finalizer, run_leader_supervisor, wait_and_mark_ready,
 };
 use http::{Request, Response, StatusCode};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::api::{Api, DeleteParams, PostParams};
@@ -766,6 +767,59 @@ fn missing_rv_fails_closed_without_sending_requests() {
                     .await
                     .expect_err("clear_annotation must fail closed without RV");
             assert!(matches!(err, IntentError::MissingResourceVersion));
+
+            // StatusPatcher (Replace mode) on Widget (CRD)
+            let mut w_status = Widget::new("w-rv", WidgetSpec { replicas: 1 });
+            w_status.metadata.resource_version.clone_from(&rv);
+            let err = StatusPatcher::new(&clock)
+                .replace_if_changed(
+                    &widgets,
+                    &w_status,
+                    WidgetStatus {
+                        phase: "Ready".into(),
+                        conditions: Vec::new(),
+                    },
+                )
+                .await
+                .expect_err("Widget StatusPatcher replace must fail closed without RV");
+            assert!(matches!(err, StatusPatchError::MissingResourceVersion));
+
+            // StatusPatcher (Replace mode) on Deployment (built-in)
+            let deployments: Api<Deployment> = Api::namespaced(
+                kube::Client::new(
+                    service_fn({
+                        let req_count = Arc::clone(&requests);
+                        move |_req: Request<Body>| {
+                            req_count.fetch_add(1, Ordering::SeqCst);
+                            async {
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                        .body(Body::from(Bytes::from_static(b"unexpected request")))
+                                        .expect("resp"),
+                                )
+                            }
+                        }
+                    }),
+                    "default",
+                ),
+                "default",
+            );
+            let mut dep = Deployment::default();
+            dep.metadata.name = Some("dep-rv".into());
+            dep.metadata.resource_version.clone_from(&rv);
+            let err = StatusPatcher::new(&clock)
+                .replace_if_changed(
+                    &deployments,
+                    &dep,
+                    k8s_openapi::api::apps::v1::DeploymentStatus {
+                        replicas: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("Deployment StatusPatcher replace must fail closed without RV");
+            assert!(matches!(err, StatusPatchError::MissingResourceVersion));
         }
 
         assert_eq!(
@@ -773,5 +827,243 @@ fn missing_rv_fails_closed_without_sending_requests() {
             0,
             "missing/empty RV must fail before issuing any HTTP request"
         );
+    });
+}
+
+#[test]
+fn rv_finalizer_patcher_works_on_configmap_without_has_status() {
+    let mut server = InMemoryApiServer::new(registry());
+    let clock = ManualClock::new(1_700_000_000);
+    let mut harness = KubeHarness::new("default");
+    let cm_key = ObjectKey::namespaced(cm_gvr(), "default", "cm-fin");
+    server.seed_object(cm_key.clone(), json!({"data": {"a": "b"}}));
+
+    let cm: ConfigMap = harness
+        .run_atomic(&mut server, &clock, &(), async |client, _c, ()| {
+            Api::<ConfigMap>::namespaced(client, "default")
+                .get("cm-fin")
+                .await
+                .unwrap()
+        })
+        .unwrap();
+
+    let added = harness
+        .run_atomic(&mut server, &clock, &cm, async |client, _c, obj| {
+            let api: Api<ConfigMap> = Api::namespaced(client, "default");
+            RvFinalizerPatcher::ensure_present(&api, obj, "example.org/cm-fin")
+                .await
+                .unwrap()
+        })
+        .unwrap()
+        .expect("should add finalizer to ConfigMap");
+    assert_eq!(added.finalizers(), &["example.org/cm-fin".to_string()]);
+
+    let removed = harness
+        .run_atomic(&mut server, &clock, &added, async |client, _c, obj| {
+            let api: Api<ConfigMap> = Api::namespaced(client, "default");
+            RvFinalizerPatcher::remove(&api, obj, "example.org/cm-fin")
+                .await
+                .unwrap()
+        })
+        .unwrap()
+        .expect("should remove finalizer from ConfigMap");
+    assert!(removed.finalizers().is_empty());
+}
+
+#[test]
+fn concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_lost_errors() {
+    run_async(async {
+        let svc = service_fn(move |req: Request<Body>| async move {
+            let query = req.uri().query().unwrap_or("");
+            if query.contains("watch=true") {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMapList",
+                "metadata": {"resourceVersion": "1"},
+                "items": [
+                    {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {"name": "cm-a", "namespace": "default"}
+                    },
+                    {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {"name": "cm-b", "namespace": "default"}
+                    }
+                ]
+            });
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(Bytes::from(body.to_string())))
+                .unwrap())
+        });
+        let client = kube::Client::new(svc, "default");
+
+        let (addr_tx, addr_rx) = oneshot::channel();
+        let (shut_tx, shut_rx) = oneshot::channel::<()>();
+        let metrics = Arc::new(RuntimeMetrics::with_prefix("conc"));
+        let metrics_c = Arc::clone(&metrics);
+        let shared = Arc::new(tokio::sync::Mutex::new(()));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let done_c = Arc::clone(&done_count);
+
+        let cfg = ControllerRunnerConfig {
+            namespace: Some("default".into()),
+            leader_elect: false,
+            leader: LeaderConfig::new("conc-leader", "default"),
+            metrics_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            metrics_prefix: "conc".into(),
+            concurrency: 2,
+            error_requeue_secs: 5,
+        };
+        let runner_task = tokio::spawn(
+            ControllerRunner::new(cfg)
+                .with_metrics(metrics_c)
+                .with_bound_addr_sender(addr_tx)
+                .run::<ConfigMap, _, _, _, cupeler_kube_runtime::BlockingReconcileError<std::io::Error>>(
+                    client,
+                    shared,
+                    move |_obj, ctx: ReconcileContext<Arc<tokio::sync::Mutex<()>>>| {
+                        let done = Arc::clone(&done_c);
+                        async move {
+                            let state = Arc::clone(&ctx.state);
+                            let report = run_blocking_with_context(&ctx, state, |_guard, _epoch| {
+                                std::thread::sleep(Duration::from_millis(120));
+                                Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+                            })
+                            .await?;
+                            done.fetch_add(1, Ordering::SeqCst);
+                            Ok(report.value)
+                        }
+                    },
+                    async move {
+                        let _ = shut_rx.await;
+                    },
+                ),
+        );
+
+        let _addr = addr_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while done_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("both ConfigMaps reconcile sequentially under mutex");
+
+        let lock_wait_ms = metrics.last_lock_wait_ms.load(Ordering::Relaxed);
+        let exec_ms = metrics.last_reconcile_duration_ms.load(Ordering::Relaxed);
+        assert!(
+            lock_wait_ms >= 100,
+            "second reconcile must report lock wait >= 100ms, got {lock_wait_ms}"
+        );
+        assert!(
+            exec_ms < 250,
+            "exec duration must exclude lock wait (< 250ms), got {exec_ms}"
+        );
+        assert_eq!(metrics.reconcile_errors_total.load(Ordering::Relaxed), 0);
+
+        let _ = shut_tx.send(());
+        runner_task.await.unwrap().unwrap();
+
+        // Queued reconcile failing with LeadershipLost must NOT bump reconcile_errors_total.
+        let sup_metrics = Arc::new(RuntimeMetrics::with_prefix("sup_ll"));
+        let epoch_slot = ActiveEpochSlot::new();
+        let (leader_tx, leader_rx) = watch::channel(false);
+        let (_health_tx, health_rx) = watch::channel(true);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_c = Arc::clone(&entered);
+        let dummy_svc = service_fn(move |req: Request<Body>| async move {
+            let query = req.uri().query().unwrap_or("");
+            if query.contains("watch=true") {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMapList",
+                "metadata": {"resourceVersion": "1"},
+                "items": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "cm-1", "namespace": "default"}
+                }]
+            });
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(Bytes::from(body.to_string())))
+                .unwrap())
+        });
+        let dummy_client = kube::Client::new(dummy_svc, "default");
+        let sup = tokio::spawn(run_leader_supervisor::<
+            ConfigMap,
+            _,
+            _,
+            _,
+            cupeler_kube_runtime::BlockingReconcileError<std::io::Error>,
+        >(
+            leader_rx,
+            health_rx,
+            epoch_slot.clone(),
+            stop_rx,
+            dummy_client.clone(),
+            epoch_slot.guard_client(dummy_client),
+            Some("default".into()),
+            1,
+            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(
+                move |_obj, ctx: ReconcileContext<Arc<tokio::sync::Mutex<()>>>| {
+                    let entered = Arc::clone(&entered_c);
+                    async move {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        ctx.epoch.revoke();
+                        let state = Arc::clone(&ctx.state);
+                        let report = run_blocking_with_context(&ctx, state, |_guard, _epoch| {
+                            Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+                        })
+                        .await?;
+                        Ok(report.value)
+                    }
+                },
+            ),
+            Arc::clone(&sup_metrics),
+            1,
+        ));
+
+        let _ = leader_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reconcile invoked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            sup_metrics.reconcile_errors_total.load(Ordering::Relaxed),
+            0,
+            "LeadershipLost must not increment reconcile_errors_total"
+        );
+        let _ = stop_tx.send(true);
+        sup.await.unwrap();
     });
 }

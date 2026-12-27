@@ -49,9 +49,24 @@ for `kube-rs` controllers.
 - `intent`: `WriteAheadIntent` and `IntentReceipt<T>` helpers for persisting
   idempotent write-ahead plans/tokens on annotations with `resourceVersion` CAS.
 - `runner`: Generic `ControllerRunner`, `ControllerRunnerConfig`,
-  `run_leader_supervisor`, `wait_and_mark_ready`, `shutdown_signal`, and
-  `run_blocking_with_epoch` (`spawn_blocking` adapter for synchronous
-  reconcilers).
+  `run_leader_supervisor`, `wait_and_mark_ready`, `shutdown_signal`,
+  `run_blocking_with_context` (`BlockingReconcileReport`,
+  `BlockingReconcileError`), and `run_blocking_with_epoch` (`spawn_blocking`
+  adapter for synchronous reconcilers).
+
+### Tracing Targets
+
+After extraction from `cupeler-controller`, `LeaseElector` and
+`ControllerRunner` emit logs under the `cupeler_kube_runtime::leader` and
+`cupeler_kube_runtime::runner` targets (update any `RUST_LOG` filters targeting
+the old `cupeler_controller::leader` or `cupeler_controller::runtime` names).
+
+## Versioning & MSRV
+
+- Pre-1.0 SemVer (`0.1.0`): minor bumps (`0.x.0`) may introduce breaking API
+  changes; patch bumps (`0.1.x`) are backwards-compatible.
+- Minimum Supported Rust Version (MSRV): **1.100.1** (Edition 2024).
+- `#![forbid(unsafe_code)]`.
 
 ## Tests
 

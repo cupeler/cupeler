@@ -2,7 +2,7 @@
 
 - **CIP:** 0001
 - **Title:** Reusable Crates for Idiomatic Verified Rust Kubernetes Controllers
-- **Status:** Draft (Phase 1 `cupeler-esr` merged, Phase 2 `cupeler-k8s-model` merged, Phase 3 `cupeler-kube-runtime` in progress — see [`docs/cip-0001-phase3-notes.md`](cip-0001-phase3-notes.md))
+- **Status:** Implemented (Phase 1 [`cupeler-esr`](cip-0001-phase1-notes.md), Phase 2 [`cupeler-k8s-model`](cip-0001-phase2-notes.md), Phase 3 [`cupeler-kube-runtime`](cip-0001-phase3-notes.md), Phase 4 [`cupeler-kine-harness` & `0.1.0` audit](cip-0001-phase4-notes.md); downstream guide: [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md))
 - **Created:** 2026-12-25
 - **Affected Components:** Workspace `Cargo.toml`, `cupeler-types`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, proposed new crates (`cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, optional `cupeler-kine-harness`)
 - **Schema / Deployment Impact:** None (`cupeler.org/v1alpha1` `Cupel` CRD, `deploy/` manifests, and CLI remain unchanged)

@@ -4628,7 +4628,8 @@ fn round3_per_element_list_update_ownership_diffing() {
             .any(|e| e["name"] == "e2" && e["val"] == "b2")
     );
 
-    // 6. Partial item edit + omit preserves merge identity key and other owner's field.
+    // 6. Partial item edit of only non-key field `val` does not retain the item when `mgr-a` omits it
+    // (structured-merge-diff v6.3.0 requires another manager to own the merge key fields or `.`).
     let p_key = ObjectKey::namespaced(widget_gvr(), "default", "partial-elem");
     assert_eq!(
         server
@@ -4677,7 +4678,7 @@ fn round3_per_element_list_update_ownership_diffing() {
     );
     assert_eq!(
         server.get_object(&p_key).unwrap()["spec"]["mapEntries"],
-        json!([{"name": "e1", "val": "v2"}])
+        json!([])
     );
 }
 
@@ -5065,4 +5066,288 @@ fn round4_scale_json_patch_cas_crd_json_patch_rv_removal_and_malformed_delete() 
     assert_eq!(non_obj_del.status, 400);
     assert_eq!(server.get_object(&cm_key).unwrap(), &before_cm);
     assert!(!server.mutated_server());
+}
+
+#[test]
+fn ssa_map_by_keys_drops_omitted_item_unless_other_manager_owns_key_fields() {
+    let mut reg = ResourceRegistry::with_default_builtins();
+    let item_gvr = GvrSelector::new("example.org", "v1", "items");
+    let mut lists = BTreeMap::new();
+    lists.insert(
+        "/spec/entries".into(),
+        ListTopology::MapByKeys(vec!["name".into()]),
+    );
+    reg.register_crd(item_gvr.clone(), "Item", true, true, lists);
+
+    let mut server = InMemoryApiServer::new(reg);
+    let clock = ManualClock::new(100);
+    let key = ObjectKey::namespaced(item_gvr, "default", "m1");
+
+    // 1. Manager A applies entries e0 and e2{v:2}.
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=mgr-a".into(),
+            headers: vec![("content-type".into(), "application/apply-patch+yaml".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Item",
+                "metadata": {"name": "m1"},
+                "spec": {
+                    "entries": [
+                        {"name": "e0", "v": 1},
+                        {"name": "e2", "v": 2}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 201, "initial apply: {:?}", resp.body);
+
+    // 2. Manager u2 updates e2 by adding non-key field w:1.
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=u2".into(),
+            headers: vec![("content-type".into(), "application/merge-patch+json".into())],
+            body: serde_json::to_vec(&json!({
+                "spec": {
+                    "entries": [
+                        {"name": "e0", "v": 1},
+                        {"name": "e2", "v": 2, "w": 1}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 200, "u2 merge patch: {:?}", resp.body);
+
+    // 3. Manager A applies e0 only -> e2 must be removed completely because u2 owns only w, not name.
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=mgr-a".into(),
+            headers: vec![("content-type".into(), "application/apply-patch+yaml".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Item",
+                "metadata": {"name": "m1"},
+                "spec": {
+                    "entries": [
+                        {"name": "e0", "v": 1}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 200, "drop e2 apply: {:?}", resp.body);
+    let entries = server.get_object(&key).unwrap()["spec"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(entries, vec![json!({"name": "e0", "v": 1})]);
+
+    // 4. Re-adding e2 with w:9 must NOT false-conflict with u2 (stale path was cleared).
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=mgr-a".into(),
+            headers: vec![("content-type".into(), "application/apply-patch+yaml".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Item",
+                "metadata": {"name": "m1"},
+                "spec": {
+                    "entries": [
+                        {"name": "e0", "v": 1},
+                        {"name": "e2", "w": 9}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 200, "re-add e2 apply: {:?}", resp.body);
+
+    // 5. Retention case: if mgr-b explicitly owns e2's merge key field `name` (via Apply),
+    // mgr-a omitting e2 must keep e2 alive with mgr-b's fields.
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=mgr-b".into(),
+            headers: vec![("content-type".into(), "application/apply-patch+yaml".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Item",
+                "metadata": {"name": "m1"},
+                "spec": {
+                    "entries": [
+                        {"name": "e2", "k": "keep"}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 200, "mgr-b apply e2: {:?}", resp.body);
+    let resp = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/items/m1?fieldManager=mgr-a".into(),
+            headers: vec![("content-type".into(), "application/apply-patch+yaml".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "example.org/v1",
+                "kind": "Item",
+                "metadata": {"name": "m1"},
+                "spec": {
+                    "entries": [
+                        {"name": "e0", "v": 1}
+                    ]
+                }
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(resp.status, 200, "mgr-a omit co-owned e2: {:?}", resp.body);
+    let entries = server.get_object(&key).unwrap()["spec"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        entries,
+        vec![
+            json!({"name": "e0", "v": 1}),
+            json!({"name": "e2", "k": "keep"})
+        ]
+    );
+}
+
+#[test]
+fn delete_rejects_mistyped_preconditions_with_400_and_cr_scale_allows_rvless_updates() {
+    let mut reg = ResourceRegistry::with_default_builtins();
+    let scaled_gvr = GvrSelector::new("example.org", "v1", "scalables");
+    reg.register_builtin(cupeler_k8s_model::ResourceRegistration {
+        gvr: scaled_gvr.clone(),
+        kind: "Scalable".into(),
+        namespaced: true,
+        has_status_subresource: true,
+        has_scale_subresource: true,
+        allow_unconditional_update: false,
+        generation_strategy: GenerationStrategy::SpecOnly,
+        list_topologies: BTreeMap::new(),
+    });
+    let mut server = InMemoryApiServer::new(reg);
+    let clock = ManualClock::new(100);
+    let key = ObjectKey::namespaced(scaled_gvr, "default", "s1");
+    server.seed_object(key.clone(), json!({"spec": {"replicas": 2}}));
+
+    // 1. Mistyped DeleteOptions.preconditions return 400 without deleting.
+    let before = server.get_object(&key).unwrap().clone();
+    for bad_body in [
+        json!({"preconditions": {"resourceVersion": 5}}),
+        json!({"preconditions": {"uid": 123}}),
+        json!({"preconditions": "bad"}),
+    ] {
+        server.reset_step_ledger();
+        let resp = server.handle_http(
+            &CapturedRequest {
+                method: "DELETE".into(),
+                uri: "/apis/example.org/v1/namespaces/default/scalables/s1".into(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&bad_body).unwrap(),
+            },
+            &clock,
+        );
+        assert_eq!(resp.status, 400, "body={bad_body}");
+        assert_eq!(server.get_object(&key).unwrap(), &before);
+        assert!(!server.mutated_server());
+    }
+
+    // 2. Custom-resource PUT /scale without RV succeeds (ScaleREST parity).
+    let put_no_rv = server.handle_http(
+        &CapturedRequest {
+            method: "PUT".into(),
+            uri: "/apis/example.org/v1/namespaces/default/scalables/s1/scale".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "autoscaling/v1",
+                "kind": "Scale",
+                "metadata": {"name": "s1", "namespace": "default"},
+                "spec": {"replicas": 4}
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(put_no_rv.status, 200, "{:?}", put_no_rv.body);
+    assert_eq!(
+        server.get_object(&key).unwrap()["spec"]["replicas"],
+        json!(4)
+    );
+
+    // 3. PATCH /scale clearing RV succeeds (ScaleREST parity).
+    let patch_clear_rv = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/scalables/s1/scale".into(),
+            headers: vec![("content-type".into(), "application/merge-patch+json".into())],
+            body: serde_json::to_vec(&json!({
+                "metadata": {"resourceVersion": null},
+                "spec": {"replicas": 5}
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(patch_clear_rv.status, 200, "{:?}", patch_clear_rv.body);
+    assert_eq!(
+        server.get_object(&key).unwrap()["spec"]["replicas"],
+        json!(5)
+    );
+
+    // 4. Stale RV supplied on PUT or PATCH /scale still returns 409 Conflict.
+    let put_stale = server.handle_http(
+        &CapturedRequest {
+            method: "PUT".into(),
+            uri: "/apis/example.org/v1/namespaces/default/scalables/s1/scale".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&json!({
+                "apiVersion": "autoscaling/v1",
+                "kind": "Scale",
+                "metadata": {"name": "s1", "namespace": "default", "resourceVersion": "999999"},
+                "spec": {"replicas": 1}
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(put_stale.status, 409);
+
+    let patch_stale = server.handle_http(
+        &CapturedRequest {
+            method: "PATCH".into(),
+            uri: "/apis/example.org/v1/namespaces/default/scalables/s1/scale".into(),
+            headers: vec![("content-type".into(), "application/merge-patch+json".into())],
+            body: serde_json::to_vec(&json!({
+                "metadata": {"resourceVersion": "999999"},
+                "spec": {"replicas": 1}
+            }))
+            .unwrap(),
+        },
+        &clock,
+    );
+    assert_eq!(patch_stale.status, 409);
+    assert_eq!(
+        server.get_object(&key).unwrap()["spec"]["replicas"],
+        json!(5)
+    );
 }

@@ -91,7 +91,7 @@ jobs:
       - name: Check dev-only feature isolation
         if: matrix.arch == 'x86_64'
         run: |
-          for pkg in cupeler cupeler-core cupeler-controller cupeler-kube-runtime; do
+          for pkg in cupeler cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
             if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
               echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
@@ -107,6 +107,193 @@ jobs:
             echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
             exit 1
           fi
+
+      - name: Check external consumer smoke build
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          repo_root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/src" "$smoke/tests"
+          cp "$repo_root/Cargo.lock" "$smoke/Cargo.lock"
+          cat > "$smoke/Cargo.toml" <<EOF
+          [workspace]
+
+          [package]
+          name = "external-consumer-smoke"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          cupeler-k8s-model = { path = "$repo_root/crates/cupeler-k8s-model" }
+          cupeler-kube-runtime = { path = "$repo_root/crates/cupeler-kube-runtime" }
+          k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
+          kube = { version = "5", default-features = false, features = ["derive", "client", "runtime"] }
+          schemars = "1"
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+
+          [dev-dependencies]
+          cupeler-esr = { path = "$repo_root/crates/cupeler-esr" }
+          cupeler-k8s-model = { path = "$repo_root/crates/cupeler-k8s-model", features = ["paused-time"] }
+          cupeler-kine-harness = { path = "$repo_root/crates/cupeler-kine-harness" }
+          tokio = { version = "1", features = ["rt-multi-thread"] }
+          EOF
+          cat > "$smoke/src/lib.rs" <<'EOF'
+          use std::sync::Arc;
+          use cupeler_k8s_model::Clock;
+          use cupeler_kube_runtime::{ReconcileOutcome, StatusPatcher, run_finalizer};
+          use kube::api::Api;
+          use kube::CustomResource;
+          use schemars::JsonSchema;
+          use serde::{Deserialize, Serialize};
+
+          #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+          #[kube(group = "smoke.example.org", version = "v1", kind = "Smoke", namespaced, status = "SmokeStatus")]
+          pub struct SmokeSpec {
+              #[serde(default)]
+              pub ready: bool,
+          }
+
+          #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+          pub struct SmokeStatus {
+              #[serde(default)]
+              pub phase: String,
+          }
+
+          pub async fn reconcile_smoke(
+              obj: Arc<Smoke>,
+              api: &Api<Smoke>,
+              clock: &dyn Clock,
+          ) -> Result<ReconcileOutcome, String> {
+              run_finalizer(api, "smoke.example.org/fin", obj, |event| async move {
+                  match event {
+                      cupeler_kube_runtime::FinalizerEvent::Apply(s) => {
+                          let desired = SmokeStatus {
+                              phase: if s.spec.ready { "Ready".into() } else { "Pending".into() },
+                          };
+                          let _ = StatusPatcher::new(clock)
+                              .replace_if_changed(api, &s, &desired)
+                              .await
+                              .map_err(std::io::Error::other)?;
+                          Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+                      }
+                      cupeler_kube_runtime::FinalizerEvent::Cleanup(_) => {
+                          Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+                      }
+                  }
+              })
+              .await
+              .map_err(|e| e.to_string())
+          }
+          EOF
+          cat > "$smoke/tests/smoke.rs" <<'EOF'
+          use std::collections::BTreeMap;
+          use std::sync::Arc;
+          use cupeler_esr::{EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model_with_context};
+          use cupeler_k8s_model::{GvrSelector, InMemoryApiServer, KubeHarness, ManualClock, ObjectKey, ResourceRegistry};
+          use cupeler_kine_harness::ScratchPki;
+          use external_consumer_smoke::{Smoke, reconcile_smoke};
+          use kube::api::Api;
+          use serde_json::json;
+
+          #[derive(Clone, Debug)]
+          struct MiniWorld {
+              server: InMemoryApiServer,
+              clock: ManualClock,
+              dirty: bool,
+          }
+
+          impl EsrModel for MiniWorld {
+              type Context = KubeHarness;
+              type Step = ();
+              type StateKey = (bool, bool, bool);
+              type Observable = String;
+
+              fn state_key(&self) -> Result<Self::StateKey, Inconclusive> {
+                  let key = ObjectKey::namespaced(GvrSelector::new("smoke.example.org", "v1", "smokes"), "default", "s1");
+                  let obj = self.server.get_object(&key);
+                  let has_fin = obj.and_then(|o| o.pointer("/metadata/finalizers/0")).is_some();
+                  let ready = obj.and_then(|o| o.pointer("/status/phase")).and_then(|v| v.as_str()) == Some("Ready");
+                  Ok((has_fin, ready, self.dirty))
+              }
+
+              fn observable(&self) -> Self::Observable {
+                  let key = ObjectKey::namespaced(GvrSelector::new("smoke.example.org", "v1", "smokes"), "default", "s1");
+                  self.server
+                      .get_object(&key)
+                      .and_then(|o| o.pointer("/status/phase"))
+                      .and_then(|v| v.as_str())
+                      .unwrap_or("")
+                      .to_string()
+              }
+
+              fn enabled(&self) -> Vec<Self::Step> {
+                  if self.dirty { vec![()] } else { vec![] }
+              }
+
+              fn edge_kind(_step: &Self::Step) -> EdgeKind {
+                  EdgeKind::System
+              }
+
+              fn apply(&mut self, ctx: &mut Self::Context, _step: &Self::Step) -> Result<StepOutcome, Inconclusive> {
+                  self.server.reset_step_ledger();
+                  ctx.run_atomic(&mut self.server, &self.clock, &(), async |client, clk, ()| {
+                      let api: Api<Smoke> = Api::namespaced(client, "default");
+                      let obj = api.get("s1").await.expect("get");
+                      reconcile_smoke(Arc::new(obj), &api, clk).await.expect("reconcile");
+                  })?;
+                  let mutated = self.server.mutated_server();
+                  self.dirty = mutated;
+                  Ok(if mutated {
+                      StepOutcome::mutated()
+                  } else {
+                      StepOutcome::no_op()
+                  })
+              }
+
+              fn prepare_clean_start(&self) -> Self {
+                  let mut reg = ResourceRegistry::with_default_builtins();
+                  reg.register_crd(GvrSelector::new("smoke.example.org", "v1", "smokes"), "Smoke", true, true, BTreeMap::new());
+                  let mut server = InMemoryApiServer::new(reg);
+                  server.seed_object(
+                      ObjectKey::namespaced(GvrSelector::new("smoke.example.org", "v1", "smokes"), "default", "s1"),
+                      json!({"spec": {"ready": true}}),
+                  );
+                  Self { server, clock: ManualClock::new(1_700_000_000), dirty: true }
+              }
+          }
+
+          #[test]
+          fn external_consumer_runs_esr_and_kine_pki() {
+              let mut reg = ResourceRegistry::with_default_builtins();
+              reg.register_crd(GvrSelector::new("smoke.example.org", "v1", "smokes"), "Smoke", true, true, BTreeMap::new());
+              let mut server = InMemoryApiServer::new(reg);
+              server.seed_object(
+                  ObjectKey::namespaced(GvrSelector::new("smoke.example.org", "v1", "smokes"), "default", "s1"),
+                  json!({"spec": {"ready": true}}),
+              );
+              let mut harness = KubeHarness::new_paused("default");
+              let report = explore_model_with_context(
+                  MiniWorld { server, clock: ManualClock::new(1_700_000_000), dirty: true },
+                  &mut harness,
+                  ExploreConfig::default(),
+              );
+              report.assert_converges();
+              let _pki = ScratchPki::generate_for_localhost(1_700_000_000).expect("pki");
+          }
+          EOF
+          smoke_tree="$(cargo tree --manifest-path "$smoke/Cargo.toml" -e normal,features --offline)"
+          if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$smoke_tree"; then
+            echo "ERROR: external consumer normal deps enable test-harness/paused-time" >&2
+            exit 1
+          fi
+          if grep -qE 'tokio feature "test-util"' <<< "$smoke_tree"; then
+            echo "ERROR: external consumer normal deps enable tokio test-util" >&2
+            exit 1
+          fi
+          cargo test --manifest-path "$smoke/Cargo.toml" --offline
 
       - name: Build docs
         run: cargo doc --workspace --no-deps --all-features --locked
