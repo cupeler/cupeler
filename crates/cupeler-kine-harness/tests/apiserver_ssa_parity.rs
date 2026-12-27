@@ -460,6 +460,62 @@ async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
     )
     .await
     .expect("matching uid precondition must delete");
+
+    // 6. Omitting a list whose sole remaining item has a non-key field owned by another
+    //    manager leaves `null` and fails validation with 422 Invalid (matching kube-apiserver v1.34.3).
+    api.patch(
+        "p2",
+        &mgr_a,
+        &Patch::Apply(&json!({
+            "apiVersion": "parity.cupeler.org/v1",
+            "kind": "ParityItem",
+            "metadata": {"name": "p2"},
+            "spec": {
+                "replicas": 1,
+                "entries": [{"name": "e1", "v": 1}]
+            }
+        })),
+    )
+    .await
+    .expect("mgr-a create p2");
+
+    api.patch(
+        "p2",
+        &PatchParams {
+            field_manager: Some("u2".into()),
+            ..PatchParams::default()
+        },
+        &Patch::Merge(&json!({
+            "spec": {
+                "entries": [{"name": "e1", "v": 2}]
+            }
+        })),
+    )
+    .await
+    .expect("u2 merge patch p2");
+
+    let empty_err = api
+        .patch(
+            "p2",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p2"},
+                "spec": {
+                    "replicas": 1
+                }
+            })),
+        )
+        .await
+        .expect_err("omitting co-owned sole-item list must fail with 422");
+    assert!(
+        matches!(empty_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 Invalid on emptied co-owned list, got {empty_err:?}"
+    );
+    let p2_after = api.get("p2").await.expect("get p2");
+    assert_eq!(p2_after.spec.entries.len(), 1);
+    assert_eq!(p2_after.spec.entries[0].v, Some(2));
 }
 
 #[test]

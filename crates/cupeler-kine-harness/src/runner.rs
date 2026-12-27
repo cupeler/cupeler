@@ -110,7 +110,8 @@ pub fn reserve_two_loopback_ports() -> Result<(u16, u16), HarnessError> {
 }
 
 /// Writes `pki` PEM files and an admin `kubeconfig` pointing at `server_url`
-/// into `dir`.
+/// into `dir`. Private keys (`tls.key`, `sa.key`) and `kubeconfig` are written
+/// with mode `0600` on Unix.
 pub fn write_pki_files(
     dir: &Path,
     pki: &ScratchPki,
@@ -126,10 +127,10 @@ pub fn write_pki_files(
 
     fs::write(&ca_cert, pki.ca_cert_pem.as_bytes())?;
     fs::write(&server_cert, pki.server_cert_pem.as_bytes())?;
-    fs::write(&server_key, pki.server_key_pem.as_bytes())?;
+    write_secret_file(&server_key, pki.server_key_pem.as_bytes())?;
     fs::write(&sa_pub, pki.sa_pub_pem.as_bytes())?;
-    fs::write(&sa_key, pki.sa_key_pem.as_bytes())?;
-    fs::write(&kubeconfig, pki.render_kubeconfig(server_url).as_bytes())?;
+    write_secret_file(&sa_key, pki.sa_key_pem.as_bytes())?;
+    write_secret_file(&kubeconfig, pki.render_kubeconfig(server_url).as_bytes())?;
 
     Ok(PkiPaths {
         ca_cert,
@@ -141,11 +142,34 @@ pub fn write_pki_files(
     })
 }
 
+fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), HarnessError> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)?;
+        file.flush()?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)?;
+    }
+    Ok(())
+}
+
 /// Builds command-line arguments for launching `kine` backed by `db_path`.
 #[must_use]
 pub fn build_kine_args(db_path: &Path, kine_port: u16) -> Vec<String> {
     vec![
         format!("--listen-address=127.0.0.1:{kine_port}"),
+        "--metrics-bind-address=0".into(),
         format!("--endpoint=sqlite://{}", db_path.display()),
     ]
 }
@@ -193,9 +217,14 @@ pub struct LocalApiserver {
     kine_child: Option<Child>,
 }
 
+const STDERR_TAIL_BYTES: usize = 2048;
+
 impl LocalApiserver {
     /// Seeds `kine` SQLite state in a fresh temporary directory, spawns `kine`
     /// and `kube-apiserver`, and blocks until `/readyz` returns `200 OK`.
+    ///
+    /// Safe to invoke from both synchronous tests and inside an active Tokio
+    /// runtime (the internal readiness probe runs on a dedicated helper thread).
     pub fn start(
         config: LocalApiserverConfig,
         seed: &ClusterSnapshot,
@@ -219,12 +248,14 @@ impl LocalApiserver {
         let pki_paths = write_pki_files(tmpdir.path(), &pki, &server_url)?;
         let kubeconfig_path = pki_paths.kubeconfig.clone();
 
+        let kine_stderr_path = tmpdir.path().join("kine.stderr.log");
+        let kine_stderr_file = fs::File::create(&kine_stderr_path)?;
         let kine_args = build_kine_args(&db_path, kine_port);
         let kine_child = Command::new(&kine_exe)
             .args(&kine_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(kine_stderr_file))
             .spawn()
             .map_err(|err| HarnessError::Process {
                 process: "kine".into(),
@@ -246,10 +277,13 @@ impl LocalApiserver {
             SocketAddr::from(([127, 0, 0, 1], kine_port)),
             harness.kine_child.as_mut(),
             "kine",
+            &kine_stderr_path,
             config.startup_timeout,
             config.poll_interval,
         )?;
 
+        let apiserver_stderr_path = harness._tmpdir.path().join("apiserver.stderr.log");
+        let apiserver_stderr_file = fs::File::create(&apiserver_stderr_path)?;
         let apiserver_args = build_apiserver_args(
             apiserver_port,
             kine_port,
@@ -260,7 +294,7 @@ impl LocalApiserver {
             .args(&apiserver_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(apiserver_stderr_file))
             .spawn()
             .map_err(|err| HarnessError::Process {
                 process: "kube-apiserver".into(),
@@ -272,6 +306,7 @@ impl LocalApiserver {
             &harness.pki,
             &harness.server_url,
             harness.apiserver_child.as_mut(),
+            &apiserver_stderr_path,
             config.startup_timeout,
             config.poll_interval,
         )?;
@@ -333,13 +368,37 @@ fn terminate_child(mut child: Child) {
     let _ = child.wait();
 }
 
-fn check_not_exited(child: Option<&mut Child>, process: &str) -> Result<(), HarnessError> {
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+}
+
+fn format_with_stderr_tail(base: String, stderr_path: &Path) -> String {
+    let tail = read_log_tail(stderr_path, STDERR_TAIL_BYTES);
+    if tail.is_empty() {
+        base
+    } else {
+        format!("{base}; stderr: {tail}")
+    }
+}
+
+fn check_not_exited(
+    child: Option<&mut Child>,
+    process: &str,
+    stderr_path: &Path,
+) -> Result<(), HarnessError> {
     if let Some(c) = child
         && let Some(status) = c.try_wait()?
     {
         return Err(HarnessError::Process {
             process: process.to_string(),
-            message: format!("exited early with status {status}"),
+            message: format_with_stderr_tail(
+                format!("exited early with status {status}"),
+                stderr_path,
+            ),
         });
     }
     Ok(())
@@ -349,18 +408,22 @@ fn wait_for_tcp(
     addr: SocketAddr,
     mut child: Option<&mut Child>,
     process: &str,
+    stderr_path: &Path,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(), HarnessError> {
     let deadline = Instant::now() + timeout;
     loop {
-        check_not_exited(child.as_deref_mut(), process)?;
+        check_not_exited(child.as_deref_mut(), process, stderr_path)?;
         if TcpStream::connect_timeout(&addr, poll_interval).is_ok() {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout {
-                target: format!("{process} TCP socket {addr}"),
+                target: format_with_stderr_tail(
+                    format!("{process} TCP socket {addr}"),
+                    stderr_path,
+                ),
             });
         }
         std::thread::sleep(poll_interval);
@@ -371,43 +434,101 @@ fn wait_for_readyz(
     pki: &ScratchPki,
     server_url: &str,
     mut child: Option<&mut Child>,
+    stderr_path: &Path,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(), HarnessError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let _enter = rt.enter();
-    let cfg = pki.scratch_kube_config(server_url)?;
-    let client = kube::Client::try_from(cfg)
-        .map_err(|err| HarnessError::Crypto(format!("failed to build kube::Client: {err}")))?;
+    let pki_owned = pki.clone();
+    let url_owned = server_url.to_string();
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<Result<bool, HarnessError>>();
+
+    // Run the probe runtime on a dedicated OS thread so LocalApiserver::start
+    // can be called safely from inside an active Tokio runtime (#[tokio::test]).
+    let probe_thread = std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = res_tx.send(Err(HarnessError::Io(err)));
+                return;
+            }
+        };
+        let _enter = rt.enter();
+        let cfg = match pki_owned.scratch_kube_config(&url_owned) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+        };
+        let client = match kube::Client::try_from(cfg) {
+            Ok(client) => client,
+            Err(err) => {
+                let _ = res_tx.send(Err(HarnessError::Crypto(format!(
+                    "failed to build kube::Client: {err}"
+                ))));
+                return;
+            }
+        };
+        while req_rx.recv().is_ok() {
+            let ready = rt.block_on(async {
+                let req = http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("/readyz")
+                    .body(Vec::new())
+                    .ok()?;
+                tokio::time::timeout(
+                    poll_interval.max(Duration::from_millis(250)),
+                    client.request_text(req),
+                )
+                .await
+                .ok()?
+                .ok()
+            });
+            if res_tx.send(Ok(ready.is_some())).is_err() {
+                break;
+            }
+            if ready.is_some() {
+                break;
+            }
+        }
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
-        check_not_exited(child.as_deref_mut(), "kube-apiserver")?;
-        let ready = rt.block_on(async {
-            let req = http::Request::builder()
-                .method(http::Method::GET)
-                .uri("/readyz")
-                .body(Vec::new())
-                .ok()?;
-            tokio::time::timeout(
-                poll_interval.max(Duration::from_millis(250)),
-                client.request_text(req),
-            )
-            .await
-            .ok()?
-            .ok()
-        });
-        if ready.is_some() {
-            return Ok(());
+    let outcome = loop {
+        if let Err(err) = check_not_exited(child.as_deref_mut(), "kube-apiserver", stderr_path) {
+            break Err(err);
+        }
+        if req_tx.send(()).is_err() {
+            break Err(HarnessError::Process {
+                process: "kube-apiserver".into(),
+                message: "readiness probe thread exited unexpectedly".into(),
+            });
+        }
+        match res_rx.recv() {
+            Ok(Ok(true)) => break Ok(()),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => break Err(err),
+            Err(_) => {
+                break Err(HarnessError::Process {
+                    process: "kube-apiserver".into(),
+                    message: "readiness probe channel closed unexpectedly".into(),
+                });
+            }
         }
         if Instant::now() >= deadline {
-            return Err(HarnessError::Timeout {
-                target: "kube-apiserver /readyz".into(),
+            break Err(HarnessError::Timeout {
+                target: format_with_stderr_tail("kube-apiserver /readyz".into(), stderr_path),
             });
         }
         std::thread::sleep(poll_interval);
-    }
+    };
+    drop(req_tx);
+    let _ = probe_thread.join();
+    outcome
 }
 
 #[cfg(test)]
@@ -458,6 +579,21 @@ mod tests {
         ] {
             assert!(p.is_file(), "missing {}", p.display());
         }
+        #[cfg(unix)]
+        for secret_path in [&paths.server_key, &paths.sa_key, &paths.kubeconfig] {
+            let mode = fs::metadata(secret_path)
+                .expect("secret meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "secret file {} must be mode 0600, got {:o}",
+                secret_path.display(),
+                mode
+            );
+        }
 
         let db = dir.path().join("state.db");
         let kine_args = build_kine_args(&db, 2379);
@@ -465,6 +601,7 @@ mod tests {
             kine_args,
             vec![
                 "--listen-address=127.0.0.1:2379".to_string(),
+                "--metrics-bind-address=0".to_string(),
                 format!("--endpoint=sqlite://{}", db.display()),
             ]
         );
@@ -475,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn start_reports_missing_binary_early_exit_and_timeout() {
+    fn start_reports_missing_binary_early_exit_with_stderr_and_timeout() {
         let dir = TempDir::new().expect("tmpdir");
         let seed = ClusterSnapshot::default();
 
@@ -490,8 +627,9 @@ mod tests {
             Err(HarnessError::MissingBinary { .. })
         ));
 
-        // 2. Stub kine exits immediately -> HarnessError::Process.
-        let exit_bin = write_stub_script(dir.path(), "exit-kine", "exit 42");
+        // 2. Stub kine emits stderr and exits immediately -> HarnessError::Process includes stderr tail.
+        let exit_bin =
+            write_stub_script(dir.path(), "exit-kine", "echo boom-from-stub >&2\nexit 42");
         let exit_cfg = LocalApiserverConfig {
             kine_bin: exit_bin.to_string_lossy().into_owned(),
             apiserver_bin: exit_bin.to_string_lossy().into_owned(),
@@ -499,10 +637,18 @@ mod tests {
             poll_interval: Duration::from_millis(25),
             ..LocalApiserverConfig::default()
         };
-        assert!(matches!(
-            LocalApiserver::start(exit_cfg, &seed, &[]),
-            Err(HarnessError::Process { process, .. }) if process == "kine"
-        ));
+        let proc_err = match LocalApiserver::start(exit_cfg, &seed, &[]) {
+            Ok(_) => panic!("exiting kine stub must return Process error"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                &proc_err,
+                HarnessError::Process { process, message }
+                    if process == "kine" && message.contains("boom-from-stub")
+            ),
+            "unexpected error: {proc_err}"
+        );
 
         // 3. Stub kine sleeps without binding -> HarnessError::Timeout.
         let sleep_bin = write_stub_script(dir.path(), "sleep-kine", "sleep 10");
@@ -517,5 +663,35 @@ mod tests {
             LocalApiserver::start(timeout_cfg, &seed, &[]),
             Err(HarnessError::Timeout { .. })
         ));
+    }
+
+    #[test]
+    fn wait_for_readyz_works_inside_active_tokio_runtime() {
+        let dir = TempDir::new().expect("tmpdir");
+        let stderr_path = dir.path().join("api.stderr.log");
+        fs::write(&stderr_path, b"startup-note").expect("write stderr");
+        let port = reserve_loopback_port().expect("ephemeral port");
+        let pki = ScratchPki::generate_for_localhost(1_700_000_000).expect("pki");
+        let url = format!("https://127.0.0.1:{port}");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let err = rt.block_on(async {
+            wait_for_readyz(
+                &pki,
+                &url,
+                None,
+                &stderr_path,
+                Duration::from_millis(100),
+                Duration::from_millis(25),
+            )
+            .expect_err("closed port must time out without panicking")
+        });
+        assert!(
+            matches!(&err, HarnessError::Timeout { target } if target.contains("startup-note")),
+            "unexpected error: {err}"
+        );
     }
 }

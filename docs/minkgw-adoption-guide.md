@@ -22,18 +22,22 @@ Keep `cupeler-esr`, `cupeler-k8s-model/test-harness`,
 `[dev-dependencies]` so production binaries never pull `tokio/test-util` or
 in-memory test servers:
 
+Note: the `0.1.0` crates are not yet published on crates.io. Until publication,
+depend on them via `git = "https://github.com/cupeler/cupeler"` (optionally
+pinned to a `rev`); switch to `version = "0.1.0"` once published:
+
 ```toml
 # crates/minkgw-controller/Cargo.toml
 [dependencies]
-cupeler-k8s-model = { version = "0.1.0" } # default features only: zero async/TLS/HTTP
-cupeler-kube-runtime = { version = "0.1.0" }
+cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler" } # default features only: zero async/TLS/HTTP
+cupeler-kube-runtime = { git = "https://github.com/cupeler/cupeler" }
 k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
 kube = { version = "5", default-features = false, features = ["derive", "client", "runtime"] }
 
 [dev-dependencies]
-cupeler-esr = { version = "0.1.0" }
-cupeler-k8s-model = { version = "0.1.0", features = ["paused-time"] }
-cupeler-kine-harness = { version = "0.1.0" }
+cupeler-esr = { git = "https://github.com/cupeler/cupeler" }
+cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler", features = ["paused-time"] }
+cupeler-kine-harness = { git = "https://github.com/cupeler/cupeler" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 

@@ -2151,7 +2151,7 @@ impl InMemoryApiServer {
             .collect();
 
         let mut removed_paths = Vec::new();
-        if let Err(err) = prune_ssa_omitted(
+        match prune_ssa_omitted(
             &self.registry,
             &reg.gvr,
             ensure_object(&mut after),
@@ -2162,9 +2162,15 @@ impl InMemoryApiServer {
             "",
             &mut removed_paths,
         ) {
-            let msg = err.0.clone();
-            self.latch_modeling_gap(err);
-            return status_response(500, "InternalError", &msg);
+            Ok(()) => {}
+            Err(PruneError::Inconclusive(err)) => {
+                let msg = err.0.clone();
+                self.latch_modeling_gap(err);
+                return status_response(500, "InternalError", &msg);
+            }
+            Err(PruneError::Invalid(msg)) => {
+                return status_response(422, "Invalid", &msg);
+            }
         }
 
         if !removed_paths.is_empty() {
@@ -4735,6 +4741,17 @@ fn record_update_ownership(
     }
 }
 
+enum PruneError {
+    Inconclusive(Inconclusive),
+    Invalid(String),
+}
+
+impl From<Inconclusive> for PruneError {
+    fn from(err: Inconclusive) -> Self {
+        Self::Inconclusive(err)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prune_ssa_omitted(
     registry: &ResourceRegistry,
@@ -4746,7 +4763,7 @@ fn prune_ssa_omitted(
     norm_ptr: &str,
     fields_path: &str,
     removed_paths: &mut Vec<String>,
-) -> Result<(), Inconclusive> {
+) -> Result<(), PruneError> {
     for (fkey, old_val) in old_fields {
         let Some(field_name) = fkey.strip_prefix("f:") else {
             continue;
@@ -4769,6 +4786,7 @@ fn prune_ssa_omitted(
                     && !os.is_empty()
                 {
                     if let Some(live_obj) = live_val.as_object_mut() {
+                        let was_non_empty = !live_obj.is_empty();
                         prune_ssa_omitted(
                             registry,
                             gvr,
@@ -4780,7 +4798,13 @@ fn prune_ssa_omitted(
                             &child_fields_path,
                             removed_paths,
                         )?;
+                        if was_non_empty && live_obj.is_empty() {
+                            return Err(PruneError::Invalid(format!(
+                                "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
+                            )));
+                        }
                     } else if let Some(live_arr) = live_val.as_array_mut() {
+                        let was_non_empty = !live_arr.is_empty();
                         prune_ssa_array(
                             registry,
                             gvr,
@@ -4792,6 +4816,11 @@ fn prune_ssa_omitted(
                             &child_fields_path,
                             removed_paths,
                         )?;
+                        if was_non_empty && live_arr.is_empty() {
+                            return Err(PruneError::Invalid(format!(
+                                "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
+                            )));
+                        }
                     }
                 }
             } else if let (Some(os), Some(Value::Object(live_obj))) =
@@ -4874,7 +4903,7 @@ fn prune_ssa_array(
     norm_ptr: &str,
     fields_path: &str,
     removed_paths: &mut Vec<String>,
-) -> Result<(), Inconclusive> {
+) -> Result<(), PruneError> {
     let topo = registry.list_topology(gvr, norm_ptr).ok_or_else(|| {
         Inconclusive(format!("unknown SSA list topology at {norm_ptr} for {gvr}"))
     })?;

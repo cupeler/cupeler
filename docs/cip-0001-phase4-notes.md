@@ -3,7 +3,14 @@
 - **Branch:** `antigravity/cip-0001-phase4-kine-harness-and-audit`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
 - **Downstream Guide:** [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md)
-- **Status:** Implemented and verified locally; opening PR.
+- **Status:** Phase 4 in progress — workspace extraction and Round 1 review fixes complete; remaining items listed below.
+
+## Remaining Work to Complete CIP-0001 Phase 4
+
+1. **`minkgw/minkgw` prototype adoption:** validate the extracted crates end-to-end against `minkgw-controller` / `minkgw-model-check` following [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md).
+2. **`0.1.0` crates.io publication:** publish `cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness` (`cupeler-k8s-model`'s `cupeler-types` dev-dependency now uses a path-only declaration so packaging omits the unversioned workspace ref).
+3. **Packaged-crate CI smoke check:** once published (or using `cargo package`), verify an external consumer resolves `version = "0.1.0"` cleanly without path overrides.
+4. **Optional checksum-pinned live apiserver CI job:** add an opt-in or scheduled CI job downloading checksum-pinned `kine` + `kube-apiserver` binaries to run `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`.
 
 ## Deliverables
 
@@ -35,12 +42,24 @@
 - Expanded CI `Check dev-only feature isolation` loop to 6 packages (`cupeler`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, `cupeler-kube-runtime`, `cupeler-kine-harness`) plus `cupeler-k8s-model --no-default-features`.
 - Added CI `Check external consumer smoke build` (`x86_64`) verifying standalone path-dependency consumption, normal-dep feature isolation, `run_finalizer` + `StatusPatcher` + `KubeHarness::new_paused` + `ScratchPki::generate_for_localhost`.
 - Added `readme = "README.md"` and `## Versioning & MSRV` (`0.1.0`, Rust `1.100.1`, Edition 2024, `#![forbid(unsafe_code)]`) to all 4 library crates (`cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, `cupeler-kine-harness`).
-- Updated root `README.md` (`## Workspace Crates` table with all 9 crates), `crates/cupeler-k8s-model/README.md` (accurate SSA parity status), `docs/cip-0001-lib.md` (status: Implemented), and added `docs/minkgw-adoption-guide.md`.
+- Updated root `README.md` (`## Workspace Crates` table with all 9 crates), `crates/cupeler-k8s-model/README.md` (accurate SSA parity status), `docs/cip-0001-lib.md` (status: Phase 4 in progress), and added `docs/minkgw-adoption-guide.md`.
 
 ## Additional Fixes Discovered During Verification
 
 - **`BlockingReconcileError` / `ReconcileTaskError` `Error::source()` forwarding:** `#[error(transparent)]` bypassed `Error::source()` lookup in `is_leadership_lost_err`, causing `reconcile_errors_total` to bump on `LeadershipLost` (caught by the new `concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_lost_errors` test). Switched both enums to `#[error("{0}")]` with `#[source]` on `BlockingReconcileError::Reconcile` and updated `run_blocking_inner` / `run_blocking_with_context` to record exact `exec_duration` (excluding mutex lock wait) on `Reconcile` and `Join` error paths too.
 - **`reserve_two_loopback_ports`:** holds the first loopback `TcpListener` open while binding the second in `LocalApiserver::start` so `kine_port` and `apiserver_port` cannot collide.
+
+## Review Fixes (Round 1)
+
+- **`PRRT_kwDOWTgljc7JSCXK` (Astra blocking + Claude nit):** added per-invocation `lock_wait` slot on `ReconcileContext` (avoiding cross-task overwrite of shared `metrics.last_lock_wait_ms`), converted `Err` inside `spawn_blocking` to `BlockingReconcileError::LeadershipLost` when `!epoch_for_blocking.is_active()` (preserving `Ok` results), and matched `!rctx.epoch.is_active()` in `run_controller_epoch`. Added `mid_closure_leadership_loss_converts_err_only_and_skips_error_metric`.
+- **`PRRT_kwDOWTgljc7JSbDx` (Claude blocking):** passed `--metrics-bind-address=0` to `kine` to avoid `:8080` collisions in parallel live runs, and captured `kine.stderr.log` / `apiserver.stderr.log` tails (up to 2048 bytes) in `HarnessError::Process` and `HarnessError::Timeout`.
+- **`PRRT_kwDOWTgljc7JSbD2` (Claude blocking):** changed `docs/cip-0001-lib.md` status from `Implemented` to `Phase 4 in progress` with explicit remaining work, and changed `cupeler-k8s-model`'s `cupeler-types` dev-dependency from `workspace = true` to `{ path = "../cupeler-types" }`.
+- **`PRRT_kwDOWTgljc7JSbD7` (Claude P3):** updated `docs/minkgw-adoption-guide.md` to show `git = "https://github.com/cupeler/cupeler"` dependencies until `0.1.0` is published on crates.io.
+- **`PRRT_kwDOWTgljc7JSbD_` (Claude P2):** added `PruneError::{Inconclusive, Invalid}` in `cupeler-k8s-model/src/api_server.rs` so omitting a co-owned field that would empty a previously non-empty list/object returns `422 Invalid` matching `kube-apiserver v1.34.3`; updated `round3_per_element_list_update_ownership_diffing` step 6 and added parity case 6 in `apiserver_ssa_parity.rs`.
+- **`PRRT_kwDOWTgljc7JSbEB` (Claude P3):** documented `/scale` `managedFields` tracking nuance and `DeleteOptions.preconditions` `400` vs `500` difference in `crates/cupeler-k8s-model/README.md`.
+- **`PRRT_kwDOWTgljc7JSbEE` (Claude P3):** tightened `concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_lost_errors` to sleep `300ms` and assert `lock_wait_ms >= 250` and `(250..500).contains(&exec_ms)`.
+- **`PRRT_kwDOWTgljc7JSbEF` (Claude P3):** moved `wait_for_readyz`'s internal Tokio runtime onto a dedicated `std::thread::spawn` communicating via `std::sync::mpsc` so `LocalApiserver::start` does not panic when called inside an active Tokio runtime; added `wait_for_readyz_works_inside_active_tokio_runtime`.
+- **`PRRT_kwDOWTgljc7JSbEG` (Claude P3):** wrote `tls.key`, `sa.key`, and `kubeconfig` with mode `0o600` on Unix via `write_secret_file` and asserted permissions in unit tests.
 
 ## Verification Results
 
@@ -49,10 +68,10 @@
 - Dev-only feature isolation (`cargo tree` for `cupeler`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, `cupeler-kube-runtime`, `cupeler-kine-harness`, and `cupeler-k8s-model --no-default-features`): PASS
 - External consumer smoke build (offline standalone crate with `cupeler-k8s-model` default features + `cupeler-kube-runtime` in `[dependencies]`, `cupeler-esr` + `cupeler-k8s-model/paused-time` + `cupeler-kine-harness` in `[dev-dependencies]`): PASS
 - Dockerfile builder stage inputs check (`cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"`): PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**418 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 27, `cupeler-kine-harness` 12 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 7, `cupeler-sandbox` 30, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**420 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 27, `cupeler-kine-harness` 13 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 8, `cupeler-sandbox` 30, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `cargo run -p cupeler-esr --example job_lease --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
 - `cargo check --offline --locked --bin cupeler`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.13% lines** [33,898/36,794], **92.07% regions**)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.13% lines** [34,049/36,957], **92.03% regions**)
 - `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed)

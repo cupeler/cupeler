@@ -4628,8 +4628,9 @@ fn round3_per_element_list_update_ownership_diffing() {
             .any(|e| e["name"] == "e2" && e["val"] == "b2")
     );
 
-    // 6. Partial item edit of only non-key field `val` does not retain the item when `mgr-a` omits it
-    // (structured-merge-diff v6.3.0 requires another manager to own the merge key fields or `.`).
+    // 6. Partial item edit of only non-key field `val`: omitting the list drops the sole
+    // item while `user` still owns a nested field, leaving `null` and failing CRD validation
+    // with 422 Invalid (matching kube-apiserver v1.34.3).
     let p_key = ObjectKey::namespaced(widget_gvr(), "default", "partial-elem");
     assert_eq!(
         server
@@ -4674,11 +4675,11 @@ fn round3_per_element_list_update_ownership_diffing() {
                 &clock,
             )
             .status,
-        200
+        422
     );
     assert_eq!(
         server.get_object(&p_key).unwrap()["spec"]["mapEntries"],
-        json!([])
+        json!([{"name": "e1", "val": "v2", "extra": "drop-me"}])
     );
 }
 

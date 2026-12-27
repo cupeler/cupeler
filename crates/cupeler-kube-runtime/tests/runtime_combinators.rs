@@ -939,7 +939,7 @@ fn concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_l
                         async move {
                             let state = Arc::clone(&ctx.state);
                             let report = run_blocking_with_context(&ctx, state, |_guard, _epoch| {
-                                std::thread::sleep(Duration::from_millis(120));
+                                std::thread::sleep(Duration::from_millis(300));
                                 Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
                             })
                             .await?;
@@ -965,12 +965,12 @@ fn concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_l
         let lock_wait_ms = metrics.last_lock_wait_ms.load(Ordering::Relaxed);
         let exec_ms = metrics.last_reconcile_duration_ms.load(Ordering::Relaxed);
         assert!(
-            lock_wait_ms >= 100,
-            "second reconcile must report lock wait >= 100ms, got {lock_wait_ms}"
+            lock_wait_ms >= 250,
+            "second reconcile must report lock wait >= 250ms, got {lock_wait_ms}"
         );
         assert!(
-            exec_ms < 250,
-            "exec duration must exclude lock wait (< 250ms), got {exec_ms}"
+            (250..500).contains(&exec_ms),
+            "exec duration must reflect ~300ms work and exclude lock wait (250..500ms), got {exec_ms}"
         );
         assert_eq!(metrics.reconcile_errors_total.load(Ordering::Relaxed), 0);
 
@@ -1062,6 +1062,151 @@ fn concurrency_two_separates_lock_wait_from_exec_duration_and_skips_leadership_l
             sup_metrics.reconcile_errors_total.load(Ordering::Relaxed),
             0,
             "LeadershipLost must not increment reconcile_errors_total"
+        );
+        let _ = stop_tx.send(true);
+        sup.await.unwrap();
+    });
+}
+
+#[test]
+fn mid_closure_leadership_loss_converts_err_only_and_skips_error_metric() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dummy_svc = service_fn(move |req: Request<Body>| async move {
+            let query = req.uri().query().unwrap_or("");
+            if query.contains("watch=true") {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMapList",
+                "metadata": {"resourceVersion": "1"},
+                "items": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "cm-1", "namespace": "default"}
+                }]
+            });
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(Bytes::from(body.to_string())))
+                .unwrap())
+        });
+        let dummy_client = kube::Client::new(dummy_svc, "default");
+
+        // 1. Mid-closure revocation + plain Err -> BlockingReconcileError::LeadershipLost.
+        let slot1 = ActiveEpochSlot::new();
+        let epoch1 = slot1.activate_new();
+        let ctx1 = ReconcileContext::new(
+            dummy_client.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            epoch1.clone(),
+            Arc::new(RuntimeMetrics::with_prefix("mid_ll_1")),
+        );
+        let state1 = Arc::clone(&ctx1.state);
+        let res1 = run_blocking_with_context(&ctx1, state1, |_guard, ep| {
+            ep.revoke();
+            Err::<(), _>(std::io::Error::other("simulated transient failure"))
+        })
+        .await;
+        assert!(
+            matches!(
+                res1,
+                Err(cupeler_kube_runtime::BlockingReconcileError::LeadershipLost(_))
+            ),
+            "expected LeadershipLost on Err after mid-closure revoke, got {res1:?}"
+        );
+
+        // 2. Mid-closure revocation + Ok -> Ok preserved intact.
+        let slot2 = ActiveEpochSlot::new();
+        let epoch2 = slot2.activate_new();
+        let ctx2 = ReconcileContext::new(
+            dummy_client.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            epoch2.clone(),
+            Arc::new(RuntimeMetrics::with_prefix("mid_ll_2")),
+        );
+        let state2 = Arc::clone(&ctx2.state);
+        let res2 = run_blocking_with_context(&ctx2, state2, |_guard, ep| {
+            ep.revoke();
+            Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+        })
+        .await;
+        assert!(
+            matches!(res2, Ok(ref report) if matches!(report.value, ReconcileOutcome::AwaitChange)),
+            "expected Ok to be preserved after mid-closure revoke, got {res2:?}"
+        );
+
+        // 3. Through run_leader_supervisor: mid-closure revoke + plain Err must NOT bump reconcile_errors_total.
+        let sup_metrics = Arc::new(RuntimeMetrics::with_prefix("sup_mid_ll"));
+        let epoch_slot = ActiveEpochSlot::new();
+        let (leader_tx, leader_rx) = watch::channel(false);
+        let (_health_tx, health_rx) = watch::channel(true);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_c = Arc::clone(&entered);
+        let sup = tokio::spawn(run_leader_supervisor::<
+            ConfigMap,
+            _,
+            _,
+            _,
+            cupeler_kube_runtime::BlockingReconcileError<std::io::Error>,
+        >(
+            leader_rx,
+            health_rx,
+            epoch_slot.clone(),
+            stop_rx,
+            dummy_client.clone(),
+            epoch_slot.guard_client(dummy_client),
+            Some("default".into()),
+            1,
+            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(
+                move |_obj, ctx: ReconcileContext<Arc<tokio::sync::Mutex<()>>>| {
+                    let entered = Arc::clone(&entered_c);
+                    async move {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let state = Arc::clone(&ctx.state);
+                        let report = run_blocking_with_context(&ctx, state, |_guard, ep| {
+                            ep.revoke();
+                            Err::<ReconcileOutcome, _>(std::io::Error::other(
+                                "mid-closure error after epoch loss",
+                            ))
+                        })
+                        .await?;
+                        Ok(report.value)
+                    }
+                },
+            ),
+            Arc::clone(&sup_metrics),
+            1,
+        ));
+
+        let _ = leader_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while entered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reconcile invoked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            sup_metrics.reconcile_errors_total.load(Ordering::Relaxed),
+            0,
+            "mid-closure LeadershipLost must not increment reconcile_errors_total"
         );
         let _ = stop_tx.send(true);
         sup.await.unwrap();

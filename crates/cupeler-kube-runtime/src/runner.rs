@@ -119,10 +119,11 @@ pub struct ReconcileContext<C> {
     /// Shared runtime metrics handle.
     pub metrics: Arc<RuntimeMetrics>,
     exec_duration: Arc<std::sync::Mutex<Option<Duration>>>,
+    lock_wait: Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 impl<C> ReconcileContext<C> {
-    /// Creates a new [`ReconcileContext`] with an empty execution-duration slot.
+    /// Creates a new [`ReconcileContext`] with empty per-invocation timing slots.
     #[must_use]
     pub fn new(
         client: kube::Client,
@@ -136,6 +137,7 @@ impl<C> ReconcileContext<C> {
             epoch,
             metrics,
             exec_duration: Arc::new(std::sync::Mutex::new(None)),
+            lock_wait: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -151,6 +153,18 @@ impl<C> ReconcileContext<C> {
         guard.take()
     }
 
+    /// Records the mutex/queue lock wait duration for this reconciliation
+    /// invocation.
+    pub fn record_lock_wait(&self, duration: Duration) {
+        let mut guard = self.lock_wait.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(duration);
+    }
+
+    fn take_lock_wait(&self) -> Option<Duration> {
+        let mut guard = self.lock_wait.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
     fn with_fresh_invocation(&self) -> Self
     where
         C: Clone,
@@ -161,6 +175,7 @@ impl<C> ReconcileContext<C> {
             epoch: self.epoch.clone(),
             metrics: Arc::clone(&self.metrics),
             exec_duration: Arc::new(std::sync::Mutex::new(None)),
+            lock_wait: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -173,6 +188,7 @@ impl<C: Clone> Clone for ReconcileContext<C> {
             epoch: self.epoch.clone(),
             metrics: Arc::clone(&self.metrics),
             exec_duration: Arc::clone(&self.exec_duration),
+            lock_wait: Arc::clone(&self.lock_wait),
         }
     }
 }
@@ -227,6 +243,7 @@ async fn run_blocking_inner<T, R, E, F>(
 ) -> (
     Result<BlockingReconcileReport<R>, BlockingReconcileError<E>>,
     Option<Duration>,
+    Option<Duration>,
 )
 where
     T: Send + 'static,
@@ -237,6 +254,7 @@ where
     if !epoch.is_active() {
         return (
             Err(BlockingReconcileError::LeadershipLost(LeadershipLostError)),
+            None,
             None,
         );
     }
@@ -249,6 +267,7 @@ where
     if !epoch.is_active() {
         return (
             Err(BlockingReconcileError::LeadershipLost(LeadershipLostError)),
+            Some(lock_wait),
             None,
         );
     }
@@ -260,7 +279,13 @@ where
             return Err(BlockingReconcileError::LeadershipLost(LeadershipLostError));
         }
         let mut guard = guard;
-        f(&mut guard, &epoch_for_blocking).map_err(BlockingReconcileError::Reconcile)
+        match f(&mut guard, &epoch_for_blocking) {
+            Ok(val) => Ok(val),
+            Err(_) if !epoch_for_blocking.is_active() => {
+                Err(BlockingReconcileError::LeadershipLost(LeadershipLostError))
+            }
+            Err(err) => Err(BlockingReconcileError::Reconcile(err)),
+        }
     })
     .await;
     let exec_duration = exec_started.elapsed();
@@ -272,6 +297,7 @@ where
                 lock_wait,
                 exec_duration,
             }),
+            Some(lock_wait),
             Some(exec_duration),
         ),
         Ok(Err(err)) => {
@@ -280,10 +306,11 @@ where
             } else {
                 Some(exec_duration)
             };
-            (Err(err), recorded)
+            (Err(err), Some(lock_wait), recorded)
         }
         Err(err) => (
             Err(BlockingReconcileError::Join(err.to_string())),
+            Some(lock_wait),
             Some(exec_duration),
         ),
     }
@@ -323,7 +350,11 @@ where
     E: Send + 'static,
     F: FnOnce(&mut T, &LeadershipEpoch) -> Result<R, E> + Send + 'static,
 {
-    let (res, exec_duration) = run_blocking_inner(state, &ctx.epoch, &ctx.metrics, f).await;
+    let (res, lock_wait, exec_duration) =
+        run_blocking_inner(state, &ctx.epoch, &ctx.metrics, f).await;
+    if let Some(lw) = lock_wait {
+        ctx.record_lock_wait(lw);
+    }
     if let Some(d) = exec_duration {
         ctx.record_exec_duration(d);
     }
@@ -490,20 +521,19 @@ async fn run_controller_epoch<K, C, F, ReconcileFut, E>(
                     .take_exec_duration()
                     .unwrap_or_else(|| started.elapsed());
                 let lock_wait_ms = rctx
-                    .metrics
-                    .last_lock_wait_ms
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                    .take_lock_wait()
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                 match res {
                     Ok(outcome) => {
                         rctx.metrics.record_reconcile_success(outcome, elapsed);
                         Ok(Action::from(outcome))
                     }
-                    Err(err) if is_leadership_lost_err(&err) => {
+                    Err(err) if is_leadership_lost_err(&err) || !rctx.epoch.is_active() => {
                         tracing::debug!(
                             namespace = %ns,
                             name = %name,
                             lock_wait_ms,
-                            "aborting queued reconcile after leadership loss"
+                            "aborting reconcile after leadership loss"
                         );
                         Ok(Action::await_change())
                     }

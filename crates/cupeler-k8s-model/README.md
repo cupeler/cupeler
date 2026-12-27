@@ -94,13 +94,19 @@ are required.
 - **SSA parity status:** Server-Side Apply and `Update` `managedFields`
   tracking (including `decodeLiveOrNew` starting-manager handling, per-element
   `MapByKeys`/`Set` update diffs, `MapByKeys` item retention requiring merge key
-  field ownership or `.` matching `structured-merge-diff v6.3.0`, strict
-  `DeleteOptions.preconditions` typing, custom-resource `/scale` RV-less
-  updates, and whole-object `managed.is_empty()` checks for
-  `before-first-apply`) are exercised offline against `InMemoryApiServer` in
-  CI via `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
-  `StatusPatcher::with_ssa`). The matching live `kine` + `kube-apiserver` test
-  in that file is marked `#[ignore]` and runs opt-in via
+  field ownership or `.` matching `structured-merge-diff v6.3.0`, returning
+  `422 Invalid` when omitting a co-owned field would empty a previously
+  non-empty list or object, strict `DeleteOptions.preconditions` typing
+  (returns `400` in the model; `kube-apiserver` returns `500`, rejecting either
+  way), custom-resource `/scale` RV-less updates, and whole-object
+  `managed.is_empty()` checks for `before-first-apply`) are exercised offline
+  against `InMemoryApiServer` in CI via
+  `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
+  `StatusPatcher::with_ssa`). Known nuance: `/scale` `managedFields` tracking
+  models stricter built-in HPA conflict behavior across both custom resources
+  and `apps/v1/deployments` rather than every version-specific `ScaleREST`
+  ownership quirk. The matching live `kine` + `kube-apiserver` test in that
+  file is marked `#[ignore]` and runs opt-in via
   `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`
   when `kine` and `kube-apiserver` binaries are installed.
 - **Per-resource `generation`, unconditional updates, and graceful deletion:**
