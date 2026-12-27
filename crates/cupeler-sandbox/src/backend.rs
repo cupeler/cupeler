@@ -50,6 +50,20 @@ pub enum SandboxError {
     },
 }
 
+impl From<cupeler_kine_harness::HarnessError> for SandboxError {
+    fn from(err: cupeler_kine_harness::HarnessError) -> Self {
+        match err {
+            cupeler_kine_harness::HarnessError::Storage(e) => Self::Storage(e),
+            cupeler_kine_harness::HarnessError::Serialization(e) => Self::Serialization(e),
+            cupeler_kine_harness::HarnessError::InvalidManifest(e) => Self::InvalidManifest(e),
+            cupeler_kine_harness::HarnessError::MissingNamespace(ns) => Self::MissingNamespace(ns),
+            cupeler_kine_harness::HarnessError::Crypto(e) => Self::Crypto(e),
+            cupeler_kine_harness::HarnessError::Io(e) => Self::Io(e.to_string()),
+            other => Self::Api(other.to_string()),
+        }
+    }
+}
+
 /// Request to provision a disposable scratch control plane for an assay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxRequest {

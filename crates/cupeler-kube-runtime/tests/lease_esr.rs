@@ -135,6 +135,14 @@ enum NodeKey {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PendingFault {
+    None,
+    Get500,
+    WriteConflict409,
+    LostWrite500,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LeaseWorldKey {
     lease_exists: bool,
@@ -142,7 +150,7 @@ struct LeaseWorldKey {
     holder: HolderKind,
     renew_is_now: bool,
     nodes: [NodeKey; 2],
-    pending_fault: bool,
+    pending_fault: PendingFault,
     faults_left: u8,
     releases_left: u8,
     crashes_left: u8,
@@ -179,6 +187,8 @@ enum LeaseStep {
     CrashNode(NodeId),
     RestartNode(NodeId),
     InjectTransientError,
+    InjectWriteConflict409,
+    InjectLostWrite500,
     AdvanceTime,
 }
 
@@ -187,7 +197,8 @@ struct LeaseEsrModel {
     server: InMemoryApiServer,
     clock: ManualClock,
     nodes: [NodeModel; 2],
-    pending_fault: bool,
+    pending_fault: PendingFault,
+    enable_write_faults: bool,
     faults_left: u8,
     releases_left: u8,
     crashes_left: u8,
@@ -203,6 +214,24 @@ impl LeaseEsrModel {
         crashes_left: u8,
         restarts_left: u8,
     ) -> Self {
+        Self::with_fault_mode(
+            mutant,
+            false,
+            faults_left,
+            releases_left,
+            crashes_left,
+            restarts_left,
+        )
+    }
+
+    fn with_fault_mode(
+        mutant: MutantMode,
+        enable_write_faults: bool,
+        faults_left: u8,
+        releases_left: u8,
+        crashes_left: u8,
+        restarts_left: u8,
+    ) -> Self {
         let now_secs = 1_700_000_000;
         let clock = ManualClock::new(now_secs);
         let server = InMemoryApiServer::new(ResourceRegistry::with_default_builtins());
@@ -213,7 +242,8 @@ impl LeaseEsrModel {
                 NodeModel::fresh(NodeId::A, now_secs),
                 NodeModel::fresh(NodeId::B, now_secs),
             ],
-            pending_fault: false,
+            pending_fault: PendingFault::None,
+            enable_write_faults,
             faults_left,
             releases_left,
             crashes_left,
@@ -376,17 +406,13 @@ impl LeaseEsrModel {
         // LeaseElector polls via GET/CREATE/REPLACE and never consumes watch streams.
         while self.server.pop_watch(&lease_gvr()).is_some() {}
         if !early_deadline_bail {
-            self.pending_fault = false;
+            self.server.clear_faults();
+            self.pending_fault = PendingFault::None;
         }
 
         let node = self.node_mut(id);
         node.elector = next_state;
-        node.epoch_active = if is_leader {
-            true
-        } else {
-            let _ = slot_active;
-            false
-        };
+        node.epoch_active = if is_leader { true } else { slot_active };
         let new_next_step = now_secs.saturating_add(RETRY_PERIOD_SECS);
         node.next_step_at_secs = new_next_step;
 
@@ -447,7 +473,8 @@ impl LeaseEsrModel {
         )?;
         // LeaseElector polls via GET/CREATE/REPLACE and never consumes watch streams.
         while self.server.pop_watch(&lease_gvr()).is_some() {}
-        self.pending_fault = false;
+        self.server.clear_faults();
+        self.pending_fault = PendingFault::None;
 
         let node = self.node_mut(id);
         node.elector = next_state;
@@ -571,8 +598,13 @@ impl EsrModel for LeaseEsrModel {
                 }
             }
         }
-        if self.faults_left > 0 && !self.pending_fault {
-            steps.push(LeaseStep::InjectTransientError);
+        if self.faults_left > 0 && self.pending_fault == PendingFault::None {
+            if self.enable_write_faults {
+                steps.push(LeaseStep::InjectWriteConflict409);
+                steps.push(LeaseStep::InjectLostWrite500);
+            } else {
+                steps.push(LeaseStep::InjectTransientError);
+            }
         }
 
         if !self.any_node_due() && self.nodes.iter().any(|n| n.alive) {
@@ -588,7 +620,9 @@ impl EsrModel for LeaseEsrModel {
             LeaseStep::ReleaseNode(_)
             | LeaseStep::CrashNode(_)
             | LeaseStep::RestartNode(_)
-            | LeaseStep::InjectTransientError => EdgeKind::User,
+            | LeaseStep::InjectTransientError
+            | LeaseStep::InjectWriteConflict409
+            | LeaseStep::InjectLostWrite500 => EdgeKind::User,
         }
     }
 
@@ -617,7 +651,21 @@ impl EsrModel for LeaseEsrModel {
             LeaseStep::InjectTransientError => {
                 self.server
                     .inject_fault(ApiFault::ServerError500, false, Some(1));
-                self.pending_fault = true;
+                self.pending_fault = PendingFault::Get500;
+                self.faults_left = self.faults_left.saturating_sub(1);
+                Ok(StepOutcome::no_op())
+            }
+            LeaseStep::InjectWriteConflict409 => {
+                self.server
+                    .inject_write_fault(ApiFault::Conflict409, true, Some(1));
+                self.pending_fault = PendingFault::WriteConflict409;
+                self.faults_left = self.faults_left.saturating_sub(1);
+                Ok(StepOutcome::no_op())
+            }
+            LeaseStep::InjectLostWrite500 => {
+                self.server
+                    .inject_write_fault(ApiFault::ServerError500, false, Some(1));
+                self.pending_fault = PendingFault::LostWrite500;
                 self.faults_left = self.faults_left.saturating_sub(1);
                 Ok(StepOutcome::no_op())
             }
@@ -649,17 +697,12 @@ impl EsrModel for LeaseEsrModel {
         if a.alive && b.alive && a.elector.currently_leader && b.elector.currently_leader {
             return Some("mutual exclusion violated: both nodes hold leadership".into());
         }
-        let now = self.clock.now_unix_secs();
         for n in &self.nodes {
             if n.alive && n.elector.currently_leader {
                 if !n.epoch_active {
                     return Some(format!("{} is leader with inactive epoch", n.id.identity()));
                 }
-                if let Some(dl) = n.elector.renew_deadline_at {
-                    if now >= dl.as_secs() {
-                        // A leader may temporarily be past deadline only until its next due step runs.
-                    }
-                } else {
+                if n.elector.renew_deadline_at.is_none() {
                     return Some(format!(
                         "{} is leader without renew_deadline_at",
                         n.id.identity()
@@ -693,12 +736,30 @@ impl EsrModel for LeaseEsrModel {
 #[test]
 fn lease_elector_two_node_esr_converges_with_mutual_exclusion() {
     let mut harness = KubeHarness::new_paused(LEASE_NS);
-    let initial = LeaseEsrModel::new(MutantMode::Clean, 1, 1, 1, 1);
+    let initial = LeaseEsrModel::new(MutantMode::Clean, 2, 1, 1, 1);
     let report = explore_model_with_context(
         initial,
         &mut harness,
         ExploreConfig {
-            max_states: 10_000,
+            max_states: 25_000,
+            check_bisimulation: true,
+            ..ExploreConfig::default()
+        },
+    );
+    report.assert_converges();
+    assert!(report.states > 10);
+    assert!(report.resting_components >= 1);
+}
+
+#[test]
+fn lease_elector_write_conflicts_and_lost_responses_converge() {
+    let mut harness = KubeHarness::new_paused(LEASE_NS);
+    let initial = LeaseEsrModel::with_fault_mode(MutantMode::Clean, true, 2, 1, 0, 0);
+    let report = explore_model_with_context(
+        initial,
+        &mut harness,
+        ExploreConfig {
+            max_states: 25_000,
             check_bisimulation: true,
             ..ExploreConfig::default()
         },

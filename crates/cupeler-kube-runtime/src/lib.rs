@@ -36,9 +36,9 @@ pub use logging::{
 };
 pub use outcome::ReconcileOutcome;
 pub use runner::{
-    BlockingReconcileError, ControllerRunner, ControllerRunnerConfig, ReconcileContext,
-    RunnerError, run_blocking_with_epoch, run_leader_supervisor, shutdown_signal,
-    wait_and_mark_ready,
+    BlockingReconcileError, BlockingReconcileReport, ControllerRunner, ControllerRunnerConfig,
+    ReconcileContext, RunnerError, run_blocking_with_context, run_blocking_with_epoch,
+    run_leader_supervisor, shutdown_signal, wait_and_mark_ready,
 };
 pub use status::{
     StatusPatchError, StatusPatcher, reconcile_status_conditions, reconcile_status_conditions_with,

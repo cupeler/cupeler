@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+readme = "README.md"
 description = "Reusable Kubernetes model types, canonicalization, clock, and dev-only in-memory API server harness for bounded ESR verification."
 
 [lints]
@@ -28,6 +29,6 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"], op
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 [dev-dependencies]
-cupeler-types.workspace = true
+cupeler-types = { path = "../cupeler-types" }
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["runtime", "client"] }

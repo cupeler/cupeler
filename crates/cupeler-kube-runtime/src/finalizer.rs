@@ -6,7 +6,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use kube::api::{Api, Patch, PatchParams};
-use kube::core::object::HasStatus;
 use kube::{Resource, ResourceExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -69,7 +68,7 @@ impl RvFinalizerPatcher {
         finalizer_name: &str,
     ) -> Result<Option<K>, FinalizerPatchError>
     where
-        K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize + HasStatus,
+        K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize,
     {
         if obj.finalizers().iter().any(|f| f == finalizer_name) {
             return Ok(None);
@@ -104,7 +103,7 @@ impl RvFinalizerPatcher {
         finalizer_name: &str,
     ) -> Result<Option<K>, FinalizerPatchError>
     where
-        K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize + HasStatus,
+        K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize,
     {
         if !obj.finalizers().iter().any(|f| f == finalizer_name) {
             return Ok(None);

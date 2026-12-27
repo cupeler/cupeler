@@ -313,8 +313,8 @@ impl LeaseElector {
     /// and synchronizes watch channels accordingly.
     #[must_use]
     pub fn with_initial_state(mut self, state: LeaseElectorState) -> Self {
-        let _ = self.leader_tx.send(state.currently_leader);
-        let _ = self.lease_healthy_tx.send(state.lease_healthy);
+        self.leader_tx.send_replace(state.currently_leader);
+        self.lease_healthy_tx.send_replace(state.lease_healthy);
         self.state = state;
         self
     }
@@ -1204,7 +1204,12 @@ mod tests {
             // Hung apiserver on release() times out promptly and clears leadership.
             assert!(elector.step().await);
             state.lock().expect("lock").get_delay = Some(Duration::from_secs(30));
+            let release_started = std::time::Instant::now();
             elector.release().await;
+            assert!(
+                release_started.elapsed() < Duration::from_secs(3),
+                "release() must time out promptly instead of waiting for hung apiserver"
+            );
             assert!(!elector.is_leader());
 
             // Dropping elector revokes slot.
@@ -1225,7 +1230,7 @@ mod tests {
             let mut contender = LeaseElector::with_clock_and_durations(
                 mock_client(Arc::clone(&state)),
                 short_config("contender"),
-                clock,
+                Arc::clone(&clock),
                 Duration::from_millis(200),
                 Duration::from_millis(50),
             );
@@ -1238,10 +1243,10 @@ mod tests {
             assert!(!contender.step().await);
             assert!(*h_rx.borrow());
 
-            // with_k8s_clock and with_initial_state compile and wire cleanly.
+            // with_k8s_clock and with_initial_state update watch channels even before subscribing.
             let k8s_clock: Arc<dyn Clock> = Arc::new(cupeler_k8s_model::ManualClock::new(100));
             let init_state = LeaseElectorState {
-                currently_leader: false,
+                currently_leader: true,
                 lease_healthy: true,
                 ..LeaseElectorState::default()
             };
@@ -1252,6 +1257,39 @@ mod tests {
             )
             .with_initial_state(init_state.clone());
             assert_eq!(custom.state(), &init_state);
+            assert!(*custom.subscribe().borrow());
+            assert!(*custom.subscribe_lease_healthy().borrow());
+
+            // LeaseElector::run resets lease_healthy to false on graceful shutdown.
+            state.lock().expect("lock").get_delay = None;
+            state.lock().expect("lock").inject_write_error = None;
+            state.lock().expect("lock").force_replace_conflict = false;
+            let runner = LeaseElector::with_clock_and_durations(
+                mock_client(Arc::clone(&state)),
+                short_config("shutdown-health"),
+                clock,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            );
+            let mut run_health_rx = runner.subscribe_lease_healthy();
+            let (shut_tx, shut_rx) = watch::channel(false);
+            let handle = tokio::spawn(runner.run(shut_rx));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if *run_health_rx.borrow_and_update() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("run() must mark lease_healthy=true after healthy poll");
+            let _ = shut_tx.send(true);
+            handle.await.expect("elector run join");
+            assert!(
+                !*run_health_rx.borrow(),
+                "run() must reset lease_healthy=false on shutdown"
+            );
         });
     }
 }

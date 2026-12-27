@@ -2,11 +2,9 @@
 //! `KubeSandboxBackend`, and [`cupeler_kube_runtime::ControllerRunner`].
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint};
 use cupeler_core::quiescence::ObservationFrame;
@@ -15,7 +13,7 @@ use cupeler_core::snapshot::ClusterSnapshot;
 use cupeler_kube_runtime::ReconcileOutcome as RuntimeOutcome;
 use cupeler_kube_runtime::runner::{
     BlockingReconcileError, ControllerRunner, ControllerRunnerConfig, ReconcileContext,
-    RunnerError, run_blocking_with_epoch,
+    RunnerError, run_blocking_with_context,
 };
 use cupeler_sandbox::backend::{
     ActiveSandboxInfo, SandboxBackend, SandboxError, SandboxRequest, ShadowPollStatus,
@@ -33,7 +31,7 @@ pub use cupeler_kube_runtime::epoch::{
     ActiveEpochSlot, LeadershipEpoch, LeadershipLostError, epoch_guarded_kube_client,
 };
 
-use crate::http_server::{RuntimeMetrics, cupeler_metrics};
+use crate::http_server::cupeler_metrics;
 use crate::kube_port::{KubeClusterPort, KubeClusterPortConfig};
 use crate::leader::LeaderConfig;
 use crate::port::{
@@ -488,20 +486,23 @@ impl<S: SandboxBackend> SandboxBackend for EpochGuardedSandboxBackend<'_, S> {
     }
 }
 
-#[derive(Debug)]
-struct ReconcileTaskError(String);
-
-impl fmt::Display for ReconcileTaskError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+#[derive(Debug, Error)]
+enum ReconcileTaskError {
+    #[error("{0}")]
+    LeadershipLost(#[from] LeadershipLostError),
+    #[error("{0}")]
+    Port(#[from] PortError),
+    #[error("reconciliation blocking task failed: {0}")]
+    Join(String),
 }
-
-impl std::error::Error for ReconcileTaskError {}
 
 impl From<BlockingReconcileError<PortError>> for ReconcileTaskError {
     fn from(err: BlockingReconcileError<PortError>) -> Self {
-        Self(err.to_string())
+        match err {
+            BlockingReconcileError::LeadershipLost(ll) => Self::LeadershipLost(ll),
+            BlockingReconcileError::Reconcile(port) => Self::Port(port),
+            BlockingReconcileError::Join(msg) => Self::Join(msg),
+        }
     }
 }
 
@@ -520,11 +521,9 @@ pub fn map_outcome_to_action(outcome: ReconcileOutcome) -> Action {
     Action::from(to_runtime_outcome(outcome))
 }
 
-async fn reconcile_cupel_with_epoch<C, S>(
+async fn reconcile_cupel_with_ctx<C, S>(
     obj: Arc<Cupel>,
-    ports: Arc<Mutex<RuntimePorts<C, S>>>,
-    epoch: &LeadershipEpoch,
-    metrics: &RuntimeMetrics,
+    ctx: &ReconcileContext<Arc<Mutex<RuntimePorts<C, S>>>>,
 ) -> Result<RuntimeOutcome, ReconcileTaskError>
 where
     C: ClusterPort + Send + 'static,
@@ -534,47 +533,47 @@ where
     let name = obj.name_any();
     let ns_clone = ns.clone();
     let name_clone = name.clone();
-    let exec_started = Instant::now();
-    let res = run_blocking_with_epoch(ports, epoch, metrics, move |ports, blocking_epoch| {
-        let mut guarded_cluster = EpochGuardedClusterPort {
-            inner: &mut ports.cluster,
-            epoch: blocking_epoch,
-        };
-        let mut guarded_sandboxes = EpochGuardedSandboxBackend {
-            inner: &mut ports.sandboxes,
-            epoch: blocking_epoch,
-        };
-        reconcile_cupel(
-            &ns_clone,
-            &name_clone,
-            &mut guarded_cluster,
-            &mut guarded_sandboxes,
-        )
-    })
-    .await;
+    let res =
+        run_blocking_with_context(ctx, Arc::clone(&ctx.state), move |ports, blocking_epoch| {
+            let mut guarded_cluster = EpochGuardedClusterPort {
+                inner: &mut ports.cluster,
+                epoch: blocking_epoch,
+            };
+            let mut guarded_sandboxes = EpochGuardedSandboxBackend {
+                inner: &mut ports.sandboxes,
+                epoch: blocking_epoch,
+            };
+            reconcile_cupel(
+                &ns_clone,
+                &name_clone,
+                &mut guarded_cluster,
+                &mut guarded_sandboxes,
+            )
+        })
+        .await;
 
-    let duration_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match res {
-        Ok(outcome) => {
+        Ok(report) => {
             tracing::info!(
                 namespace = %ns,
                 name = %name,
-                outcome = ?outcome,
-                duration_ms,
+                outcome = ?report.value,
+                lock_wait_ms = u64::try_from(report.lock_wait.as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(report.exec_duration.as_millis()).unwrap_or(u64::MAX),
                 "reconciled cupel"
             );
-            Ok(to_runtime_outcome(outcome))
+            Ok(to_runtime_outcome(report.value))
         }
-        Err(err) => {
-            tracing::warn!(
+        Err(BlockingReconcileError::Join(msg)) => {
+            tracing::error!(
                 namespace = %ns,
                 name = %name,
-                error = %err,
-                duration_ms,
-                "cupel reconciliation failed"
+                error = %msg,
+                "reconciliation blocking task failed"
             );
-            Err(ReconcileTaskError::from(err))
+            Err(ReconcileTaskError::Join(msg))
         }
+        Err(err) => Err(ReconcileTaskError::from(err)),
     }
 }
 
@@ -664,7 +663,7 @@ where
             client,
             shared_ports,
             |obj: Arc<Cupel>, ctx: ReconcileContext<Arc<Mutex<RuntimePorts<C, S>>>>| async move {
-                reconcile_cupel_with_epoch(obj, ctx.state, &ctx.epoch, &ctx.metrics).await
+                reconcile_cupel_with_ctx(obj, &ctx).await
             },
             shutdown,
         )
@@ -1364,12 +1363,18 @@ mod tests {
             let ports = Arc::new(Mutex::new(RuntimePorts { cluster, sandboxes }));
 
             // Start reconcile A (blocks inside get_cupel holding the ports mutex).
-            let ports_a = Arc::clone(&ports);
-            let epoch_a = epoch.clone();
-            let metrics_a = Arc::clone(&metrics);
-            let task_a = tokio::spawn(async move {
-                reconcile_cupel_with_epoch(Arc::new(cupel_a), ports_a, &epoch_a, &metrics_a).await
-            });
+            let dummy_client =
+                mock_cupel_api_client(Arc::new(AtomicUsize::new(0)), serde_json::json!({}));
+            let ctx_a = ReconcileContext::new(
+                dummy_client.clone(),
+                Arc::clone(&ports),
+                epoch.clone(),
+                Arc::clone(&metrics),
+            );
+            let task_a =
+                tokio::spawn(
+                    async move { reconcile_cupel_with_ctx(Arc::new(cupel_a), &ctx_a).await },
+                );
             tokio::task::spawn_blocking(move || {
                 a_entered_rx
                     .recv_timeout(Duration::from_secs(2))
@@ -1379,12 +1384,16 @@ mod tests {
             .expect("wait A");
 
             // Queue reconcile B waiting on the mutex (simulating concurrency = 2).
-            let ports_b = Arc::clone(&ports);
-            let epoch_b = epoch.clone();
-            let metrics_b = Arc::clone(&metrics);
-            let task_b = tokio::spawn(async move {
-                reconcile_cupel_with_epoch(Arc::new(cupel_b), ports_b, &epoch_b, &metrics_b).await
-            });
+            let ctx_b = ReconcileContext::new(
+                dummy_client,
+                Arc::clone(&ports),
+                epoch.clone(),
+                Arc::clone(&metrics),
+            );
+            let task_b =
+                tokio::spawn(
+                    async move { reconcile_cupel_with_ctx(Arc::new(cupel_b), &ctx_b).await },
+                );
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Simulate leadership loss: revoke epoch BEFORE unblocking A.
@@ -2849,7 +2858,7 @@ mod tests {
                 shared_ports,
                 Arc::new(
                     |obj: Arc<Cupel>, ctx: ReconcileContext<Arc<Mutex<RuntimePorts<_, _>>>>| async move {
-                        reconcile_cupel_with_epoch(obj, ctx.state, &ctx.epoch, &ctx.metrics).await
+                        reconcile_cupel_with_ctx(obj, &ctx).await
                     },
                 ),
                 Arc::clone(&metrics),

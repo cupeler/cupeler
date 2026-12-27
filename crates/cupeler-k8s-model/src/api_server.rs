@@ -2150,7 +2150,8 @@ impl InMemoryApiServer {
             .map(|e| e.fields_v1.clone())
             .collect();
 
-        if let Err(err) = prune_ssa_omitted(
+        let mut removed_paths = Vec::new();
+        match prune_ssa_omitted(
             &self.registry,
             &reg.gvr,
             ensure_object(&mut after),
@@ -2158,10 +2159,29 @@ impl InMemoryApiServer {
             &new_fields,
             &other_owned,
             "",
+            "",
+            &mut removed_paths,
         ) {
-            let msg = err.0.clone();
-            self.latch_modeling_gap(err);
-            return status_response(500, "InternalError", &msg);
+            Ok(()) => {}
+            Err(PruneError::Inconclusive(err)) => {
+                let msg = err.0.clone();
+                self.latch_modeling_gap(err);
+                return status_response(500, "InternalError", &msg);
+            }
+            Err(PruneError::Invalid(msg)) => {
+                return status_response(422, "Invalid", &msg);
+            }
+        }
+
+        if !removed_paths.is_empty() {
+            for entry in &mut managed {
+                if is_self_apply(entry) || !subresources_overlap(&entry.subresource, sub_key) {
+                    continue;
+                }
+                for path in &removed_paths {
+                    remove_fields_v1_leaf(&mut entry.fields_v1, path);
+                }
+            }
         }
 
         // Update managedFields entries.
@@ -2260,7 +2280,7 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
-        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, true) {
+        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, false) {
             return resp;
         }
         let mut after = before.clone();
@@ -2348,7 +2368,7 @@ impl InMemoryApiServer {
                 );
             }
         }
-        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, true) {
+        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, false) {
             return resp;
         }
         let mut after = before.clone();
@@ -2417,17 +2437,44 @@ impl InMemoryApiServer {
                     "DeleteOptions body must be a JSON object",
                 );
             }
-            if expected_uid.is_none() {
-                expected_uid = val
-                    .pointer("/preconditions/uid")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-            }
-            if expected_rv.is_none() {
-                expected_rv = val
-                    .pointer("/preconditions/resourceVersion")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+            if let Some(pre) = val.get("preconditions")
+                && !pre.is_null()
+            {
+                let Some(pre_obj) = pre.as_object() else {
+                    return status_response(
+                        400,
+                        "BadRequest",
+                        "DeleteOptions.preconditions must be a JSON object",
+                    );
+                };
+                if let Some(uid_val) = pre_obj.get("uid")
+                    && !uid_val.is_null()
+                {
+                    let Some(uid_str) = uid_val.as_str() else {
+                        return status_response(
+                            400,
+                            "BadRequest",
+                            "DeleteOptions.preconditions.uid must be a string",
+                        );
+                    };
+                    if expected_uid.is_none() {
+                        expected_uid = Some(uid_str.to_owned());
+                    }
+                }
+                if let Some(rv_val) = pre_obj.get("resourceVersion")
+                    && !rv_val.is_null()
+                {
+                    let Some(rv_str) = rv_val.as_str() else {
+                        return status_response(
+                            400,
+                            "BadRequest",
+                            "DeleteOptions.preconditions.resourceVersion must be a string",
+                        );
+                    };
+                    if expected_rv.is_none() {
+                        expected_rv = Some(rv_str.to_owned());
+                    }
+                }
             }
             if propagation_policy.is_none() {
                 propagation_policy = val
@@ -4694,6 +4741,18 @@ fn record_update_ownership(
     }
 }
 
+enum PruneError {
+    Inconclusive(Inconclusive),
+    Invalid(String),
+}
+
+impl From<Inconclusive> for PruneError {
+    fn from(err: Inconclusive) -> Self {
+        Self::Inconclusive(err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prune_ssa_omitted(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
@@ -4702,12 +4761,15 @@ fn prune_ssa_omitted(
     new_fields: &Map<String, Value>,
     other_owned: &[Map<String, Value>],
     norm_ptr: &str,
-) -> Result<(), Inconclusive> {
+    fields_path: &str,
+    removed_paths: &mut Vec<String>,
+) -> Result<(), PruneError> {
     for (fkey, old_val) in old_fields {
         let Some(field_name) = fkey.strip_prefix("f:") else {
             continue;
         };
         let child_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(field_name));
+        let child_fields_path = format!("{fields_path}/{}", escape_json_pointer_token(fkey));
         let old_sub = old_val.as_object();
         let new_sub = new_fields.get(fkey).and_then(Value::as_object);
         let child_others: Vec<Map<String, Value>> = other_owned
@@ -4724,6 +4786,7 @@ fn prune_ssa_omitted(
                     && !os.is_empty()
                 {
                     if let Some(live_obj) = live_val.as_object_mut() {
+                        let was_non_empty = !live_obj.is_empty();
                         prune_ssa_omitted(
                             registry,
                             gvr,
@@ -4732,8 +4795,21 @@ fn prune_ssa_omitted(
                             &Map::new(),
                             &child_others,
                             &child_ptr,
+                            &child_fields_path,
+                            removed_paths,
                         )?;
+                        if was_non_empty && live_obj.is_empty() {
+                            if !is_builtin_group(&gvr.group)
+                                && child_others.iter().any(|m| !m.is_empty())
+                            {
+                                return Err(PruneError::Invalid(format!(
+                                    "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
+                                )));
+                            }
+                            live.remove(field_name);
+                        }
                     } else if let Some(live_arr) = live_val.as_array_mut() {
+                        let was_non_empty = !live_arr.is_empty();
                         prune_ssa_array(
                             registry,
                             gvr,
@@ -4742,14 +4818,36 @@ fn prune_ssa_omitted(
                             &Map::new(),
                             &child_others,
                             &child_ptr,
+                            &child_fields_path,
+                            removed_paths,
                         )?;
+                        if was_non_empty && live_arr.is_empty() {
+                            if !is_builtin_group(&gvr.group)
+                                && child_others.iter().any(|m| !m.is_empty())
+                            {
+                                return Err(PruneError::Invalid(format!(
+                                    "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
+                                )));
+                            }
+                            live.remove(field_name);
+                        }
                     }
                 }
             } else if let (Some(os), Some(Value::Object(live_obj))) =
                 (old_sub, live.get_mut(field_name))
                 && !os.is_empty()
             {
-                prune_ssa_omitted(registry, gvr, live_obj, os, &Map::new(), &[], &child_ptr)?;
+                prune_ssa_omitted(
+                    registry,
+                    gvr,
+                    live_obj,
+                    os,
+                    &Map::new(),
+                    &[],
+                    &child_ptr,
+                    &child_fields_path,
+                    removed_paths,
+                )?;
                 if live_obj.is_empty() {
                     live.remove(field_name);
                 }
@@ -4767,15 +4865,44 @@ fn prune_ssa_omitted(
         }
         if let Some(live_val) = live.get_mut(field_name) {
             if let Some(live_obj) = live_val.as_object_mut() {
-                prune_ssa_omitted(registry, gvr, live_obj, os, ns, &child_others, &child_ptr)?;
+                prune_ssa_omitted(
+                    registry,
+                    gvr,
+                    live_obj,
+                    os,
+                    ns,
+                    &child_others,
+                    &child_ptr,
+                    &child_fields_path,
+                    removed_paths,
+                )?;
             } else if let Some(live_arr) = live_val.as_array_mut() {
-                prune_ssa_array(registry, gvr, live_arr, os, ns, &child_others, &child_ptr)?;
+                prune_ssa_array(
+                    registry,
+                    gvr,
+                    live_arr,
+                    os,
+                    ns,
+                    &child_others,
+                    &child_ptr,
+                    &child_fields_path,
+                    removed_paths,
+                )?;
             }
         }
     }
     Ok(())
 }
 
+fn manager_owns_map_key_fields(other_map: &Map<String, Value>, keys: &[String]) -> bool {
+    other_map.contains_key(".")
+        || (!keys.is_empty()
+            && keys
+                .iter()
+                .all(|k| other_map.contains_key(&format!("f:{k}"))))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prune_ssa_array(
     registry: &ResourceRegistry,
     gvr: &GvrSelector,
@@ -4784,7 +4911,9 @@ fn prune_ssa_array(
     new_fields: &Map<String, Value>,
     other_owned: &[Map<String, Value>],
     norm_ptr: &str,
-) -> Result<(), Inconclusive> {
+    fields_path: &str,
+    removed_paths: &mut Vec<String>,
+) -> Result<(), PruneError> {
     let topo = registry.list_topology(gvr, norm_ptr).ok_or_else(|| {
         Inconclusive(format!("unknown SSA list topology at {norm_ptr} for {gvr}"))
     })?;
@@ -4818,14 +4947,22 @@ fn prune_ssa_array(
                     idx += 1;
                     continue;
                 };
+                let elem_fields_path =
+                    format!("{fields_path}/{}", escape_json_pointer_token(&kkey));
                 let elem_others: Vec<Map<String, Value>> = other_owned
                     .iter()
                     .filter_map(|m| m.get(&kkey).and_then(Value::as_object).cloned())
                     .collect();
                 match new_fields.get(&kkey).and_then(Value::as_object) {
                     None => {
-                        if elem_others.is_empty() {
+                        let another_owns_item = elem_others
+                            .iter()
+                            .any(|other| manager_owns_map_key_fields(other, keys));
+                        if !another_owns_item {
                             live_arr.remove(idx);
+                            if !elem_others.is_empty() {
+                                removed_paths.push(elem_fields_path);
+                            }
                             continue;
                         }
                         if let Some(elem_mut) = live_arr[idx].as_object_mut() {
@@ -4841,6 +4978,8 @@ fn prune_ssa_array(
                                 &Map::new(),
                                 &elem_others,
                                 norm_ptr,
+                                &elem_fields_path,
+                                removed_paths,
                             )?;
                         }
                     }
@@ -4854,6 +4993,8 @@ fn prune_ssa_array(
                                 new_elem,
                                 &elem_others,
                                 norm_ptr,
+                                &elem_fields_path,
+                                removed_paths,
                             )?;
                         }
                     }

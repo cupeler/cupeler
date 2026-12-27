@@ -273,6 +273,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cupeler-kine-harness"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "cupeler-esr",
+ "cupeler-k8s-model",
+ "cupeler-kube-runtime",
+ "http",
+ "k8s-openapi",
+ "kube",
+ "pem",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "schemars",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "cupeler-kube-runtime"
 version = "0.1.0"
 dependencies = [
@@ -302,23 +328,19 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cupeler-core",
+ "cupeler-k8s-model",
+ "cupeler-kine-harness",
  "cupeler-types",
  "http",
  "http-body-util",
  "k8s-openapi",
  "kube",
- "pem",
- "ring",
  "rusqlite",
- "rustls",
- "rustls-pki-types",
- "secrecy",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "tower",
  "tracing",
 ]

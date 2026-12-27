@@ -2,7 +2,7 @@
 
 - **Branch:** `antigravity/cip-0001-phase3-cupeler-kube-runtime`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** Implemented and verified locally; opening PR.
+- **Status:** Merged on `main` (`03538f8`, PR #13).
 
 ## Architecture: `crates/cupeler-kube-runtime`
 
@@ -44,6 +44,7 @@
   - `src/cli.rs`: removed local `TrackingDeserializer` boilerplate; delegates `validate_cupel_document` to `StrictYamlValidator::for_gvk("cupeler.org/v1alpha1", "Cupel")` (preserving `"Cupel manifest must be a YAML mapping"`); switched `RUST_LOG` parsing to `cupeler_log_filter`.
   - `src/main.rs`: delegates `shutdown_signal` to `cupeler_kube_runtime::runner::shutdown_signal`.
 - `.github/workflows/ci.yml`: added `cupeler-kube-runtime` to the `Check dev-only feature isolation` loop.
+- **Tracing target rename:** `LeaseElector` and `ControllerRunner` now emit logs under `cupeler_kube_runtime::leader` and `cupeler_kube_runtime::runner` rather than `cupeler_controller::leader` / `cupeler_controller::runtime` (update `RUST_LOG` filters accordingly).
 
 ## Deferred Phase 2 Parity Items (Carried Forward to Phase 4)
 

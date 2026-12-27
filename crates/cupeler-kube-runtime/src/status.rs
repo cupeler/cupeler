@@ -16,6 +16,9 @@ pub enum StatusPatchError {
     /// Target object is missing `metadata.name`.
     #[error("object is missing metadata.name")]
     MissingName,
+    /// Target object is missing a non-empty `metadata.resourceVersion`.
+    #[error("object is missing metadata.resourceVersion")]
+    MissingResourceVersion,
     /// Failed to serialize status or object payload.
     #[error("failed to serialize status payload: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -181,6 +184,9 @@ impl<'a> StatusPatcher<'a> {
 
         match &self.mode {
             StatusWriteMode::Replace => {
+                if obj.resource_version().is_none_or(|v| v.is_empty()) {
+                    return Err(StatusPatchError::MissingResourceVersion);
+                }
                 let mut payload = live_doc;
                 if let Some(map) = payload.as_object_mut() {
                     map.insert("status".into(), desired_val);

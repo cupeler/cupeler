@@ -93,11 +93,25 @@ are required.
     `tokio::spawn` tasks detected via runtime task count + run-ID tagging.
 - **SSA parity status:** Server-Side Apply and `Update` `managedFields`
   tracking (including `decodeLiveOrNew` starting-manager handling, per-element
-  `MapByKeys`/`Set` update diffs, and whole-object `managed.is_empty()` checks
-  for `before-first-apply`) are modeled from Kubernetes v1.34 and
-  `structured-merge-diff` rules. They have **not yet been compared against a
-  live `kube-apiserver`**; live parity testing is tracked for CIP-0001 Phase 4
-  (`cupeler-kine-harness`).
+  `MapByKeys`/`Set` update diffs, `MapByKeys` item retention requiring merge key
+  field ownership or `.` matching `structured-merge-diff v6.3.0`, returning
+  `422 Invalid` on custom resources when omitting a co-owned field (with a
+  non-empty other-manager entry) would empty a previously non-empty list or
+  object (built-in types treat it as empty and remove the field; explicitly
+  sending `[]` or `{}` returns `422` on `kube-apiserver` and currently `200`
+  in the model), strict `DeleteOptions.preconditions` typing
+  (returns `400` in the model; `kube-apiserver` returns `500`, rejecting either
+  way), custom-resource `/scale` RV-less updates, and whole-object
+  `managed.is_empty()` checks for `before-first-apply`) are exercised offline
+  against `InMemoryApiServer` in CI via
+  `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
+  `StatusPatcher::with_ssa`). Known nuance: `/scale` `managedFields` tracking
+  models stricter built-in HPA conflict behavior across both custom resources
+  and `apps/v1/deployments` rather than every version-specific `ScaleREST`
+  ownership quirk. The matching live `kine` + `kube-apiserver` test in that
+  file is marked `#[ignore]` and runs opt-in via
+  `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`
+  when `kine` and `kube-apiserver` binaries are installed.
 - **Per-resource `generation`, unconditional updates, and graceful deletion:**
   `CrdWithStatusSubresource` bumps `generation` only on changes outside
   `.metadata` and `.status`; `CrdWithoutStatusSubresource` bumps on any change
@@ -145,6 +159,13 @@ are required.
   future (no `tokio/macros` required). `JsonBodyProjector` projects empty
   bodies to `JsonBodyKey::Empty`, projects valid JSON canonically, and fails
   closed with `Err(Inconclusive)` on non-empty non-JSON bodies.
+
+## Versioning & MSRV
+
+- Pre-1.0 SemVer (`0.1.0`): minor bumps (`0.x.0`) may introduce breaking API
+  changes; patch bumps (`0.1.x`) are backwards-compatible.
+- Minimum Supported Rust Version (MSRV): **1.100.1** (Edition 2024).
+- `#![forbid(unsafe_code)]`.
 
 ## Tests
 
