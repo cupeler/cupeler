@@ -1667,18 +1667,7 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
-        let has_rv = incoming
-            .pointer("/metadata/resourceVersion")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !has_rv && !reg.allow_unconditional_update {
-            return status_response(
-                422,
-                "Invalid",
-                "metadata.resourceVersion: must be specified for an update",
-            );
-        }
-        if let Err(resp) = check_rv_precondition(&before, &incoming) {
+        if let Err(resp) = validate_update_preconditions(reg, &before, &incoming, true) {
             return resp;
         }
         let requested_mf = incoming.pointer("/metadata/managedFields").cloned();
@@ -1790,7 +1779,16 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
-        if let Err(resp) = check_rv_precondition(&before, &patch) {
+        let mut meta_candidate = before.clone();
+        if let Some(meta_patch) = patch.get("metadata") {
+            let mut meta_val = meta_candidate
+                .get("metadata")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new()));
+            apply_merge_patch(&mut meta_val, meta_patch);
+            ensure_object(&mut meta_candidate).insert("metadata".into(), meta_val);
+        }
+        if let Err(resp) = validate_update_preconditions(reg, &before, &meta_candidate, true) {
             return resp;
         }
         let requested_mf = patch.pointer("/metadata/managedFields").cloned();
@@ -1870,10 +1868,7 @@ impl InMemoryApiServer {
                 return status_response(422, "Invalid", &msg);
             }
         }
-        let rv_or_uid_changed = candidate.pointer("/metadata/resourceVersion")
-            != before.pointer("/metadata/resourceVersion")
-            || candidate.pointer("/metadata/uid") != before.pointer("/metadata/uid");
-        if rv_or_uid_changed && let Err(resp) = check_rv_precondition(&before, &candidate) {
+        if let Err(resp) = validate_update_preconditions(reg, &before, &candidate, true) {
             return resp;
         }
 
@@ -1974,7 +1969,7 @@ impl InMemoryApiServer {
             return status_response(404, "NotFound", &format!("{name} not found"));
         }
         let live_for_cas = self.objects.get(&key).unwrap_or(&Value::Null);
-        if let Err(resp) = check_rv_precondition(live_for_cas, &patch_val) {
+        if let Err(resp) = validate_update_preconditions(reg, live_for_cas, &patch_val, false) {
             return resp;
         }
 
@@ -2265,18 +2260,7 @@ impl InMemoryApiServer {
                 return status_response(400, "BadRequest", &format!("invalid JSON body: {e}"));
             }
         };
-        let has_rv = scale
-            .pointer("/metadata/resourceVersion")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !has_rv && !reg.allow_unconditional_update {
-            return status_response(
-                422,
-                "Invalid",
-                "metadata.resourceVersion: must be specified for an update",
-            );
-        }
-        if let Err(resp) = check_rv_precondition(&before, &scale) {
+        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, true) {
             return resp;
         }
         let mut after = before.clone();
@@ -2337,9 +2321,6 @@ impl InMemoryApiServer {
                         );
                     }
                 };
-                if let Err(resp) = check_rv_precondition(&before, &patch) {
-                    return resp;
-                }
                 apply_merge_patch(&mut scale, &patch);
             }
             "application/json-patch+json" => {
@@ -2366,6 +2347,9 @@ impl InMemoryApiServer {
                     &format!("unsupported scale patch content-type {other:?}"),
                 );
             }
+        }
+        if let Err(resp) = validate_update_preconditions(reg, &before, &scale, true) {
+            return resp;
         }
         let mut after = before.clone();
         if let Some(replicas) = scale.pointer("/spec/replicas").cloned() {
@@ -2415,9 +2399,24 @@ impl InMemoryApiServer {
             .is_some_and(|v| !v.is_empty());
         let mut has_dry_run = parsed.query.get("dryRun").is_some_and(|v| !v.is_empty());
 
-        if !body.is_empty()
-            && let Ok(val) = serde_json::from_slice::<Value>(body)
-        {
+        if !body.is_empty() {
+            let val: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return status_response(
+                        400,
+                        "BadRequest",
+                        &format!("invalid DeleteOptions JSON body: {e}"),
+                    );
+                }
+            };
+            if !val.is_object() {
+                return status_response(
+                    400,
+                    "BadRequest",
+                    "DeleteOptions body must be a JSON object",
+                );
+            }
             if expected_uid.is_none() {
                 expected_uid = val
                     .pointer("/preconditions/uid")
@@ -2805,28 +2804,57 @@ fn preserve_immutable_metadata(before: &Value, after: &mut Value, key: &ObjectKe
     }
 }
 
-fn check_rv_precondition(before: &Value, incoming: &Value) -> Result<(), RecordedResponse> {
-    if let Some(req_rv) = incoming
-        .pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+fn validate_update_preconditions(
+    reg: &ResourceRegistration,
+    before: &Value,
+    candidate: &Value,
+    require_rv_if_disallowed: bool,
+) -> Result<(), RecordedResponse> {
+    let raw_rv = candidate.pointer("/metadata/resourceVersion");
+    if let Some(rv_val) = raw_rv
+        && !rv_val.is_null()
+        && !rv_val.is_string()
     {
+        return Err(status_response(
+            422,
+            "Invalid",
+            "metadata.resourceVersion must be a string",
+        ));
+    }
+    let req_rv = raw_rv.and_then(Value::as_str).filter(|s| !s.is_empty());
+    if require_rv_if_disallowed && !reg.allow_unconditional_update && req_rv.is_none() {
+        return Err(status_response(
+            422,
+            "Invalid",
+            "metadata.resourceVersion: must be specified for an update",
+        ));
+    }
+    if let Some(rv) = req_rv {
         let live_rv = before
             .pointer("/metadata/resourceVersion")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if req_rv != live_rv {
+        if rv != live_rv {
             return Err(status_response(
                 409,
                 "Conflict",
-                &format!("resourceVersion mismatch: expected {req_rv}, live {live_rv}"),
+                &format!("resourceVersion mismatch: expected {rv}, live {live_rv}"),
             ));
         }
     }
-    if let Some(req_uid) = incoming
-        .pointer("/metadata/uid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+
+    let raw_uid = candidate.pointer("/metadata/uid");
+    if let Some(uid_val) = raw_uid
+        && !uid_val.is_null()
+        && !uid_val.is_string()
+    {
+        return Err(status_response(
+            422,
+            "Invalid",
+            "metadata.uid must be a string",
+        ));
+    }
+    if let Some(req_uid) = raw_uid.and_then(Value::as_str).filter(|s| !s.is_empty())
         && let Some(live_uid) = before.pointer("/metadata/uid").and_then(Value::as_str)
         && req_uid != live_uid
     {

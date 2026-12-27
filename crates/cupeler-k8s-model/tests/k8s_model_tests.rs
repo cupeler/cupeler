@@ -4868,3 +4868,201 @@ fn round3_service_port_protocol_default_and_live_missing_map_key_gap() {
     assert!(s_raw.take_modeling_gap().is_some());
     assert_eq!(s_raw.get_object(&sk).unwrap(), &before_svc);
 }
+
+#[test]
+fn round4_scale_json_patch_cas_crd_json_patch_rv_removal_and_malformed_delete() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. Stale JSON-Patch on /scale (RV and UID) returns 409 without mutating replicas.
+    let dep_key = ObjectKey::namespaced(deploy_gvr(), "default", "scale-jp");
+    server.seed_object(dep_key.clone(), json!({"spec": {"replicas": 2}}));
+    let dep_rv = server.get_object(&dep_key).unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/apps/v1/namespaces/default/deployments/scale-jp/scale",
+                    &json!([
+                        {"op": "replace", "path": "/metadata/resourceVersion", "value": "999"},
+                        {"op": "replace", "path": "/spec/replicas", "value": 7}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+    assert_eq!(
+        server.get_object(&dep_key).unwrap()["spec"]["replicas"],
+        json!(2)
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/apps/v1/namespaces/default/deployments/scale-jp/scale",
+                    &json!([
+                        {"op": "replace", "path": "/metadata/uid", "value": "wrong-uid"},
+                        {"op": "replace", "path": "/spec/replicas", "value": 7}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+    assert_eq!(
+        server.get_object(&dep_key).unwrap()["spec"]["replicas"],
+        json!(2)
+    );
+    // Matching RV JSON-Patch on /scale succeeds.
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/apps/v1/namespaces/default/deployments/scale-jp/scale",
+                    &json!([
+                        {"op": "replace", "path": "/metadata/resourceVersion", "value": dep_rv},
+                        {"op": "replace", "path": "/spec/replicas", "value": 7}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&dep_key).unwrap()["spec"]["replicas"],
+        json!(7)
+    );
+
+    // 2. JSON-Patch removing or clearing RV on a CRD (allow_unconditional_update == false) -> 422.
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "rv-rem-w");
+    server.seed_object(w_key.clone(), json!({"spec": {"x": 1}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rv-rem-w",
+                    &json!([
+                        {"op": "remove", "path": "/metadata/resourceVersion"},
+                        {"op": "replace", "path": "/spec/x", "value": 2}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    assert_eq!(server.get_object(&w_key).unwrap()["spec"]["x"], json!(1));
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rv-rem-w",
+                    &json!([
+                        {"op": "replace", "path": "/metadata/resourceVersion", "value": ""},
+                        {"op": "replace", "path": "/spec/x", "value": 2}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    assert_eq!(server.get_object(&w_key).unwrap()["spec"]["x"], json!(1));
+    // Merge-patch explicitly nulling RV on CRD also returns 422.
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rv-rem-w",
+                    &json!({"metadata": {"resourceVersion": null}, "spec": {"x": 2}}),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    assert_eq!(server.get_object(&w_key).unwrap()["spec"]["x"], json!(1));
+
+    // Non-string RV / UID return 422.
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rv-rem-w",
+                    &json!([{"op": "replace", "path": "/metadata/resourceVersion", "value": 123}]),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/apis/example.io/v1/namespaces/default/widgets/rv-rem-w",
+                    &json!([{"op": "replace", "path": "/metadata/uid", "value": 123}]),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+
+    // ConfigMap (allow_unconditional_update == true) permits removing RV via JSON-Patch.
+    let cm_key = ObjectKey::namespaced(cm_gvr(), "default", "rv-rem-cm");
+    server.seed_object(cm_key.clone(), json!({"data": {"a": "1"}}));
+    assert_eq!(
+        server
+            .handle_http(
+                &json_patch_req(
+                    "/api/v1/namespaces/default/configmaps/rv-rem-cm",
+                    &json!([
+                        {"op": "remove", "path": "/metadata/resourceVersion"},
+                        {"op": "replace", "path": "/data/a", "value": "2"}
+                    ]),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(server.get_object(&cm_key).unwrap()["data"]["a"], json!("2"));
+
+    // 3. Malformed or non-object DeleteOptions JSON body returns 400 and preserves the object.
+    server.reset_step_ledger();
+    let before_cm = server.get_object(&cm_key).unwrap().clone();
+    let bad_json_del = server.handle_http(
+        &CapturedRequest {
+            method: "DELETE".into(),
+            uri: "/api/v1/namespaces/default/configmaps/rv-rem-cm".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"{not-valid-json".to_vec(),
+        },
+        &clock,
+    );
+    assert_eq!(bad_json_del.status, 400);
+    assert_eq!(server.get_object(&cm_key).unwrap(), &before_cm);
+    assert!(!server.mutated_server());
+
+    let non_obj_del = server.handle_http(
+        &CapturedRequest {
+            method: "DELETE".into(),
+            uri: "/api/v1/namespaces/default/configmaps/rv-rem-cm".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"[1, 2]".to_vec(),
+        },
+        &clock,
+    );
+    assert_eq!(non_obj_del.status, 400);
+    assert_eq!(server.get_object(&cm_key).unwrap(), &before_cm);
+    assert!(!server.mutated_server());
+}
