@@ -11,10 +11,22 @@ use kube::{Resource, ResourceExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use thiserror::Error;
 
 pub use kube::runtime::finalizer::{Error as FinalizerError, Event as FinalizerEvent};
 
 use crate::outcome::ReconcileOutcome;
+
+/// Error returned by [`RvFinalizerPatcher`] helpers.
+#[derive(Debug, Error)]
+pub enum FinalizerPatchError {
+    /// Target object is missing a non-empty `metadata.resourceVersion`.
+    #[error("object is missing metadata.resourceVersion")]
+    MissingResourceVersion,
+    /// Kubernetes API patch call failed.
+    #[error("kubernetes finalizer patch failed: {0}")]
+    Kube(#[from] kube::Error),
+}
 
 /// Thin adapter around [`kube::runtime::finalizer::finalizer`] (which uses
 /// RFC 6902 JSON-Patch `test` preconditions to add/remove the finalizer) that
@@ -48,46 +60,59 @@ pub struct RvFinalizerPatcher;
 impl RvFinalizerPatcher {
     /// Appends `finalizer_name` using a `Merge` patch guarded by
     /// `metadata.resourceVersion`. Returns `Ok(None)` without issuing a write
-    /// if the finalizer is already present.
+    /// if the finalizer is already present, and fails closed with
+    /// [`FinalizerPatchError::MissingResourceVersion`] before issuing a write
+    /// if `obj` has no non-empty `metadata.resourceVersion`.
     pub async fn ensure_present<K>(
         api: &Api<K>,
         obj: &K,
         finalizer_name: &str,
-    ) -> Result<Option<K>, kube::Error>
+    ) -> Result<Option<K>, FinalizerPatchError>
     where
         K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize + HasStatus,
     {
         if obj.finalizers().iter().any(|f| f == finalizer_name) {
             return Ok(None);
         }
+        let rv = obj
+            .resource_version()
+            .filter(|v| !v.is_empty())
+            .ok_or(FinalizerPatchError::MissingResourceVersion)?;
         let name = obj.name_any();
         let mut next: Vec<String> = obj.finalizers().to_vec();
         next.push(finalizer_name.to_string());
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("finalizers".into(), json!(next));
-        if let Some(rv) = obj.resource_version() {
-            metadata.insert("resourceVersion".into(), json!(rv));
-        }
-        let patch = json!({ "metadata": metadata });
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": rv,
+                "finalizers": next,
+            }
+        });
         api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map(Some)
+            .map_err(FinalizerPatchError::Kube)
     }
 
     /// Removes `finalizer_name` using a `Merge` patch guarded by
     /// `metadata.resourceVersion`. Returns `Ok(None)` without issuing a write
-    /// if the finalizer is not present.
+    /// if the finalizer is not present, and fails closed with
+    /// [`FinalizerPatchError::MissingResourceVersion`] before issuing a write
+    /// if `obj` has no non-empty `metadata.resourceVersion`.
     pub async fn remove<K>(
         api: &Api<K>,
         obj: &K,
         finalizer_name: &str,
-    ) -> Result<Option<K>, kube::Error>
+    ) -> Result<Option<K>, FinalizerPatchError>
     where
         K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize + HasStatus,
     {
         if !obj.finalizers().iter().any(|f| f == finalizer_name) {
             return Ok(None);
         }
+        let rv = obj
+            .resource_version()
+            .filter(|v| !v.is_empty())
+            .ok_or(FinalizerPatchError::MissingResourceVersion)?;
         let name = obj.name_any();
         let next: Vec<String> = obj
             .finalizers()
@@ -95,21 +120,20 @@ impl RvFinalizerPatcher {
             .filter(|f| f.as_str() != finalizer_name)
             .cloned()
             .collect();
-        let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "finalizers".into(),
-            if next.is_empty() {
-                serde_json::Value::Null
-            } else {
-                json!(next)
-            },
-        );
-        if let Some(rv) = obj.resource_version() {
-            metadata.insert("resourceVersion".into(), json!(rv));
-        }
-        let patch = json!({ "metadata": metadata });
+        let finalizers_val = if next.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!(next)
+        };
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": rv,
+                "finalizers": finalizers_val,
+            }
+        });
         api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map(Some)
+            .map_err(FinalizerPatchError::Kube)
     }
 }

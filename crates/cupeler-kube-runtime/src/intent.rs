@@ -28,6 +28,9 @@ pub enum IntentError {
     /// Target object is missing `metadata.name`.
     #[error("object is missing metadata.name")]
     MissingName,
+    /// Target object is missing a non-empty `metadata.resourceVersion`.
+    #[error("object is missing metadata.resourceVersion")]
+    MissingResourceVersion,
     /// Failed to serialize or deserialize an [`IntentReceipt`].
     #[error("failed to encode/decode intent receipt: {0}")]
     Codec(#[from] serde_json::Error),
@@ -76,7 +79,9 @@ impl WriteAheadIntent {
 
     /// Persists `receipt` on `annotation_key` using a `Merge` patch guarded by
     /// `metadata.resourceVersion`. Returns a clone of `obj` without issuing a
-    /// write when the identical serialized receipt is already present.
+    /// write when the identical serialized receipt is already present, and
+    /// fails closed with [`IntentError::MissingResourceVersion`] before issuing
+    /// a write if `obj` has no non-empty `metadata.resourceVersion`.
     pub async fn persist_annotation<K, T>(
         api: &Api<K>,
         obj: &K,
@@ -99,18 +104,22 @@ impl WriteAheadIntent {
         {
             return Ok(obj.clone());
         }
+        let rv = obj
+            .resource_version()
+            .filter(|v| !v.is_empty())
+            .ok_or(IntentError::MissingResourceVersion)?;
 
         let mut annotations = serde_json::Map::new();
         annotations.insert(
             annotation_key.to_string(),
             serde_json::Value::String(encoded),
         );
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("annotations".into(), serde_json::Value::Object(annotations));
-        if let Some(rv) = obj.resource_version() {
-            metadata.insert("resourceVersion".into(), json!(rv));
-        }
-        let patch = json!({ "metadata": metadata });
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": rv,
+                "annotations": annotations,
+            }
+        });
         api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map_err(IntentError::Kube)
@@ -118,7 +127,9 @@ impl WriteAheadIntent {
 
     /// Clears `annotation_key` using a `Merge` patch guarded by
     /// `metadata.resourceVersion`. Returns `Ok(None)` without issuing a write
-    /// when the annotation is already absent.
+    /// when the annotation is already absent, and fails closed with
+    /// [`IntentError::MissingResourceVersion`] before issuing a write if `obj`
+    /// has no non-empty `metadata.resourceVersion`.
     pub async fn clear_annotation<K>(
         api: &Api<K>,
         obj: &K,
@@ -134,15 +145,19 @@ impl WriteAheadIntent {
         if !obj.annotations().contains_key(annotation_key) {
             return Ok(None);
         }
+        let rv = obj
+            .resource_version()
+            .filter(|v| !v.is_empty())
+            .ok_or(IntentError::MissingResourceVersion)?;
 
         let mut annotations = serde_json::Map::new();
         annotations.insert(annotation_key.to_string(), serde_json::Value::Null);
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("annotations".into(), serde_json::Value::Object(annotations));
-        if let Some(rv) = obj.resource_version() {
-            metadata.insert("resourceVersion".into(), json!(rv));
-        }
-        let patch = json!({ "metadata": metadata });
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": rv,
+                "annotations": annotations,
+            }
+        });
         api.patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map(Some)

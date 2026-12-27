@@ -719,6 +719,7 @@ impl ControllerRunner {
             let lease_healthy_rx = elector.subscribe_lease_healthy();
             let (elector_stop_tx, elector_stop_rx) = watch::channel(false);
             let elector_task = tokio::spawn(elector.run(elector_stop_rx));
+            let shutdown_check_rx = shutdown_rx.clone();
 
             run_leader_supervisor(
                 leader_rx,
@@ -736,8 +737,9 @@ impl ControllerRunner {
             )
             .await;
 
+            let shutdown_requested = *shutdown_check_rx.borrow();
             let _ = elector_stop_tx.send(true);
-            let _ = elector_task.await;
+            exit_err = finish_elector_task(elector_task, shutdown_requested).await;
             epoch_slot.revoke_and_clear();
         }
 
@@ -748,6 +750,27 @@ impl ControllerRunner {
         match exit_err {
             Some(err) => Err(err),
             None => Ok(()),
+        }
+    }
+}
+
+async fn finish_elector_task(
+    elector_task: tokio::task::JoinHandle<()>,
+    shutdown_requested: bool,
+) -> Option<RunnerError> {
+    match elector_task.await {
+        Ok(()) if shutdown_requested => None,
+        Ok(()) => {
+            tracing::error!("leader elector task exited unexpectedly");
+            Some(RunnerError::Controller(
+                "leader elector task exited unexpectedly".into(),
+            ))
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "leader elector task failed");
+            Some(RunnerError::Controller(format!(
+                "leader elector task failed: {err}"
+            )))
         }
     }
 }
@@ -780,5 +803,46 @@ mod tests {
         bad = cfg;
         bad.leader.retry_period_secs = 0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn finish_elector_task_distinguishes_shutdown_early_exit_and_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            // 1. Clean exit when shutdown was requested -> Ok (None).
+            let clean = tokio::spawn(async {});
+            assert!(finish_elector_task(clean, true).await.is_none());
+
+            // 2. Clean exit when shutdown was NOT requested -> RunnerError::Controller.
+            let early = tokio::spawn(async {});
+            let err = finish_elector_task(early, false)
+                .await
+                .expect("early exit must report RunnerError::Controller");
+            assert!(
+                matches!(err, RunnerError::Controller(ref msg) if msg.contains("exited unexpectedly")),
+                "unexpected error: {err:?}"
+            );
+
+            // 3. Panic (with or without shutdown requested) -> RunnerError::Controller.
+            let panicked = tokio::spawn(async { panic!("simulated elector panic") });
+            let err = finish_elector_task(panicked, false)
+                .await
+                .expect("panic must report RunnerError::Controller");
+            assert!(
+                matches!(err, RunnerError::Controller(ref msg) if msg.contains("leader elector task failed")),
+                "unexpected error: {err:?}"
+            );
+
+            let panicked_during_shutdown =
+                tokio::spawn(async { panic!("simulated shutdown panic") });
+            let err = finish_elector_task(panicked_during_shutdown, true)
+                .await
+                .expect("panic during shutdown must still report RunnerError::Controller");
+            assert!(matches!(err, RunnerError::Controller(_)));
+        });
     }
 }

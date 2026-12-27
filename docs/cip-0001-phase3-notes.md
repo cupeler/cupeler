@@ -52,6 +52,13 @@ The following 3 non-blocking `cupeler-k8s-model` items from PR #12 remain explic
 1. `PRRT_kwDOWTgljc7JP3N6`: `MapByKeys` item retention — require another manager to own merge key fields before keeping an omitted item alive, matching `structured-merge-diff v6.3.0`.
 2. `PRRT_kwDOWTgljc7JP9a0`: Strict type validation of `DeleteOptions.preconditions.{uid,resourceVersion}` (`400` on non-null, non-string values).
 3. `PRRT_kwDOWTgljc7JP9a2`: `require_rv_if_disallowed = false` for custom-resource `/scale` `PUT`/`PATCH` (`ScaleREST` semantics).
+4. PR #13 optional follow-up (Astra): add a live-apiserver parity test for `StatusPatcher::with_ssa` alongside `cupeler-kine-harness` SSA parity tests.
+
+## Review Fixes
+
+- **Round 1 (Astra review on `0920a3b` — 2 blocking findings):**
+  - `finalizer.rs` (`PRRT_kwDOWTgljc7JQcjT`) & `intent.rs`: added `FinalizerPatchError::MissingResourceVersion` and `IntentError::MissingResourceVersion`; `RvFinalizerPatcher::{ensure_present, remove}` and `WriteAheadIntent::{persist_annotation, clear_annotation}` now require a non-empty `obj.resource_version()` before calling `api.patch(...)` (fail closed instead of issuing unconditional merge patches). Added `missing_rv_fails_closed_without_sending_requests` asserting 0 HTTP requests sent for both `None` and `Some("")`.
+  - `runner.rs` (`PRRT_kwDOWTgljc7JQcjZ`): `ControllerRunner::run` now snapshots `shutdown_requested` before stopping the elector and passes `elector_task` through `finish_elector_task`, propagating unexpected clean exits (`Ok(())` when `!shutdown_requested`) and panics/aborts (`Err(JoinError)`) as `RunnerError::Controller`. Added unit test `finish_elector_task_distinguishes_shutdown_early_exit_and_panic`.
 
 ## Verification Results
 
@@ -59,8 +66,8 @@ The following 3 non-blocking `cupeler-k8s-model` items from PR #12 remain explic
 - `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`: PASS
 - Dev-only feature isolation check (`cargo tree` for `cupeler`, `cupeler-core`, `cupeler-controller`, `cupeler-kube-runtime`, and `cupeler-k8s-model --no-default-features`): PASS
 - `cargo check --offline --locked --bin cupeler`: PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**404 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 25, `cupeler-kube-runtime` 14 + `lease_esr` 3 + `runtime_combinators` 4, `cupeler-sandbox` 36, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**406 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 25, `cupeler-kube-runtime` 15 + `lease_esr` 3 + `runtime_combinators` 5, `cupeler-sandbox` 36, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.32% lines** [32,928/35,667], **92.21% regions**; `cupeler-kube-runtime`: **90.49% lines** [2,836/3,134] — `epoch.rs` 91.18%, `finalizer.rs` 96.20%, `http_server.rs` 94.68%, `intent.rs` 95.51%, `leader.rs` 94.95%, `logging.rs` 87.35%, `outcome.rs` 100.00%, `runner.rs` 76.58%, `status.rs` 91.67%, `yaml.rs` 94.09%)
-- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed in 58.75s)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.34% lines** [32,991/35,727], **92.21% regions**; `finalizer.rs` 98.81%, `intent.rs` 97.85%, `runner.rs` 78.85%)
+- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed in 58.65s)

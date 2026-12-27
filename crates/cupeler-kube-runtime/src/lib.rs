@@ -17,7 +17,9 @@ pub use epoch::{
     ActiveEpochSlot, EpochGuard, LeadershipEpoch, LeadershipLostError, epoch_guarded_kube_client,
     is_leadership_lost,
 };
-pub use finalizer::{FinalizerError, FinalizerEvent, RvFinalizerPatcher, run_finalizer};
+pub use finalizer::{
+    FinalizerError, FinalizerEvent, FinalizerPatchError, RvFinalizerPatcher, run_finalizer,
+};
 pub use http_server::{
     ExtraMetricsRenderer, HttpServerHandle, MAX_HEADER_BYTES, READ_TIMEOUT, RuntimeMetrics,
     spawn_http_server,

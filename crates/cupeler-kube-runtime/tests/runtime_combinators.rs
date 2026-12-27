@@ -8,10 +8,10 @@ use cupeler_k8s_model::{
     GvrSelector, InMemoryApiServer, KubeHarness, ManualClock, ObjectKey, ResourceRegistry,
 };
 use cupeler_kube_runtime::{
-    ActiveEpochSlot, ControllerRunner, ControllerRunnerConfig, FinalizerEvent, IntentReceipt,
-    LeaderConfig, ReconcileContext, ReconcileOutcome, RuntimeMetrics, RvFinalizerPatcher,
-    StatusPatcher, WriteAheadIntent, is_leadership_lost, run_finalizer, run_leader_supervisor,
-    wait_and_mark_ready,
+    ActiveEpochSlot, ControllerRunner, ControllerRunnerConfig, FinalizerEvent, FinalizerPatchError,
+    IntentError, IntentReceipt, LeaderConfig, ReconcileContext, ReconcileOutcome, RuntimeMetrics,
+    RvFinalizerPatcher, StatusPatcher, WriteAheadIntent, is_leadership_lost, run_finalizer,
+    run_leader_supervisor, wait_and_mark_ready,
 };
 use http::{Request, Response, StatusCode};
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -238,7 +238,7 @@ fn run_finalizer_and_rv_finalizer_patcher_lifecycle() {
         })
         .unwrap()
         .unwrap_err();
-    assert!(matches!(stale_err, kube::Error::Api(s) if s.code == 409));
+    assert!(matches!(stale_err, FinalizerPatchError::Kube(kube::Error::Api(s)) if s.code == 409));
 
     // Removing with fresh RV clears finalizer cleanly.
     let removed = harness
@@ -698,5 +698,80 @@ fn controller_runner_serves_probes_metrics_and_handles_coalesced_reacquire() {
         let (done_tx, done_rx) = watch::channel(true);
         wait_and_mark_ready(reader, Arc::clone(&sup_metrics), old_epoch, done_rx).await;
         drop(done_tx);
+    });
+}
+
+#[test]
+fn missing_rv_fails_closed_without_sending_requests() {
+    run_async(async {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_count = Arc::clone(&requests);
+        let svc = service_fn(move |_req: Request<Body>| {
+            req_count.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from(Bytes::from_static(b"unexpected request")))
+                        .expect("resp"),
+                )
+            }
+        });
+        let client = kube::Client::new(svc, "default");
+        let widgets: Api<Widget> = Api::namespaced(client, "default");
+        let clock = ManualClock::new(1_700_000_000);
+        let receipt = WriteAheadIntent::prepare_receipt("tok-1", &clock, json!({"step": 1}));
+
+        for rv in [None, Some(String::new())] {
+            // RvFinalizerPatcher::ensure_present
+            let mut obj_add = Widget::new("w-rv", WidgetSpec { replicas: 1 });
+            obj_add.metadata.resource_version.clone_from(&rv);
+            let err = RvFinalizerPatcher::ensure_present(&widgets, &obj_add, "example.org/fin")
+                .await
+                .expect_err("ensure_present must fail closed without RV");
+            assert!(matches!(err, FinalizerPatchError::MissingResourceVersion));
+
+            // RvFinalizerPatcher::remove
+            let mut obj_rm = Widget::new("w-rv", WidgetSpec { replicas: 1 });
+            obj_rm.metadata.resource_version.clone_from(&rv);
+            obj_rm.metadata.finalizers = Some(vec!["example.org/fin".into()]);
+            let err = RvFinalizerPatcher::remove(&widgets, &obj_rm, "example.org/fin")
+                .await
+                .expect_err("remove must fail closed without RV");
+            assert!(matches!(err, FinalizerPatchError::MissingResourceVersion));
+
+            // WriteAheadIntent::persist_annotation
+            let mut obj_persist = Widget::new("w-rv", WidgetSpec { replicas: 1 });
+            obj_persist.metadata.resource_version.clone_from(&rv);
+            let err = WriteAheadIntent::persist_annotation(
+                &widgets,
+                &obj_persist,
+                "example.org/intent",
+                &receipt,
+            )
+            .await
+            .expect_err("persist_annotation must fail closed without RV");
+            assert!(matches!(err, IntentError::MissingResourceVersion));
+
+            // WriteAheadIntent::clear_annotation
+            let mut obj_clear = Widget::new("w-rv", WidgetSpec { replicas: 1 });
+            obj_clear.metadata.resource_version.clone_from(&rv);
+            obj_clear
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert("example.org/intent".into(), "{}".into());
+            let err =
+                WriteAheadIntent::clear_annotation(&widgets, &obj_clear, "example.org/intent")
+                    .await
+                    .expect_err("clear_annotation must fail closed without RV");
+            assert!(matches!(err, IntentError::MissingResourceVersion));
+        }
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "missing/empty RV must fail before issuing any HTTP request"
+        );
     });
 }
