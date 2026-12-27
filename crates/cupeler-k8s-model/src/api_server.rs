@@ -4807,6 +4807,23 @@ fn is_top_level_object_meta(ptr: &str) -> bool {
     ptr == "/metadata" || ptr.starts_with("/metadata/")
 }
 
+fn has_only_empty_associative_lists(
+    registry: &ResourceRegistry,
+    gvr: &GvrSelector,
+    obj: &Map<String, Value>,
+    norm_ptr: &str,
+) -> bool {
+    !obj.is_empty()
+        && obj.iter().all(|(k, v)| {
+            let item_ptr = format!("{norm_ptr}/{}", escape_json_pointer_token(k));
+            v.as_array().is_some_and(Vec::is_empty)
+                && matches!(
+                    registry.list_topology(gvr, &item_ptr),
+                    Some(ListTopology::Set | ListTopology::MapByKeys(_))
+                )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prune_ssa_omitted(
     registry: &ResourceRegistry,
@@ -4899,7 +4916,9 @@ fn prune_ssa_omitted(
                     &child_fields_path,
                     removed_paths,
                 )?;
-                if live_obj.is_empty() {
+                if live_obj.is_empty()
+                    || has_only_empty_associative_lists(registry, gvr, live_obj, &child_ptr)
+                {
                     live.remove(field_name);
                 }
             } else {
@@ -4937,6 +4956,10 @@ fn prune_ssa_omitted(
                     if is_top_level_object_meta(&child_ptr) {
                         live.remove(field_name);
                     }
+                } else if ns.is_empty()
+                    && has_only_empty_associative_lists(registry, gvr, live_obj, &child_ptr)
+                {
+                    live.remove(field_name);
                 }
             } else if let Some(live_arr) = live_val.as_array_mut() {
                 prune_ssa_array(

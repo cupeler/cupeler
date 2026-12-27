@@ -1070,6 +1070,113 @@ async fn run_ssa_parity_suite(client: kube::Client, clock: &dyn Clock) {
         .expect("mgr-a drop spec on p10-empty-start-set must return 200");
     assert_eq!(p10_after.data.get("spec"), Some(&json!({"replicas": 1})));
 
+    let p10b_step1 = dyn_api
+        .patch(
+            "p10b-empty-list-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10b-empty-list-then-empty-spec"},
+                "spec": {"replicas": 1, "entries": []}
+            })),
+        )
+        .await
+        .expect("mgr-a create p10b-empty-list-then-empty-spec");
+    assert_eq!(
+        p10b_step1.data.get("spec"),
+        Some(&json!({"replicas": 1, "entries": []}))
+    );
+    let p10b_after = dyn_api
+        .patch(
+            "p10b-empty-list-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10b-empty-list-then-empty-spec"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect("mgr-a apply spec:{} on p10b-empty-list-then-empty-spec must return 200");
+    assert!(
+        p10b_after.data.get("spec").is_none(),
+        "expected spec removed on p10b, got {:?}",
+        p10b_after.data.get("spec")
+    );
+    let p10b_fields = find_apply_fields_v1(&p10b_after, "mgr-a").expect("mgr-a fieldsV1 on p10b");
+    assert_eq!(p10b_fields.pointer("/f:spec"), Some(&json!({})));
+
+    let p10c_step1 = dyn_api
+        .patch(
+            "p10c-empty-set-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10c-empty-set-then-empty-spec"},
+                "spec": {"replicas": 1, "tags": []}
+            })),
+        )
+        .await
+        .expect("mgr-a create p10c-empty-set-then-empty-spec");
+    assert_eq!(
+        p10c_step1.data.get("spec"),
+        Some(&json!({"replicas": 1, "tags": []}))
+    );
+    let p10c_after = dyn_api
+        .patch(
+            "p10c-empty-set-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10c-empty-set-then-empty-spec"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect("mgr-a apply spec:{} on p10c-empty-set-then-empty-spec must return 200");
+    assert!(
+        p10c_after.data.get("spec").is_none(),
+        "expected spec removed on p10c, got {:?}",
+        p10c_after.data.get("spec")
+    );
+    let p10c_fields = find_apply_fields_v1(&p10c_after, "mgr-a").expect("mgr-a fieldsV1 on p10c");
+    assert_eq!(p10c_fields.pointer("/f:spec"), Some(&json!({})));
+
+    dyn_api
+        .patch(
+            "p10d-scalar-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10d-scalar-then-empty-spec"},
+                "spec": {"replicas": 1}
+            })),
+        )
+        .await
+        .expect("mgr-a create p10d-scalar-then-empty-spec");
+    let p10d_err = dyn_api
+        .patch(
+            "p10d-scalar-then-empty-spec",
+            &mgr_a,
+            &Patch::Apply(&json!({
+                "apiVersion": "parity.cupeler.org/v1",
+                "kind": "ParityItem",
+                "metadata": {"name": "p10d-scalar-then-empty-spec"},
+                "spec": {}
+            })),
+        )
+        .await
+        .expect_err("scalar-only spec followed by spec:{} must return 422");
+    assert!(
+        matches!(p10d_err, kube::Error::Api(ref s) if s.code == 422),
+        "expected 422 on p10d-scalar-then-empty-spec, got {p10d_err:?}"
+    );
+
     // 13. CRD top-level ObjectMeta empty-map cleanup (labels and annotations) succeeds
     //     with 200, removes the emptied map, and retains explicit empty ownership,
     //     contrasting with Case 11's `spec: {}` 422 controls.

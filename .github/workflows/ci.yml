@@ -708,7 +708,11 @@ jobs:
         env:
           KINE_BIN: ${{ env.LIVE_BINS }}/kine
           KUBE_APISERVER_BIN: ${{ env.LIVE_BINS }}/kube-apiserver
-        run: cargo test -p cupeler-kine-harness --test apiserver_ssa_parity --locked -- --ignored --nocapture
+        run: |
+          set -euo pipefail
+          out="$(cargo test -p cupeler-kine-harness --test apiserver_ssa_parity --locked -- live_apiserver_ssa_and_status_patcher_parity_suite --exact --ignored --nocapture)"
+          printf '%s\n' "$out"
+          grep -qE '^test result: ok\. 1 passed; 0 failed;' <<< "$out"
 
   # The one check to require in branch protection. A job skipped for a
   # docs-only change satisfies a required check, except a matrix job: it

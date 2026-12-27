@@ -112,10 +112,16 @@ are required.
   `/scale` RV-less updates, and whole-object `managed.is_empty()` checks for
   `before-first-apply`) are exercised offline against `InMemoryApiServer` in CI
   via `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
-  `StatusPatcher::with_ssa`). Known nuance: `/scale` `managedFields` tracking
-  models stricter built-in HPA conflict behavior across both custom resources
-  and `apps/v1/deployments` rather than every version-specific `ScaleREST`
-  ownership quirk. The matching live `kine v0.14.5` + `kube-apiserver v1.34.3`
+  `StatusPatcher::with_ssa`). Known nuances: (1) `/scale` `managedFields`
+  tracking models stricter built-in HPA conflict behavior across both custom
+  resources and `apps/v1/deployments` rather than every version-specific
+  `ScaleREST` ownership quirk; (2) atomic maps on built-in types (such as
+  Service `spec.selector`, Pod/Deployment template `nodeSelector`, and
+  Deployment `spec.selector`) are currently merged key-by-key rather than
+  tracked as single atomic map fields (`ListTopology` models list granularity
+  only); and (3) synthesized `before-first-apply` Update entries keep empty
+  associative list markers intact. The matching live `kine v0.14.5` +
+  `kube-apiserver v1.34.3`
   test in that file runs in CI via the checksum-pinned `Live apiserver SSA
   parity` job and locally via
   `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`

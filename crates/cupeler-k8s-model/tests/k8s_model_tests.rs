@@ -5854,6 +5854,61 @@ fn ssa_empty_associative_list_start_and_crd_object_meta_empty_maps() {
         json!({"replicas": 1})
     );
 
+    // 2b. Single-manager empty associative list followed by `spec: {}` returns 200
+    //     and removes `spec` completely (matching live kube-apiserver v1.34.3).
+    let single_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-list-then-empty-spec");
+    let single_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-list-then-empty-spec";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{single_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-list-then-empty-spec", "namespace": "default"},
+                        "spec": {"replicas": 1, "mapEntries": []}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server.get_object(&single_key).unwrap()["spec"],
+        json!({"replicas": 1, "mapEntries": []})
+    );
+    let single_after = server.handle_http(
+        &ssa_req(
+            &format!("{single_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "empty-list-then-empty-spec", "namespace": "default"},
+                "spec": {}
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        single_after.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&single_after.body)
+    );
+    let single_obj = server.get_object(&single_key).unwrap();
+    assert!(
+        single_obj.get("spec").is_none(),
+        "expected spec removed, got {single_obj}"
+    );
+    assert_eq!(
+        apply_fields_for(single_obj, "mgr-a")
+            .unwrap()
+            .pointer("/f:spec"),
+        Some(&json!({}))
+    );
+
     // 3. Atomic list starting empty still acquires ownership and conflicts on overwrite.
     let atom_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-atomic");
     let atom_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-atomic";
