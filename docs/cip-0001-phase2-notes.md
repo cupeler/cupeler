@@ -2,7 +2,7 @@
 
 - **Branch:** `antigravity/cip-0001-phase2-cupeler-k8s-model`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
-- **Status:** Local verification complete; opening PR #12.
+- **Status:** PR #12 open; Round 1 Astra P1 finding fixed and verified.
 
 ## Architecture: `crates/cupeler-k8s-model`
 
@@ -35,14 +35,18 @@
   - Asserts `cargo tree -p <pkg> -e normal,features --locked` for `cupeler`, `cupeler-core`, and `cupeler-controller` does not enable `cupeler-k8s-model` `test-harness`/`paused-time` or `tokio` `test-util`.
   - Asserts `cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked` does not pull `tokio`, `kube`, `http`, or `tower`.
 
+## Review Fixes
+
+- **Round 1 (Astra P1 on `61026bd`):** `InMemoryApiServer::enqueue_initial_list` now clears any stale pre-restart watch queue for `gvr` before building the fresh snapshot `ADDED` queue (and omits empty queue entries when no live objects exist for `gvr`), leaving other GVRs' watch queues untouched. Added regression test `enqueue_initial_list_clears_stale_watch_backlog_and_preserves_other_gvrs`.
+
 ## Verification Results
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`: PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**385 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 13, `cupeler-sandbox` 36, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**386 passed, 0 failed**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 150, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 14, `cupeler-sandbox` 36, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.47% lines** [31,340/33,891], **92.32% regions**; `cupeler-k8s-model`: **88.53% lines** [4,467/5,046]; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
-- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 59.25s)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.47% lines** [31,344/33,895], **92.32% regions**; `cupeler-k8s-model`: **88.55% lines** [4,472/5,050]; `cupeler-core/src/model_conv.rs`: **100.00% lines**)
+- `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], 75 passed in 59.81s)
 - Dev-only feature isolation check (`cargo tree`): PASS (negative regex verified non-vacuous against `--features test-harness`)
 - Also includes the 3 acknowledged Phase 1 follow-up polish items on `cupeler-esr` (`graph.rs` docstrings, `explore.rs` plain `assert!` + cap-state safety violation preservation, `esr_mutations.rs` tests, `docs/cip-0001-phase1-notes.md`).

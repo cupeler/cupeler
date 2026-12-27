@@ -939,10 +939,16 @@ impl InMemoryApiServer {
         self.modeling_gap.take()
     }
 
-    /// Enqueues synthetic `"ADDED"` watch events for every existing object of
-    /// `gvr`, modeling a controller restart initial `LIST`.
+    /// Clears any queued pre-restart watch deltas for `gvr` and enqueues
+    /// synthetic `"ADDED"` watch events for every currently live object of
+    /// `gvr`, modeling a fresh controller-restart initial `LIST`/watch stream.
+    ///
+    /// When no live objects exist for `gvr`, the queue entry is removed so
+    /// stale `MODIFIED`/`DELETED` deltas are discarded without leaving an empty
+    /// queue behind.
     pub fn enqueue_initial_list(&mut self, gvr: &GvrSelector) {
-        let queue = self.watch_queues.entry(gvr.clone()).or_default();
+        self.watch_queues.remove(gvr);
+        let mut queue = VecDeque::new();
         for (key, obj) in &self.objects {
             if &key.gvr != gvr {
                 continue;
@@ -958,6 +964,9 @@ impl InMemoryApiServer {
                 resource_version: rv,
                 object: Some(obj.clone()),
             });
+        }
+        if !queue.is_empty() {
+            self.watch_queues.insert(gvr.clone(), queue);
         }
     }
 

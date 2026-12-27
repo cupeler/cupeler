@@ -1876,6 +1876,99 @@ fn rv_domains_counter_domains_small_diff_bucket_and_time_relations() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn enqueue_initial_list_clears_stale_watch_backlog_and_preserves_other_gvrs() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+    let cm1_key = ObjectKey::namespaced(cm_gvr(), "default", "cm1");
+    let cm2_key = ObjectKey::namespaced(cm_gvr(), "default", "cm2");
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "w1");
+
+    // Seed objects, then mutate cm1 (MODIFIED), create+delete cm2 (ADDED/DELETED),
+    // and mutate w1 on a different GVR to confirm cross-GVR isolation.
+    server.seed_object(cm1_key.clone(), json!({"data": {"a": "1"}}));
+    server.seed_object(w_key.clone(), json!({"spec": {"v": 1}}));
+
+    let patch_cm1 = server.handle_http(
+        &merge_req(
+            "/api/v1/namespaces/default/configmaps/cm1",
+            &json!({"data": {"a": "2"}}),
+        ),
+        &clock,
+    );
+    assert_eq!(patch_cm1.status, 200);
+    let cm1_rv = server.get_object(&cm1_key).unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_cm2 = server.handle_http(
+        &req(
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some("application/json"),
+            Some(&json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm2"}})),
+        ),
+        &clock,
+    );
+    assert_eq!(create_cm2.status, 201);
+    let del_cm2 = server.handle_http(
+        &req(
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/cm2",
+            None,
+            None,
+        ),
+        &clock,
+    );
+    assert_eq!(del_cm2.status, 200);
+    assert!(server.get_object(&cm2_key).is_none());
+
+    let patch_w1 = server.handle_http(
+        &merge_req(
+            "/apis/example.io/v1/namespaces/default/widgets/w1",
+            &json!({"spec": {"v": 2}}),
+        ),
+        &clock,
+    );
+    assert_eq!(patch_w1.status, 200);
+
+    // Relist configmaps: only the current cm1 snapshot ADDED event remains.
+    server.enqueue_initial_list(&cm_gvr());
+    let ev = server
+        .pop_watch(&cm_gvr())
+        .expect("synthetic ADDED for cm1");
+    assert_eq!(ev.event_type, "ADDED");
+    assert_eq!(ev.key, cm1_key);
+    assert_eq!(ev.resource_version, cm1_rv);
+    assert_eq!(ev.object.as_ref().unwrap()["data"]["a"], json!("2"));
+    assert!(server.pop_watch(&cm_gvr()).is_none());
+
+    // Other GVR watch event is untouched.
+    let w_ev = server
+        .pop_watch(&widget_gvr())
+        .expect("widget MODIFIED event must be preserved");
+    assert_eq!(w_ev.event_type, "MODIFIED");
+    assert_eq!(w_ev.key, w_key);
+    assert!(!server.has_pending_watches());
+
+    // Delete cm1 (queues DELETED), then relist empty collection: queue is cleared.
+    let del_cm1 = server.handle_http(
+        &req(
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/cm1",
+            None,
+            None,
+        ),
+        &clock,
+    );
+    assert_eq!(del_cm1.status, 200);
+    assert!(server.has_pending_watches());
+    server.enqueue_initial_list(&cm_gvr());
+    assert!(server.pop_watch(&cm_gvr()).is_none());
+    assert!(!server.has_pending_watches());
+}
+
+#[test]
 fn watch_relist_replay_and_fault_injection() {
     let mut server = InMemoryApiServer::new(registry_with_crds());
     let clock = ManualClock::new(1_700_000_000);
