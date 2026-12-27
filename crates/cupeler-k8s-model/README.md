@@ -95,8 +95,11 @@ are required.
   tracking (including `decodeLiveOrNew` starting-manager handling, per-element
   `MapByKeys`/`Set` update diffs, `MapByKeys` item retention requiring merge key
   field ownership or `.` matching `structured-merge-diff v6.3.0`, returning
-  `422 Invalid` when omitting a co-owned field would empty a previously
-  non-empty list or object, strict `DeleteOptions.preconditions` typing
+  `422 Invalid` on custom resources when omitting a co-owned field (with a
+  non-empty other-manager entry) would empty a previously non-empty list or
+  object (built-in types treat it as empty and remove the field; explicitly
+  sending `[]` or `{}` returns `422` on `kube-apiserver` and currently `200`
+  in the model), strict `DeleteOptions.preconditions` typing
   (returns `400` in the model; `kube-apiserver` returns `500`, rejecting either
   way), custom-resource `/scale` RV-less updates, and whole-object
   `managed.is_empty()` checks for `before-first-apply`) are exercised offline

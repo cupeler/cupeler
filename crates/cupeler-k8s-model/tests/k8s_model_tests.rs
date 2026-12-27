@@ -5352,3 +5352,162 @@ fn delete_rejects_mistyped_preconditions_with_400_and_cr_scale_allows_rvless_upd
         json!(5)
     );
 }
+
+#[test]
+fn ssa_omitting_co_owned_list_builtin_and_empty_other_manager() {
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. Built-in Deployment container env: mgr-a applies env, user merge-patches value,
+    //    mgr-a omits env -> 200 and env is removed (real kube-apiserver parity).
+    let dep_key = ObjectKey::namespaced(deploy_gvr(), "default", "web");
+    let dep_uri = "/apis/apps/v1/namespaces/default/deployments/web";
+    let dep_a = server.handle_http(
+        &ssa_req(
+            &format!("{dep_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "default"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "image": "nginx:1",
+                                "env": [{"name": "FOO", "value": "1"}]
+                            }]
+                        }
+                    }
+                }
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        dep_a.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&dep_a.body)
+    );
+
+    let dep_u = server.handle_http(
+        &merge_req(
+            &format!("{dep_uri}?fieldManager=user"),
+            &json!({
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "env": [{"name": "FOO", "value": "2"}]
+                            }]
+                        }
+                    }
+                }
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        dep_u.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&dep_u.body)
+    );
+
+    let dep_omit = server.handle_http(
+        &ssa_req(
+            &format!("{dep_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": "default"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "image": "nginx:1"
+                            }]
+                        }
+                    }
+                }
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        dep_omit.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&dep_omit.body)
+    );
+    let dep_obj = server.get_object(&dep_key).unwrap();
+    assert!(
+        dep_obj["spec"]["template"]["spec"]["containers"][0]
+            .get("env")
+            .is_none(),
+        "expected env to be removed on Deployment, got {dep_obj}"
+    );
+
+    // 2. Custom resource where other manager applied empty list (f:mapEntries: {}):
+    //    mgr-a applies [e1], mgr-b applies [], mgr-a omits mapEntries -> 200 and mapEntries removed.
+    let w_key = ObjectKey::namespaced(widget_gvr(), "default", "w1");
+    let w_uri = "/apis/example.io/v1/namespaces/default/widgets/w1";
+    let w_a = server.handle_http(
+        &ssa_req(
+            &format!("{w_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "default"},
+                "spec": {
+                    "mapEntries": [{"name": "e1", "val": "v1"}]
+                }
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(w_a.status, 201, "{}", String::from_utf8_lossy(&w_a.body));
+
+    let w_b = server.handle_http(
+        &ssa_req(
+            &format!("{w_uri}?fieldManager=mgr-b"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "default"},
+                "spec": {
+                    "mapEntries": []
+                }
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(w_b.status, 200, "{}", String::from_utf8_lossy(&w_b.body));
+
+    let w_omit = server.handle_http(
+        &ssa_req(
+            &format!("{w_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "w1", "namespace": "default"},
+                "spec": {}
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        w_omit.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&w_omit.body)
+    );
+    let w_obj = server.get_object(&w_key).unwrap();
+    assert!(
+        w_obj["spec"].get("mapEntries").is_none(),
+        "expected mapEntries to be removed when other manager owns only empty entry, got {w_obj}"
+    );
+}

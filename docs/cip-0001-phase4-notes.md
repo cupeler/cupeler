@@ -64,6 +64,8 @@
 ## Review Fixes (Round 2)
 
 - **`PRRT_kwDOWTgljc7JS8ly` (Astra blocking):** made epoch invalidation dominate both `Ok` and `Err` outcomes. `run_blocking_inner` now checks `!epoch_for_blocking.is_active()` unconditionally after `f(...)` and returns `BlockingReconcileError::LeadershipLost`, and `run_controller_epoch` checks `!rctx.epoch.is_active()` before matching `Ok(outcome)` so neither blocking nor async reconcilers record `reconcile_success` or publish `Action::from(outcome)` after leadership loss. Renamed `mid_closure_leadership_loss_converts_err_only_and_skips_error_metric` to `mid_closure_leadership_loss_dominates_both_outcomes_and_skips_publish` and expanded it to verify `LeadershipLost` for both `Err` and `Ok`, zero published metrics on blocking `Err`, and zero published metrics/requeue on direct async `Ok(RequeueImmediate)`.
+- **`PRRT_kwDOWTgljc7JS_9I` (Claude blocking):** restricted the co-owned empty-container `422 Invalid` check in `prune_ssa_omitted` (both object and array branches) to custom resources (`!is_builtin_group(&gvr.group)`) with at least one non-empty other-manager entry (`child_others.iter().any(|m| !m.is_empty())`), removing the emptied field otherwise. Added `ssa_omitting_co_owned_list_builtin_and_empty_other_manager` covering Deployment container `env` and CR empty-list co-owner omission, and updated `crates/cupeler-k8s-model/README.md`.
+- **`PRRT_kwDOWTgljc7JS_9M` (Claude nit):** logged `error = %err` at `debug` level in `run_controller_epoch` when aborting an `Err` reconcile after leadership loss (leaving `run_blocking_inner`'s `E: Send + 'static` bound unchanged).
 
 ## Verification Results
 
@@ -72,10 +74,10 @@
 - Dev-only feature isolation (`cargo tree` for `cupeler`, `cupeler-core`, `cupeler-sandbox`, `cupeler-controller`, `cupeler-kube-runtime`, `cupeler-kine-harness`, and `cupeler-k8s-model --no-default-features`): PASS
 - External consumer smoke build (offline standalone crate with `cupeler-k8s-model` default features + `cupeler-kube-runtime` in `[dependencies]`, `cupeler-esr` + `cupeler-k8s-model/paused-time` + `cupeler-kine-harness` in `[dev-dependencies]`): PASS
 - Dockerfile builder stage inputs check (`cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"`): PASS
-- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**420 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 27, `cupeler-kine-harness` 13 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 8, `cupeler-sandbox` 30, `cupeler-types` 8)
+- `cargo test --workspace --all-targets --all-features --offline --locked`: PASS (**421 passed, 0 failed, 1 ignored**: `cupeler` 9 + `live_e2e` 8, `cupeler-controller` 136, `cupeler-core` 78, `cupeler-esr` 24 + `esr_mutations` 41, `cupeler-k8s-model` 18 + `k8s_model_tests` 28, `cupeler-kine-harness` 13 + `apiserver_ssa_parity` 1 passed / 1 ignored live, `cupeler-kube-runtime` 15 + `lease_esr` 4 + `runtime_combinators` 8, `cupeler-sandbox` 30, `cupeler-types` 8)
 - `cargo test --workspace --doc --all-features --offline --locked`: PASS
 - `cargo run -p cupeler-esr --example job_lease --offline --locked`: PASS
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --offline --locked`: PASS
 - `cargo check --offline --locked --bin cupeler`: PASS
-- `cargo coverage --offline --locked --summary-only`: PASS (**92.10% lines** [34,043/36,964], **92.02% regions**)
+- `cargo coverage --offline --locked --summary-only`: PASS (**92.07% lines** [34,049/36,980], **92.00% regions**)
 - `cargo llvm-cov clean --workspace --offline --locked && cargo coverage-verified --offline --locked --summary-only -- esr_model:: reconciler::tests::`: PASS (**92.05% lines** [2,871/3,119], **90.23% regions**, 75 passed)

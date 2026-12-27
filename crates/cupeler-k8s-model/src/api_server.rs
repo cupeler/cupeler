@@ -4799,9 +4799,14 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_obj.is_empty() {
-                            return Err(PruneError::Invalid(format!(
-                                "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
-                            )));
+                            if !is_builtin_group(&gvr.group)
+                                && child_others.iter().any(|m| !m.is_empty())
+                            {
+                                return Err(PruneError::Invalid(format!(
+                                    "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type object"
+                                )));
+                            }
+                            live.remove(field_name);
                         }
                     } else if let Some(live_arr) = live_val.as_array_mut() {
                         let was_non_empty = !live_arr.is_empty();
@@ -4817,9 +4822,14 @@ fn prune_ssa_omitted(
                             removed_paths,
                         )?;
                         if was_non_empty && live_arr.is_empty() {
-                            return Err(PruneError::Invalid(format!(
-                                "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
-                            )));
+                            if !is_builtin_group(&gvr.group)
+                                && child_others.iter().any(|m| !m.is_empty())
+                            {
+                                return Err(PruneError::Invalid(format!(
+                                    "{child_ptr}: Invalid value: \"null\": {child_ptr} in body must be of type array"
+                                )));
+                            }
+                            live.remove(field_name);
                         }
                     }
                 }

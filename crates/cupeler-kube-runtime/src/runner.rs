@@ -523,12 +523,21 @@ async fn run_controller_epoch<K, C, F, ReconcileFut, E>(
                     .take_lock_wait()
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                 if !rctx.epoch.is_active() {
-                    tracing::debug!(
-                        namespace = %ns,
-                        name = %name,
-                        lock_wait_ms,
-                        "aborting reconcile after leadership loss"
-                    );
+                    match res {
+                        Err(err) => tracing::debug!(
+                            namespace = %ns,
+                            name = %name,
+                            lock_wait_ms,
+                            error = %err,
+                            "aborting reconcile after leadership loss"
+                        ),
+                        Ok(_) => tracing::debug!(
+                            namespace = %ns,
+                            name = %name,
+                            lock_wait_ms,
+                            "aborting reconcile after leadership loss"
+                        ),
+                    }
                     return Ok(Action::await_change());
                 }
                 match res {
