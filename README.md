@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/cupeler/cupeler/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
 [![Tests](https://github.com/cupeler/cupeler/raw/badges/main/tests.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
-[![Coverage (excludes reconciler/)](https://github.com/cupeler/cupeler/raw/badges/main/coverage.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain) *(unverified workspace coverage; `reconciler/` is gated separately by `cargo coverage-verified`)*
+[![Coverage](https://github.com/cupeler/cupeler/raw/badges/main/coverage.svg)](https://github.com/cupeler/cupeler/actions/workflows/ci.yml?query=branch%3Amain)
 
 A language-agnostic, zero-recompile runtime clean-start oracle and guarded
 auto-remediator for Kubernetes controllers and operators, written in Rust.
@@ -24,15 +24,175 @@ and self-verification details.
 
 | Crate | Purpose |
 | --- | --- |
-| `cupeler-esr` | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
-| `cupeler-k8s-model` | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
-| `cupeler-kube-runtime` | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
-| `cupeler-kine-harness` | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
+| [`cupeler-esr`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-esr/README.md) | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
+| [`cupeler-k8s-model`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-k8s-model/README.md) | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
+| [`cupeler-kube-runtime`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kube-runtime/README.md) | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
+| [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md) | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
 | `cupeler-types` | `cupeler.org/v1alpha1` [`Cupel`](https://cupeler.org) CRD schema, discovery/status-strip policies, and assay status types. |
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
 | `cupeler-sandbox` | Isolation manifests (default-deny `NetworkPolicy`, Service/Secret, shadow `Pod` overrides), `SandboxBackend` + live `KubeSandboxBackend`, and `cupeler`-scoped adapters over `cupeler-kine-harness`. |
 | `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`) and bounded MIP-0003 model verifier (`esr_model.rs`). |
 | `cupeler` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`). |
+
+## Writing a `kube-rs` Operator
+
+The four reusable library crates (`cupeler-kube-runtime`, `cupeler-k8s-model`,
+`cupeler-esr`, and `cupeler-kine-harness`) can be used directly to build,
+operate, and verify `kube-rs` operators. Keep test and verification crates
+strictly in `[dev-dependencies]` (using `git = "https://github.com/cupeler/cupeler"`
+until `0.1.0` is published on crates.io):
+
+```toml
+[dependencies]
+cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler" } # default features only
+cupeler-kube-runtime = { git = "https://github.com/cupeler/cupeler" }
+k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
+kube = { version = "5", default-features = false, features = ["derive", "client", "runtime", "rustls-tls", "ring"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+cupeler-esr = { git = "https://github.com/cupeler/cupeler" }
+cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler", features = ["paused-time"] }
+cupeler-kine-harness = { git = "https://github.com/cupeler/cupeler" }
+```
+
+```rust,ignore
+use std::sync::Arc;
+
+use cupeler_k8s_model::{Clock, SystemClock};
+use cupeler_kube_runtime::{
+    ControllerRunner, ControllerRunnerConfig, FinalizerEvent, LeaderConfig, ReconcileContext,
+    ReconcileOutcome, RunnerError, StatusPatcher, run_finalizer, shutdown_signal,
+};
+use kube::CustomResource;
+use kube::api::Api;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[kube(
+    group = "example.org",
+    version = "v1",
+    kind = "Widget",
+    namespaced,
+    status = "WidgetStatus"
+)]
+pub struct WidgetSpec {
+    #[serde(default)]
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub struct WidgetStatus {
+    #[serde(default)]
+    pub phase: String,
+}
+
+pub async fn reconcile_widget(
+    obj: Arc<Widget>,
+    client: kube::Client,
+    clock: &dyn Clock,
+) -> Result<ReconcileOutcome, std::io::Error> {
+    let api: Api<Widget> = Api::namespaced(client, "default");
+    let status_api = api.clone();
+    run_finalizer(&api, "example.org/widget-finalizer", obj, |event| async move {
+        match event {
+            FinalizerEvent::Apply(w) => {
+                let desired = WidgetStatus {
+                    phase: if w.spec.ready {
+                        "Ready".into()
+                    } else {
+                        "Pending".into()
+                    },
+                };
+                StatusPatcher::new(clock)
+                    .with_ssa("widget-controller", true)
+                    .replace_if_changed(&status_api, &w, &desired)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+            }
+            FinalizerEvent::Cleanup(_) => Ok(ReconcileOutcome::AwaitChange),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)
+}
+
+pub async fn run_operator(client: kube::Client) -> Result<(), RunnerError> {
+    let config = ControllerRunnerConfig {
+        leader: LeaderConfig::new("widget-controller-leader", "default"),
+        metrics_prefix: "widget".into(),
+        ..ControllerRunnerConfig::default()
+    };
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    ControllerRunner::new(config)
+        .run(
+            client,
+            clock,
+            |obj: Arc<Widget>, ctx: ReconcileContext<Arc<dyn Clock>>| async move {
+                reconcile_widget(obj, ctx.client, ctx.state.as_ref()).await
+            },
+            shutdown_signal(),
+        )
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use cupeler_k8s_model::{
+        GvrSelector, InMemoryApiServer, KubeHarness, ManualClock, ObjectKey, ResourceRegistry,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn reconciles_widget_offline() {
+        let gvr = GvrSelector::new("example.org", "v1", "widgets");
+        let mut registry = ResourceRegistry::with_default_builtins();
+        registry.register_crd(gvr.clone(), "Widget", true, true, BTreeMap::new());
+
+        let mut server = InMemoryApiServer::new(registry);
+        let key = ObjectKey::namespaced(gvr, "default", "w1");
+        server.seed_object(key.clone(), json!({ "spec": { "ready": true } }));
+
+        let clock = ManualClock::new(1_700_000_000);
+        let mut harness = KubeHarness::new("default");
+
+        // First pass adds the finalizer; second pass applies Ready status.
+        for _ in 0..2 {
+            harness
+                .run_atomic(&mut server, &clock, &(), async |client, clk, ()| {
+                    let obj = Api::<Widget>::namespaced(client.clone(), "default")
+                        .get("w1")
+                        .await
+                        .expect("get widget");
+                    reconcile_widget(Arc::new(obj), client, clk)
+                        .await
+                        .expect("reconcile widget");
+                })
+                .expect("offline reconcile");
+        }
+
+        assert_eq!(
+            server.get_object(&key).expect("widget")["status"]["phase"],
+            json!("Ready")
+        );
+    }
+}
+```
+
+For exhaustive bounded ESR exploration, wrap `reconcile_widget` in a
+`cupeler_esr::EsrModel` and pass it to `explore_model_with_context`. For
+opt-in live `kine` + `kube-apiserver` parity tests, see
+[`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md).
+See [the adoption guide](https://github.com/cupeler/cupeler/blob/main/docs/minkgw-adoption-guide.md)
+for the full dependency-isolation and split-coverage checklist.
 
 ## Deployment Quickstart
 
@@ -158,13 +318,14 @@ cargo llvm-cov clean --workspace
 cargo coverage-verified -- esr_model:: reconciler::tests::
 ```
 
-Both aliases live in `.cargo/config.toml`. `cargo coverage` enforces `>= 85%`
-line coverage strictly on **unverified code** (excluding the ESR-verified
-reconciler in `crates/cupeler-controller/src/reconciler/`, with
+Both aliases live in `.cargo/config.toml`. `cargo coverage` (which feeds the
+top-level **Coverage** badge) enforces `>= 85%` line coverage strictly on
+**unverified code** (excluding the ESR-verified reconciler in
+`crates/cupeler-controller/src/reconciler/`, with
 `crates/cupeler-controller/src/esr_model.rs` gated by
 `#[cfg(all(test, not(coverage)))]`). `cargo coverage-verified -- esr_model:: reconciler::tests::`
-enforces `>= 85%` line coverage on `reconciler/` under `esr_model` plus the
-remaining non-ESR boundary tests so reconciler branches are executed by ESR
+gates `reconciler/` separately at `>= 85%` line coverage under `esr_model` plus
+the remaining non-ESR boundary tests so reconciler branches are executed by ESR
 exploration or boundary tests. Direct unit tests in `reconciler/tests.rs` are
 retained for status fields normalized away by `canonical_cupel_json` (such as
 `assayRunCounter`, `nextAssayAtSecs`, `lastRemediationAtSecs`, `runSeq`, and
