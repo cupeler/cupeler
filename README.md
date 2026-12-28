@@ -66,8 +66,8 @@ use cupeler_kube_runtime::{
     ControllerRunner, ControllerRunnerConfig, FinalizerEvent, LeaderConfig, ReconcileContext,
     ReconcileOutcome, RunnerError, StatusPatcher, run_finalizer, shutdown_signal,
 };
-use kube::CustomResource;
 use kube::api::Api;
+use kube::{CustomResource, ResourceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -95,7 +95,16 @@ pub async fn reconcile_widget(
     client: kube::Client,
     clock: &dyn Clock,
 ) -> Result<ReconcileOutcome, std::io::Error> {
-    let api: Api<Widget> = Api::namespaced(client, "default");
+    let ns = obj
+        .namespace()
+        .filter(|ns| !ns.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Widget {} is missing metadata.namespace", obj.name_any()),
+            )
+        })?;
+    let api: Api<Widget> = Api::namespaced(client, &ns);
     let status_api = api.clone();
     run_finalizer(&api, "example.org/widget-finalizer", obj, |event| async move {
         match event {
@@ -158,29 +167,37 @@ mod tests {
         registry.register_crd(gvr.clone(), "Widget", true, true, BTreeMap::new());
 
         let mut server = InMemoryApiServer::new(registry);
-        let key = ObjectKey::namespaced(gvr, "default", "w1");
-        server.seed_object(key.clone(), json!({ "spec": { "ready": true } }));
+        let default_key = ObjectKey::namespaced(gvr.clone(), "default", "w1");
+        let team_key = ObjectKey::namespaced(gvr, "team-a", "w1");
+        server.seed_object(default_key.clone(), json!({ "spec": { "ready": false } }));
+        server.seed_object(team_key.clone(), json!({ "spec": { "ready": true } }));
 
         let clock = ManualClock::new(1_700_000_000);
         let mut harness = KubeHarness::new("default");
 
-        // First pass adds the finalizer; second pass applies Ready status.
-        for _ in 0..2 {
-            harness
-                .run_atomic(&mut server, &clock, &(), async |client, clk, ()| {
-                    let obj = Api::<Widget>::namespaced(client.clone(), "default")
-                        .get("w1")
-                        .await
-                        .expect("get widget");
-                    reconcile_widget(Arc::new(obj), client, clk)
-                        .await
-                        .expect("reconcile widget");
-                })
-                .expect("offline reconcile");
+        // First pass adds the finalizer; second pass applies status in each object's namespace.
+        for ns in ["default", "team-a"] {
+            for _ in 0..2 {
+                harness
+                    .run_atomic(&mut server, &clock, &(), async |client, clk, ()| {
+                        let obj = Api::<Widget>::namespaced(client.clone(), ns)
+                            .get("w1")
+                            .await
+                            .expect("get widget");
+                        reconcile_widget(Arc::new(obj), client, clk)
+                            .await
+                            .expect("reconcile widget");
+                    })
+                    .expect("offline reconcile");
+            }
         }
 
         assert_eq!(
-            server.get_object(&key).expect("widget")["status"]["phase"],
+            server.get_object(&default_key).expect("default widget")["status"]["phase"],
+            json!("Pending")
+        );
+        assert_eq!(
+            server.get_object(&team_key).expect("team-a widget")["status"]["phase"],
             json!("Ready")
         );
     }
@@ -318,21 +335,10 @@ cargo llvm-cov clean --workspace
 cargo coverage-verified -- esr_model:: reconciler::tests::
 ```
 
-Both aliases live in `.cargo/config.toml`. `cargo coverage` (which feeds the
-top-level **Coverage** badge) enforces `>= 85%` line coverage strictly on
-**unverified code** (excluding the ESR-verified reconciler in
-`crates/cupeler-controller/src/reconciler/`, with
-`crates/cupeler-controller/src/esr_model.rs` gated by
-`#[cfg(all(test, not(coverage)))]`). `cargo coverage-verified -- esr_model:: reconciler::tests::`
-gates `reconciler/` separately at `>= 85%` line coverage under `esr_model` plus
-the remaining non-ESR boundary tests so reconciler branches are executed by ESR
-exploration or boundary tests. Direct unit tests in `reconciler/tests.rs` are
-retained for status fields normalized away by `canonical_cupel_json` (such as
-`assayRunCounter`, `nextAssayAtSecs`, `lastRemediationAtSecs`, `runSeq`, and
-ID/namespace suffixes) and unmodeled behaviors (progressed-not-available
-deployments, surge rollouts, kubelet filtering, write-boundary swaps, late
-drain after abort receipt, and watch recovery after `TargetUnavailable`); see
-`AGENTS.md` for the full list.
+The `cargo coverage` and `cargo coverage-verified` aliases are defined in
+[`.cargo/config.toml`](https://github.com/cupeler/cupeler/blob/main/.cargo/config.toml);
+see [`AGENTS.md`](https://github.com/cupeler/cupeler/blob/main/AGENTS.md) for
+formal verification and coverage gate details.
 
 ## License
 
