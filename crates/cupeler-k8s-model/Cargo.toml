@@ -29,6 +29,6 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"], op
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 [dev-dependencies]
-cupeler-types = { path = "../cupeler-types" }
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["runtime", "client"] }
+schemars.workspace = true

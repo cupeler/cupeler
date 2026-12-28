@@ -71,8 +71,10 @@ mod esr_model;
   ```bash
   cargo test -p cupeler-kine-harness --test apiserver_ssa_parity
   ```
-- Run opt-in against a local `kine` + `kube-apiserver` pair (via `PATH` or
-  `KINE_BIN` / `KUBE_APISERVER_BIN`):
+- Run opt-in locally against a `kine` + `kube-apiserver` pair (via `PATH` or
+  `KINE_BIN` / `KUBE_APISERVER_BIN`; CI runs this automatically in the
+  checksum-pinned `Live apiserver SSA parity` job using `kine v0.14.5` and
+  `kube-apiserver v1.34.3`):
   ```bash
   cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored
   ```

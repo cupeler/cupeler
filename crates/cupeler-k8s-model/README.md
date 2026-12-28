@@ -95,21 +95,37 @@ are required.
   tracking (including `decodeLiveOrNew` starting-manager handling, per-element
   `MapByKeys`/`Set` update diffs, `MapByKeys` item retention requiring merge key
   field ownership or `.` matching `structured-merge-diff v6.3.0`, returning
-  `422 Invalid` on custom resources when omitting a co-owned field (with a
-  non-empty other-manager entry) would empty a previously non-empty list or
-  object (built-in types treat it as empty and remove the field; explicitly
-  sending `[]` or `{}` returns `422` on `kube-apiserver` and currently `200`
-  in the model), strict `DeleteOptions.preconditions` typing
-  (returns `400` in the model; `kube-apiserver` returns `500`, rejecting either
-  way), custom-resource `/scale` RV-less updates, and whole-object
-  `managed.is_empty()` checks for `before-first-apply`) are exercised offline
-  against `InMemoryApiServer` in CI via
-  `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
-  `StatusPatcher::with_ssa`). Known nuance: `/scale` `managedFields` tracking
-  models stricter built-in HPA conflict behavior across both custom resources
-  and `apps/v1/deployments` rather than every version-specific `ScaleREST`
-  ownership quirk. The matching live `kine` + `kube-apiserver` test in that
-  file is marked `#[ignore]` and runs opt-in via
+  `422 Invalid` on schema-governed CRD fields (`ResourceRegistration::is_crd`,
+  including CRDs inside `*.k8s.io` groups, excluding top-level `ObjectMeta`
+  `/metadata/*`, which normalizes emptied `labels`, `annotations`, `finalizers`,
+  and `ownerReferences` while preserving explicit `f:labels: {}` /
+  `f:annotations: {}` ownership) when omitting a co-owned field would empty a
+  previously non-empty list or object (built-in types treat it as empty and
+  remove the field), skipping empty `Set`/`MapByKeys` lists when computing Apply
+  ownership regardless of live length (keeping `Atomic` lists and the
+  `before-first-apply` Update path intact; explicit empty objects still record
+  `{}`), matching `kube-apiserver v1.34.3` on explicit `entries: []` (200 sole
+  / 422 co-owned) and explicit `spec: {}` (422 sole & co-owned when emptying a
+  non-empty object), strict
+  `DeleteOptions.preconditions` typing (returns `400` in the model;
+  `kube-apiserver` returns `500`, rejecting either way), custom-resource
+  `/scale` RV-less updates, and whole-object `managed.is_empty()` checks for
+  `before-first-apply`) are exercised offline against `InMemoryApiServer` in CI
+  via `crates/cupeler-kine-harness/tests/apiserver_ssa_parity.rs` (including
+  `StatusPatcher::with_ssa`). Known nuances: (1) `/scale` `managedFields`
+  tracking models stricter built-in HPA conflict behavior across both custom
+  resources and `apps/v1/deployments` rather than every version-specific
+  `ScaleREST` ownership quirk; (2) atomic maps on built-in types (such as
+  Service `spec.selector`, Pod/Deployment template `nodeSelector`, and
+  Deployment `spec.selector`) are currently merged key-by-key rather than
+  tracked as single atomic map fields (`ListTopology` models list granularity
+  only); (3) synthesized `before-first-apply` Update entries keep empty
+  associative list markers intact; and (4) built-in `Update` writes of an empty
+  map (such as `ConfigMap` `data: {}`) record an empty map entry whereas
+  `kube-apiserver` omits it. The matching live `kine v0.14.5` +
+  `kube-apiserver v1.34.3`
+  test in that file runs in CI via the checksum-pinned `Live apiserver SSA
+  parity` job and locally via
   `cargo test -p cupeler-kine-harness --test apiserver_ssa_parity -- --ignored`
   when `kine` and `kube-apiserver` binaries are installed.
 - **Per-resource `generation`, unconditional updates, and graceful deletion:**

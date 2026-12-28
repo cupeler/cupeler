@@ -214,4 +214,45 @@ mod tests {
             assert_eq!(from_model_ignore_path_rule(&model), orig);
         }
     }
+
+    #[test]
+    fn wire_format_matches_cupeler_types() {
+        let gvr =
+            cupeler_k8s_model::GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
+        let gvr_json = serde_json::to_value(&gvr).expect("serialize gvr");
+        let ct_gvr: cupeler_types::GvrSelector =
+            serde_json::from_value(gvr_json).expect("deserialize cupeler_types gvr");
+        assert_eq!(ct_gvr.group, gvr.group);
+        assert_eq!(ct_gvr.version, gvr.version);
+        assert_eq!(ct_gvr.resource, gvr.resource);
+
+        let key = cupeler_k8s_model::ObjectKey::namespaced(gvr.clone(), "apps", "r1");
+        let key_json = serde_json::to_value(&key).expect("serialize key");
+        let ct_key: cupeler_types::ObjectKey =
+            serde_json::from_value(key_json).expect("deserialize cupeler_types key");
+        assert_eq!(ct_key.namespace, key.namespace);
+        assert_eq!(ct_key.name, key.name);
+
+        let rule = cupeler_k8s_model::StatusStripRule::shared_slice_by_field(
+            gvr.clone(),
+            vec!["status".into(), "parents".into()],
+            "controllerName",
+            "example.io/ctrl",
+        );
+        let rule_json = serde_json::to_value(&rule).expect("serialize rule");
+        let ct_rule: cupeler_types::StatusStripRule =
+            serde_json::from_value(rule_json).expect("deserialize cupeler_types rule");
+        assert_eq!(ct_rule.slice_path, rule.slice_path);
+        assert_eq!(ct_rule.field, rule.field);
+        assert_eq!(ct_rule.value, rule.value);
+
+        let ignore = cupeler_k8s_model::IgnorePathRule {
+            gvr: Some(gvr),
+            path: vec!["metadata".into(), "annotations".into(), "foo".into()],
+        };
+        let ignore_json = serde_json::to_value(&ignore).expect("serialize ignore");
+        let ct_ignore: cupeler_types::IgnorePathRule =
+            serde_json::from_value(ignore_json).expect("deserialize cupeler_types ignore");
+        assert_eq!(ct_ignore.path, ignore.path);
+    }
 }

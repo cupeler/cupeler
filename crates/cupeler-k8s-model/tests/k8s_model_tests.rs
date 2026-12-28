@@ -20,16 +20,42 @@ use cupeler_k8s_model::{
     ObjectKey, RbacRequest, ReplayBodyProjector, ResourceRegistry, RvDomainTable, RvValue,
     StepReplay, StepRun, TimeRelations, TransportMode, eq_without_rv_and_managed,
 };
-use cupeler_types::Cupel;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::core::v1::{ConfigMap, Event, Secret, Service};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
+use kube::CustomResource;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Event as FinalizerEvent, finalizer};
 use kube::{Api, ResourceExt};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[kube(
+    group = "cupeler.org",
+    version = "v1alpha1",
+    kind = "Cupel",
+    namespaced,
+    status = "CupelStatus"
+)]
+struct CupelSpec {
+    #[serde(rename = "targetRef")]
+    target_ref: TargetRef,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+struct TargetRef {
+    name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+struct CupelStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+}
 
 const REPLICAS_HANDOFF_FIELD_MANAGER: &str = "minkgw-replicas-handoff";
 
@@ -5242,6 +5268,7 @@ fn delete_rejects_mistyped_preconditions_with_400_and_cr_scale_allows_rvless_upd
         namespaced: true,
         has_status_subresource: true,
         has_scale_subresource: true,
+        is_crd: true,
         allow_unconditional_update: false,
         generation_strategy: GenerationStrategy::SpecOnly,
         list_topologies: BTreeMap::new(),
@@ -5463,6 +5490,7 @@ fn ssa_omitting_co_owned_list_builtin_and_empty_other_manager() {
                 "kind": "Widget",
                 "metadata": {"name": "w1", "namespace": "default"},
                 "spec": {
+                    "replicas": 1,
                     "mapEntries": [{"name": "e1", "val": "v1"}]
                 }
             }),
@@ -5494,7 +5522,9 @@ fn ssa_omitting_co_owned_list_builtin_and_empty_other_manager() {
                 "apiVersion": "example.io/v1",
                 "kind": "Widget",
                 "metadata": {"name": "w1", "namespace": "default"},
-                "spec": {}
+                "spec": {
+                    "replicas": 1
+                }
             }),
         ),
         &clock,
@@ -5509,5 +5539,857 @@ fn ssa_omitting_co_owned_list_builtin_and_empty_other_manager() {
     assert!(
         w_obj["spec"].get("mapEntries").is_none(),
         "expected mapEntries to be removed when other manager owns only empty entry, got {w_obj}"
+    );
+}
+
+#[test]
+fn ssa_k8s_io_crd_and_drop_spec_empty_list_vs_empty_object() {
+    let mut reg = registry_with_crds();
+    let k8s_io_crd = GvrSelector::new("parity.networking.k8s.io", "v1", "k8sitems");
+    let mut lists = BTreeMap::new();
+    lists.insert(
+        "/spec/entries".into(),
+        ListTopology::MapByKeys(vec!["name".into()]),
+    );
+    reg.register_crd(k8s_io_crd.clone(), "K8sItem", true, true, lists);
+    assert!(reg.is_crd(&k8s_io_crd));
+    assert!(!reg.is_crd(&deploy_gvr()));
+    assert!(!reg.is_crd(&svc_gvr()));
+
+    let mut server = InMemoryApiServer::new(reg);
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. CRD inside *.k8s.io group must return 422 (not treated as built-in).
+    let k_uri = "/apis/parity.networking.k8s.io/v1/namespaces/default/k8sitems/k1";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{k_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "parity.networking.k8s.io/v1",
+                        "kind": "K8sItem",
+                        "metadata": {"name": "k1", "namespace": "default"},
+                        "spec": {"replicas": 1, "entries": [{"name": "e1", "v": 1}]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    &format!("{k_uri}?fieldManager=u2"),
+                    &json!({"spec": {"entries": [{"name": "e1", "v": 2}]}}),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{k_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "parity.networking.k8s.io/v1",
+                        "kind": "K8sItem",
+                        "metadata": {"name": "k1", "namespace": "default"},
+                        "spec": {"replicas": 1}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+
+    // 2. Trace 1: mgr-c applies spec:{entries:[]} against live non-empty list,
+    //    then mgr-a drops whole spec -> 200 and spec is removed.
+    let w1_key = ObjectKey::namespaced(widget_gvr(), "default", "drop-list");
+    let w1_uri = "/apis/example.io/v1/namespaces/default/widgets/drop-list";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w1_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-list", "namespace": "default"},
+                        "spec": {"mapEntries": [{"name": "e1", "val": "v1"}]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w1_uri}?fieldManager=mgr-c"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-list", "namespace": "default"},
+                        "spec": {"mapEntries": []}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w1_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-list", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert!(
+        server.get_object(&w1_key).unwrap().get("spec").is_none(),
+        "spec should be removed when other manager only applied empty list"
+    );
+
+    // 3. Trace 2: mgr-c applies spec:{}, then mgr-a drops whole spec -> 422.
+    let w2_uri = "/apis/example.io/v1/namespaces/default/widgets/drop-obj";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w2_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-obj", "namespace": "default"},
+                        "spec": {"mapEntries": [{"name": "e1", "val": "v1"}]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w2_uri}?fieldManager=mgr-c"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-obj", "namespace": "default"},
+                        "spec": {}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{w2_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "drop-obj", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+}
+
+#[test]
+fn ssa_empty_associative_list_start_and_crd_object_meta_empty_maps() {
+    let apply_fields_for = |obj: &Value, manager: &str| -> Option<Value> {
+        obj["metadata"]["managedFields"]
+            .as_array()?
+            .iter()
+            .find(|e| e["manager"] == manager && e["operation"] == "Apply")
+            .map(|e| e["fieldsV1"].clone())
+    };
+
+    let mut server = InMemoryApiServer::new(registry_with_crds());
+    let clock = ManualClock::new(1_700_000_000);
+
+    // 1. MapByKeys starting empty alongside sibling `replicas: 1`:
+    //    mgr-b owns only `f:replicas`, and mgr-a omitting `spec` returns 200.
+    let map_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-map-start");
+    let map_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-map-start";
+    let resp = server.handle_http(
+        &ssa_req(
+            &format!("{map_uri}?fieldManager=mgr-b"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "empty-map-start", "namespace": "default"},
+                "spec": {"replicas": 1, "mapEntries": []}
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+    let fields_b = apply_fields_for(server.get_object(&map_key).unwrap(), "mgr-b").unwrap();
+    assert_eq!(fields_b.pointer("/f:spec/f:replicas"), Some(&json!({})));
+    assert_eq!(fields_b.pointer("/f:spec/f:mapEntries"), None);
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{map_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-map-start", "namespace": "default"},
+                        "spec": {"mapEntries": [{"name": "x", "val": "1"}]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{map_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-map-start", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&map_key).unwrap()["spec"],
+        json!({"replicas": 1})
+    );
+
+    // 2. Set starting empty alongside sibling `replicas: 1`:
+    //    mgr-b owns only `f:replicas`, and mgr-a omitting `spec` returns 200.
+    let set_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-set-start");
+    let set_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-set-start";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{set_uri}?fieldManager=mgr-b"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-set-start", "namespace": "default"},
+                        "spec": {"replicas": 1, "setTags": []}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let set_fields_b = apply_fields_for(server.get_object(&set_key).unwrap(), "mgr-b").unwrap();
+    assert_eq!(set_fields_b.pointer("/f:spec/f:replicas"), Some(&json!({})));
+    assert_eq!(set_fields_b.pointer("/f:spec/f:setTags"), None);
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{set_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-set-start", "namespace": "default"},
+                        "spec": {"setTags": ["alpha"]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{set_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-set-start", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server.get_object(&set_key).unwrap()["spec"],
+        json!({"replicas": 1})
+    );
+
+    // 2b. Single-manager empty associative list followed by `spec: {}` returns 200
+    //     and removes `spec` completely (matching live kube-apiserver v1.34.3).
+    let single_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-list-then-empty-spec");
+    let single_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-list-then-empty-spec";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{single_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-list-then-empty-spec", "namespace": "default"},
+                        "spec": {"replicas": 1, "mapEntries": []}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server.get_object(&single_key).unwrap()["spec"],
+        json!({"replicas": 1, "mapEntries": []})
+    );
+    let single_after = server.handle_http(
+        &ssa_req(
+            &format!("{single_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "empty-list-then-empty-spec", "namespace": "default"},
+                "spec": {}
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        single_after.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&single_after.body)
+    );
+    let single_obj = server.get_object(&single_key).unwrap();
+    assert!(
+        single_obj.get("spec").is_none(),
+        "expected spec removed, got {single_obj}"
+    );
+    assert_eq!(
+        apply_fields_for(single_obj, "mgr-a")
+            .unwrap()
+            .pointer("/f:spec"),
+        Some(&json!({}))
+    );
+
+    // 3. Atomic list starting empty still acquires ownership and conflicts on overwrite.
+    let atom_key = ObjectKey::namespaced(widget_gvr(), "default", "empty-atomic");
+    let atom_uri = "/apis/example.io/v1/namespaces/default/widgets/empty-atomic";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{atom_uri}?fieldManager=mgr-b"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-atomic", "namespace": "default"},
+                        "spec": {"atomicItems": []}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    let atom_fields_b = apply_fields_for(server.get_object(&atom_key).unwrap(), "mgr-b").unwrap();
+    assert_eq!(
+        atom_fields_b.pointer("/f:spec/f:atomicItems"),
+        Some(&json!({}))
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{atom_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "empty-atomic", "namespace": "default"},
+                        "spec": {"atomicItems": [1]}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        409
+    );
+
+    // 4. CRD top-level ObjectMeta labels/annotations empty-map cleanup (single-manager
+    //    and co-owner), preserving explicit empty ownership and no-op repeat without RV bump,
+    //    paired with `spec: {}` control returning 422.
+    for (name, field, entry_key) in [
+        ("meta-labels", "labels", "app"),
+        ("meta-ann", "annotations", "note"),
+    ] {
+        let key = ObjectKey::namespaced(widget_gvr(), "default", name);
+        let uri = format!("/apis/example.io/v1/namespaces/default/widgets/{name}");
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": name, "namespace": "default", field: {entry_key: "one"}},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            201
+        );
+        let clear = server.handle_http(
+            &ssa_req(
+                &format!("{uri}?fieldManager=mgr-a"),
+                &json!({
+                    "apiVersion": "example.io/v1",
+                    "kind": "Widget",
+                    "metadata": {"name": name, "namespace": "default", field: {}},
+                    "spec": {"replicas": 1}
+                }),
+            ),
+            &clock,
+        );
+        assert_eq!(
+            clear.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&clear.body)
+        );
+        let after = server.get_object(&key).unwrap();
+        assert!(after["metadata"].get(field).is_none());
+        let rv_after_clear = after["metadata"]["resourceVersion"].clone();
+        let fields_a = apply_fields_for(after, "mgr-a").unwrap();
+        assert_eq!(
+            fields_a.pointer(&format!("/f:metadata/f:{field}")),
+            Some(&json!({}))
+        );
+        assert_eq!(
+            fields_a.pointer(&format!("/f:metadata/f:{field}/f:{entry_key}")),
+            None
+        );
+
+        // No-op repeat must not bump resourceVersion.
+        let repeat = server.handle_http(
+            &ssa_req(
+                &format!("{uri}?fieldManager=mgr-a"),
+                &json!({
+                    "apiVersion": "example.io/v1",
+                    "kind": "Widget",
+                    "metadata": {"name": name, "namespace": "default", field: {}},
+                    "spec": {"replicas": 1}
+                }),
+            ),
+            &clock,
+        );
+        assert_eq!(repeat.status, 200);
+        assert_eq!(
+            server.get_object(&key).unwrap()["metadata"]["resourceVersion"],
+            rv_after_clear
+        );
+
+        // Control: explicit `spec: {}` emptying a non-empty CRD `spec` still returns 422.
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": name, "namespace": "default", field: {}},
+                            "spec": {}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            422
+        );
+
+        // Co-owner variant: mgr-a adds, mgr-b co-owns empty map, mgr-a omits -> 200,
+        // then mgr-a non-force re-add -> 409, force re-add -> 200 and takes over.
+        let co_name = format!("{name}-co");
+        let co_key = ObjectKey::namespaced(widget_gvr(), "default", &co_name);
+        let co_uri = format!("/apis/example.io/v1/namespaces/default/widgets/{co_name}");
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{co_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": co_name, "namespace": "default", field: {entry_key: "one"}},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            201
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{co_uri}?fieldManager=mgr-b"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": co_name, "namespace": "default", field: {}}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            200
+        );
+        assert_eq!(
+            server.get_object(&co_key).unwrap()["metadata"][field][entry_key],
+            json!("one")
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{co_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": co_name, "namespace": "default"},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            200
+        );
+        let co_after = server.get_object(&co_key).unwrap();
+        assert!(co_after["metadata"].get(field).is_none());
+        let co_fields_b = apply_fields_for(co_after, "mgr-b").unwrap();
+        assert_eq!(
+            co_fields_b.pointer(&format!("/f:metadata/f:{field}")),
+            Some(&json!({}))
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{co_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": co_name, "namespace": "default", field: {entry_key: "two"}},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            409
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{co_uri}?fieldManager=mgr-a&force=true"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": co_name, "namespace": "default", field: {entry_key: "two"}},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            200
+        );
+        let co_forced = server.get_object(&co_key).unwrap();
+        assert_eq!(co_forced["metadata"][field][entry_key], json!("two"));
+        assert!(
+            apply_fields_for(co_forced, "mgr-b")
+                .and_then(|f| f.pointer(&format!("/f:metadata/f:{field}")).cloned())
+                .is_none()
+        );
+
+        // Fresh empty-object ownership: mgr-b owns normalized absent metadata.{field}
+        // (non-force populating conflicts with 409) and present empty `spec: {}`
+        // (non-force populating succeeds with 200 on CRDs and retains mgr-b ownership).
+        let fresh_name = format!("{name}-empty-leaf");
+        let fresh_key = ObjectKey::namespaced(widget_gvr(), "default", &fresh_name);
+        let fresh_uri = format!("/apis/example.io/v1/namespaces/default/widgets/{fresh_name}");
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{fresh_uri}?fieldManager=mgr-b"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": fresh_name, "namespace": "default", field: {}},
+                            "spec": {}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            201
+        );
+        assert!(
+            server.get_object(&fresh_key).unwrap()["metadata"]
+                .get(field)
+                .is_none()
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{fresh_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": fresh_name, "namespace": "default", field: {entry_key: "one"}}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            409
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{fresh_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": fresh_name, "namespace": "default"},
+                            "spec": {"replicas": 1}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            200
+        );
+        assert_eq!(
+            apply_fields_for(server.get_object(&fresh_key).unwrap(), "mgr-b")
+                .unwrap()
+                .pointer("/f:spec"),
+            Some(&json!({}))
+        );
+        assert_eq!(
+            server
+                .handle_http(
+                    &ssa_req(
+                        &format!("{fresh_uri}?fieldManager=mgr-a"),
+                        &json!({
+                            "apiVersion": "example.io/v1",
+                            "kind": "Widget",
+                            "metadata": {"name": fresh_name, "namespace": "default"}
+                        }),
+                    ),
+                    &clock,
+                )
+                .status,
+            422
+        );
+    }
+
+    // 4b. Nested present empty object (`spec.opts: {}`) on a CRD allows non-force and
+    //     force populating without stripping mgr-b's empty-object ownership.
+    let opts_key = ObjectKey::namespaced(widget_gvr(), "default", "crd-empty-opts");
+    let opts_uri = "/apis/example.io/v1/namespaces/default/widgets/crd-empty-opts";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-b"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {"k": "v"}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a&force=true"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"},
+                        "spec": {"opts": {"k": "v2"}}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        apply_fields_for(server.get_object(&opts_key).unwrap(), "mgr-b")
+            .unwrap()
+            .pointer("/f:spec/f:opts"),
+        Some(&json!({}))
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{opts_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {"name": "crd-empty-opts", "namespace": "default"}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        422
+    );
+
+    // 5. Co-owned `/metadata/ownerReferences` emptying on a CRD returns 200 and removes
+    //    `ownerReferences` (not 422).
+    let own_key = ObjectKey::namespaced(widget_gvr(), "default", "meta-owners");
+    let own_uri = "/apis/example.io/v1/namespaces/default/widgets/meta-owners";
+    assert_eq!(
+        server
+            .handle_http(
+                &ssa_req(
+                    &format!("{own_uri}?fieldManager=mgr-a"),
+                    &json!({
+                        "apiVersion": "example.io/v1",
+                        "kind": "Widget",
+                        "metadata": {
+                            "name": "meta-owners",
+                            "namespace": "default",
+                            "ownerReferences": [{
+                                "apiVersion": "v1",
+                                "kind": "ConfigMap",
+                                "name": "cm-1",
+                                "uid": "uid-1"
+                            }]
+                        },
+                        "spec": {"replicas": 1}
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        server
+            .handle_http(
+                &merge_req(
+                    &format!("{own_uri}?fieldManager=u2"),
+                    &json!({
+                        "metadata": {
+                            "ownerReferences": [{
+                                "apiVersion": "v1",
+                                "kind": "ConfigMap",
+                                "name": "cm-2",
+                                "uid": "uid-1"
+                            }]
+                        }
+                    }),
+                ),
+                &clock,
+            )
+            .status,
+        200
+    );
+    let own_after = server.handle_http(
+        &ssa_req(
+            &format!("{own_uri}?fieldManager=mgr-a"),
+            &json!({
+                "apiVersion": "example.io/v1",
+                "kind": "Widget",
+                "metadata": {"name": "meta-owners", "namespace": "default"},
+                "spec": {"replicas": 1}
+            }),
+        ),
+        &clock,
+    );
+    assert_eq!(
+        own_after.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&own_after.body)
+    );
+    assert!(
+        server.get_object(&own_key).unwrap()["metadata"]
+            .get("ownerReferences")
+            .is_none()
     );
 }

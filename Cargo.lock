@@ -261,11 +261,11 @@ name = "cupeler-k8s-model"
 version = "0.1.0"
 dependencies = [
  "cupeler-esr",
- "cupeler-types",
  "http",
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "schemars",
  "serde",
  "serde_json",
  "tokio",

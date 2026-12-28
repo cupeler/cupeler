@@ -719,21 +719,16 @@ mod tests {
     }
 
     #[test]
-    fn wire_format_matches_cupeler_types() {
+    fn status_strip_and_ignore_rules_round_trip_json() {
         let gvr = GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes");
         let gvr_json = serde_json::to_value(&gvr).expect("serialize gvr");
-        let ct_gvr: cupeler_types::GvrSelector =
-            serde_json::from_value(gvr_json).expect("deserialize cupeler_types gvr");
-        assert_eq!(ct_gvr.group, gvr.group);
-        assert_eq!(ct_gvr.version, gvr.version);
-        assert_eq!(ct_gvr.resource, gvr.resource);
+        let gvr_rt: GvrSelector = serde_json::from_value(gvr_json).expect("deserialize gvr");
+        assert_eq!(gvr_rt, gvr);
 
         let key = ObjectKey::namespaced(gvr.clone(), "apps", "r1");
         let key_json = serde_json::to_value(&key).expect("serialize key");
-        let ct_key: cupeler_types::ObjectKey =
-            serde_json::from_value(key_json).expect("deserialize cupeler_types key");
-        assert_eq!(ct_key.namespace, key.namespace);
-        assert_eq!(ct_key.name, key.name);
+        let key_rt: ObjectKey = serde_json::from_value(key_json).expect("deserialize key");
+        assert_eq!(key_rt, key);
 
         let rule = StatusStripRule::shared_slice_by_field(
             gvr.clone(),
@@ -742,11 +737,8 @@ mod tests {
             "example.io/ctrl",
         );
         let rule_json = serde_json::to_value(&rule).expect("serialize rule");
-        let ct_rule: cupeler_types::StatusStripRule =
-            serde_json::from_value(rule_json).expect("deserialize cupeler_types rule");
-        assert_eq!(ct_rule.slice_path, rule.slice_path);
-        assert_eq!(ct_rule.field, rule.field);
-        assert_eq!(ct_rule.value, rule.value);
+        let rule_rt: StatusStripRule = serde_json::from_value(rule_json).expect("deserialize rule");
+        assert_eq!(rule_rt, rule);
 
         let whole = StatusStripRule::whole_status(gvr.clone());
         assert_eq!(whole.kind, StatusStripKind::WholeStatus);
@@ -757,9 +749,9 @@ mod tests {
             path: vec!["metadata".into(), "annotations".into(), "foo".into()],
         };
         let ignore_json = serde_json::to_value(&ignore).expect("serialize ignore");
-        let ct_ignore: cupeler_types::IgnorePathRule =
-            serde_json::from_value(ignore_json).expect("deserialize cupeler_types ignore");
-        assert_eq!(ct_ignore.path, ignore.path);
+        let ignore_rt: IgnorePathRule =
+            serde_json::from_value(ignore_json).expect("deserialize ignore");
+        assert_eq!(ignore_rt, ignore);
     }
 
     #[test]
