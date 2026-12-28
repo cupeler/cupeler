@@ -26,5 +26,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+cupeler-k8s-model = { workspace = true, features = ["paused-time"] }
 futures.workspace = true
+k8s-openapi.workspace = true
+schemars.workspace = true
 tempfile.workspace = true

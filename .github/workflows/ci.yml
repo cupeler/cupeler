@@ -518,10 +518,11 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-      - name: Verify crate README examples
+      - name: Verify README examples
         run: |
           cargo test -p cupeler-esr --test esr_mutations readme_job_lease_example_stays_in_sync --locked
           cargo run -p cupeler-esr --example job_lease --locked
+          cargo test -p cupeler --test readme_widget_example --locked
 
       # A docs-only push to main publishes no badges but may have changed
       # the README that embeds them, so check that it still renders the
@@ -567,8 +568,30 @@ jobs:
             | tee target/coverage/coverage.log
 
       - name: Coverage summary
-        if: always()
-        run: cargo llvm-cov report --summary-only --ignore-filename-regex 'cupeler-controller/src/reconciler/' | tee -a "$GITHUB_STEP_SUMMARY"
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          report_file="$(mktemp)"
+          trap 'rm -f "$report_file"' EXIT
+          status=0
+          cargo llvm-cov report --summary-only --ignore-filename-regex 'cupeler-controller/src/reconciler/' \
+            | tee "$report_file" || status=$?
+          {
+            echo '### Unverified Workspace Coverage (excludes `crates/cupeler-controller/src/reconciler/`)'
+            echo ""
+            echo 'Measures strictly unverified workspace code (`cargo coverage`, `>= 85%` line gate; feeds the `coverage` badge). `crates/cupeler-controller/src/esr_model.rs` is compiled out under `#[cfg(all(test, not(coverage)))]`; the ESR-verified reconciler (`crates/cupeler-controller/src/reconciler/`) is gated separately below by `cargo coverage-verified`.'
+            echo ""
+            echo '```text'
+            if [ -s "$report_file" ]; then
+              sed $'s/\033\\[[0-9;]*m//g' "$report_file"
+            else
+              echo "(coverage report unavailable; see the Check coverage threshold step)"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ] && [ -s target/coverage/coverage.json ]; then
+            exit "$status"
+          fi
 
       - name: Upload coverage reports
         if: always()
@@ -595,15 +618,27 @@ jobs:
         run: |
           set -o pipefail
           cargo llvm-cov clean --workspace --locked
+          log_file="$(mktemp)"
+          clean_file="$(mktemp)"
+          trap 'rm -f "$log_file" "$clean_file"' EXIT
+          status=0
+          cargo coverage-verified --locked --summary-only -- esr_model:: reconciler::tests:: 2>&1 \
+            | tee "$log_file" || status=$?
+          sed $'s/\033\\[[0-9;]*m//g' "$log_file" > "$clean_file"
           {
             echo ""
             echo "### Verified Reconciler Coverage (ESR + boundary tests)"
+            echo ""
+            echo 'Measures `crates/cupeler-controller/src/reconciler/` separately (`cargo coverage-verified`, `>= 85%` line gate) under `esr_model` plus retained non-ESR boundary tests.'
+            echo ""
+            echo '```text'
+            if grep -q '^Filename[[:space:]]' "$clean_file"; then
+              awk '/^Filename[[:space:]]/{p=1} p' "$clean_file"
+            else
+              tail -n 50 "$clean_file"
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          status=0
-          cargo coverage-verified --locked --summary-only -- esr_model:: reconciler::tests:: \
-            | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
   # Publishes the coverage and test-count badges for the pushed branch to
