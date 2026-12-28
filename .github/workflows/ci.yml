@@ -518,10 +518,11 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-      - name: Verify crate README examples
+      - name: Verify README examples
         run: |
           cargo test -p cupeler-esr --test esr_mutations readme_job_lease_example_stays_in_sync --locked
           cargo run -p cupeler-esr --example job_lease --locked
+          cargo test -p cupeler --test readme_widget_example --locked
 
       # A docs-only push to main publishes no badges but may have changed
       # the README that embeds them, so check that it still renders the

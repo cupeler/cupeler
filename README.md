@@ -95,37 +95,38 @@ pub async fn reconcile_widget(
     client: kube::Client,
     clock: &dyn Clock,
 ) -> Result<ReconcileOutcome, std::io::Error> {
-    let ns = obj
-        .namespace()
-        .filter(|ns| !ns.is_empty())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Widget {} is missing metadata.namespace", obj.name_any()),
-            )
-        })?;
+    let ns = obj.namespace().filter(|ns| !ns.is_empty()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Widget {} is missing metadata.namespace", obj.name_any()),
+        )
+    })?;
     let api: Api<Widget> = Api::namespaced(client, &ns);
     let status_api = api.clone();
-    run_finalizer(&api, "example.org/widget-finalizer", obj, |event| async move {
-        match event {
-            FinalizerEvent::Apply(w) => {
-                let desired = WidgetStatus {
-                    phase: if w.spec.ready {
-                        "Ready".into()
-                    } else {
-                        "Pending".into()
-                    },
-                };
-                StatusPatcher::new(clock)
-                    .with_ssa("widget-controller", true)
-                    .replace_if_changed(&status_api, &w, &desired)
-                    .await
-                    .map_err(std::io::Error::other)?;
-                Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+    run_finalizer(
+        &api,
+        "example.org/widget-finalizer",
+        obj,
+        |event| async move {
+            match event {
+                FinalizerEvent::Apply(w) => {
+                    let desired = WidgetStatus {
+                        phase: if w.spec.ready {
+                            "Ready".into()
+                        } else {
+                            "Pending".into()
+                        },
+                    };
+                    StatusPatcher::new(clock)
+                        .replace_if_changed(&status_api, &w, &desired)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(ReconcileOutcome::AwaitChange)
+                }
+                FinalizerEvent::Cleanup(_) => Ok(ReconcileOutcome::AwaitChange),
             }
-            FinalizerEvent::Cleanup(_) => Ok(ReconcileOutcome::AwaitChange),
-        }
-    })
+        },
+    )
     .await
     .map_err(std::io::Error::other)
 }
