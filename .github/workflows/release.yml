@@ -57,6 +57,10 @@ jobs:
             tag="$REF_NAME"
             publish_crates="true"
           fi
+          if [ "$publish_crates" != "true" ] && [ "$publish_crates" != "false" ]; then
+            echo "ERROR: invalid publish_crates value '$publish_crates'; expected true or false" >&2
+            exit 1
+          fi
           if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
             echo "ERROR: invalid release tag '$tag'; expected vX.Y.Z or vX.Y.Z-prerelease" >&2
             exit 1
@@ -79,7 +83,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ steps.ref.outputs.tag }}
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
@@ -92,6 +95,8 @@ jobs:
       - name: Verify commit ancestry, version, changelog, and crate metadata
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
           TAG: ${{ steps.ref.outputs.tag }}
           VERSION: ${{ steps.ref.outputs.version }}
           PRERELEASE: ${{ steps.ref.outputs.prerelease }}
@@ -101,19 +106,21 @@ jobs:
           commit="$(git rev-parse HEAD)"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$commit" FETCH_HEAD; then
-            echo "ERROR: tag $TAG ($commit) is not an ancestor of origin/main" >&2
-            exit 1
-          fi
-
-          workspace_version="$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [ "$workspace_version" != "$VERSION" ]; then
-            echo "ERROR: tag version '$VERSION' does not match Cargo.toml [workspace.package].version '$workspace_version'" >&2
+          compare_status="$(gh api "repos/${REPOSITORY}/compare/${commit}...main" --jq .status)"
+          if [ "$compare_status" != "identical" ] && [ "$compare_status" != "ahead" ]; then
+            echo "ERROR: tag $TAG ($commit) is not an ancestor of main (compare status: $compare_status)" >&2
             exit 1
           fi
 
           sh scripts/ci/extract-changelog.sh "$VERSION" CHANGELOG.md >/dev/null
+
+          python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("deploy/deployment.yaml").read_text()
+          matches = re.findall(r'^\s*image:\s*ghcr\.io/[^\s]+$', text, flags=re.MULTILINE)
+          if len(matches) != 1:
+              raise SystemExit(f"ERROR: expected exactly 1 ghcr.io image line in deploy/deployment.yaml, matched {len(matches)}")
+          PY
 
           if [ "$PRERELEASE" = "false" ]; then
             expected_image="image: ghcr.io/${IMAGE_REPO}:${TAG}"
@@ -123,8 +130,10 @@ jobs:
             fi
           fi
 
-          cargo metadata --no-deps --format-version 1 --offline --locked | jq -e '
-            [.packages[] | {name, publish}] |
+          cargo metadata --no-deps --format-version 1 --offline --locked | jq -e --arg v "$VERSION" '
+            [.packages[] | {name, version, publish}] |
+            length == 9 and
+            all(.version == $v) and
             (map(select(.name == "cupeler" or .name == "cupeler-controller" or .name == "cupeler-core" or .name == "cupeler-sandbox" or .name == "cupeler-types")) | length == 5 and all(.publish == [])) and
             (map(select(.name == "cupeler-esr" or .name == "cupeler-k8s-model" or .name == "cupeler-kube-runtime" or .name == "cupeler-kine-harness")) | length == 4 and all(.publish == null))
           ' >/dev/null
@@ -367,7 +376,16 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [verify, build-binaries, merge-image]
+    needs: [verify, build-binaries, merge-image, publish-crates]
+    if: >-
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.build-binaries.result == 'success' &&
+      needs.merge-image.result == 'success' &&
+      (
+        (needs.verify.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
+        (needs.verify.outputs.publish_crates == 'false' && needs.publish-crates.result == 'skipped')
+      )
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -391,8 +409,37 @@ jobs:
           PUBLISH_CRATES: ${{ needs.verify.outputs.publish_crates }}
         run: |
           set -euo pipefail
-          tar -czf "dist/cupeler-${TAG}-deploy.tar.gz" deploy/
-          cp deploy/crd.yaml "dist/cupeler-${TAG}-crd.yaml"
+          rm -rf stage
+          mkdir -p stage
+          cp -R deploy stage/deploy
+          python3 - "$IMAGE_REPO" "$TAG" <<'PY'
+          import pathlib, re, sys
+          image_repo, tag = sys.argv[1], sys.argv[2]
+          path = pathlib.Path("stage/deploy/deployment.yaml")
+          text = path.read_text()
+          updated, count = re.subn(
+              r'(^\s*image:\s*)ghcr\.io/[^\s]+$',
+              lambda m: f"{m.group(1)}ghcr.io/{image_repo}:{tag}",
+              text,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit(f"ERROR: expected exactly 1 ghcr.io image line in deploy/deployment.yaml, matched {count}")
+          path.write_text(updated)
+          PY
+          grep -Fq "image: ghcr.io/${IMAGE_REPO}:${TAG}" stage/deploy/deployment.yaml
+          tar -C stage -czf "dist/cupeler-${TAG}-deploy.tar.gz" deploy
+          cp stage/deploy/crd.yaml "dist/cupeler-${TAG}-crd.yaml"
+          for asset in \
+            "dist/cupeler-${TAG}-linux-amd64.tar.gz" \
+            "dist/cupeler-${TAG}-linux-arm64.tar.gz" \
+            "dist/cupeler-${TAG}-deploy.tar.gz" \
+            "dist/cupeler-${TAG}-crd.yaml"; do
+            if [ ! -s "$asset" ]; then
+              echo "ERROR: missing or empty release asset '$asset'" >&2
+              exit 1
+            fi
+          done
           (
             cd dist
             LC_ALL=C sha256sum cupeler-*.tar.gz cupeler-*-crd.yaml | sort -k2 > SHA256SUMS.txt
@@ -458,31 +505,18 @@ jobs:
           rustup toolchain install "$msrv" --profile minimal
           rustup default "$msrv"
 
-      - name: Select crates.io authentication mode
-        id: auth_mode
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Authenticate via crates.io Trusted Publishing
         id: crates_auth
-        if: steps.auth_mode.outputs.use_oidc == 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish library crates in topological order
         env:
           VERSION: ${{ needs.verify.outputs.version }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth_mode.outputs.use_oidc == 'true' && steps.crates_auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
         run: |
           set -euo pipefail
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "ERROR: CARGO_REGISTRY_TOKEN is empty; configure CARGO_REGISTRY_TOKEN or crates.io Trusted Publishing" >&2
+            echo "ERROR: CARGO_REGISTRY_TOKEN is empty; verify crates.io Trusted Publishing configuration for cupeler/cupeler (release.yml)" >&2
             exit 1
           fi
 
@@ -496,17 +530,16 @@ jobs:
           for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
             code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
             if [ "$code" = "200" ]; then
-              echo "Skipping ${crate} ${VERSION}: already published on crates.io"
+              echo "Skipping ${crate} ${VERSION} upload: already published on crates.io"
               echo "- \`${crate}\` \`${VERSION}\` (already published)" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            elif [ "$code" != "404" ]; then
+            elif [ "$code" = "404" ]; then
+              # Do NOT pass --locked: unpacked sibling dependencies must resolve against crates.io.
+              cargo publish -p "$crate"
+              echo "- \`${crate}\` \`${VERSION}\` (published)" >> "$GITHUB_STEP_SUMMARY"
+            else
               echo "ERROR: unexpected HTTP ${code} checking crates.io for ${crate} ${VERSION}" >&2
               exit 1
             fi
-
-            # Do NOT pass --locked: unpacked sibling dependencies must resolve against crates.io.
-            cargo publish -p "$crate"
-            echo "- \`${crate}\` \`${VERSION}\` (published)" >> "$GITHUB_STEP_SUMMARY"
 
             p1="$(printf '%s' "$crate" | cut -c1-2)"
             p2="$(printf '%s' "$crate" | cut -c3-4)"
