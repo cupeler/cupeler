@@ -3,12 +3,12 @@
 - **Branch:** `antigravity/cip-0001-phase4-kine-harness-and-audit`
 - **Design Doc:** [`docs/cip-0001-lib.md`](cip-0001-lib.md)
 - **Downstream Guide:** [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md)
-- **Status:** Phase 4 in progress — all in-repository work complete (PR #14 merged at `62410dc`, follow-ups on `antigravity/cip-0001-phase4-followups`); only external adoption and publication remain.
+- **Status:** Phase 4 in progress — all in-repository work (PR #14 merged at `62410dc`, follow-ups on `antigravity/cip-0001-phase4-followups`) and `0.1.0` crates.io publication (`v0.1.0` released via PR #20 at `6a4a69a`) are complete; only external `minkgw/minkgw` prototype adoption remains.
 
 ## Remaining Work to Complete CIP-0001 Phase 4
 
 1. **`minkgw/minkgw` prototype adoption (external repo):** validate the extracted crates end-to-end against `minkgw-controller` / `minkgw-model-check` following [`docs/minkgw-adoption-guide.md`](minkgw-adoption-guide.md).
-2. **`0.1.0` crates.io publication (external registry):** publish `cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness` in dependency order (all four now package and pass standalone smoke checks with zero `cupeler-types` or `workspace = true` references).
+2. ~~**`0.1.0` crates.io publication (external registry):**~~ completed — `cupeler-esr`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness` `0.1.0` published in dependency order (`v0.1.0` release, PR #20 at `6a4a69a`).
 
 ## Phase 4 Follow-Ups
 
