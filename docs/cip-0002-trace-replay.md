@@ -88,7 +88,7 @@ All new modules live under `crates/cupeler-esr/src/`, inherit `#![forbid(unsafe_
 
 ### 3.1 `cupeler_esr::graph` Additions & Membership Fix
 
-Add three methods to `CheckGraph<E>`, sharing one internal BFS walk helper between `shortest_cycle` and `shortest_path_within`:
+Add three methods to `CheckGraph<E>`, derive `PartialEq, Eq` on `CheckNode<E>` and `CheckGraph<E>` (matching `CheckEdge<E>`, required for `Exploration`/`ExploreError` equality), and share one internal BFS walk helper between `shortest_cycle` and `shortest_path_within`:
 
 ```rust
 impl<E> CheckGraph<E> {
@@ -200,7 +200,7 @@ pub trait TraceWorld: Sync {
 
 #### Exploration result, partial error preservation, and entry points
 
-All wrapper types (`Transition<W>`, `Exploration<W>`, `ExploreError<W>`, `EqualFuturesError<W>`) use **hand-written** `Clone`, `Debug`, `PartialEq`, `Eq`, `Display`, and `std::error::Error` implementations bounded strictly on `W::Key`, `W::Step`, and `W::Effect` — never `#[derive(...)]`, which would spuriously require `W: Debug + Clone + Eq` and break `.unwrap()` / `.unwrap_err()` for plain `W: TraceWorld`. Result/error/config structs and enums are marked `#[non_exhaustive]` for additive `0.1.x` evolution.
+All wrapper types (`Transition<W>`, `Exploration<W>`, `ExploreError<W>`, `EqualFuturesError<W>`) use **hand-written** `Clone`, `Debug`, `PartialEq`, `Eq`, `Display`, and `std::error::Error` implementations bounded strictly on the associated types — never `#[derive(...)]`, which would spuriously require `W: Debug + Clone + Eq` and break `.unwrap()` / `.unwrap_err()` for plain `W: TraceWorld`. Specifically, `Clone`/`Debug`/`PartialEq`/`Display`/`Error` require only `W: TraceWorld` (since `Key`, `Step`, and `Effect` already require those bounds), while `Eq` impls add explicit `W::Step: Eq, W::Effect: Eq` bounds (and `CheckNode<E>` / `CheckGraph<E>` gain `PartialEq, Eq`). Result/error/config structs and enums are marked `#[non_exhaustive]` for additive `0.1.x` evolution.
 
 ```rust
 pub struct Transition<W: TraceWorld> {
@@ -225,12 +225,31 @@ impl<W: TraceWorld> Exploration<W> {
 }
 
 /// Returned by [`explore_trace`] when exploration stops early (`max_states` or
-/// model error). Retains `partial` so already-discovered edges (including
-/// concrete `UnsafeStep` counterexamples) are never lost.
+/// model error).
+///
+/// **Usage constraint:** do **not** pass `err.partial.graph` to
+/// [`check_progress`](crate::progress::check_progress) — unexpanded frontier
+/// nodes have no outgoing edges, causing false `BadTerminal` violations or
+/// false `Ok(())` results on truncated graphs. Only eager `UnsafeStep` checks
+/// are sound on a partial graph; use [`ExploreError::first_unsafe_step`].
 #[non_exhaustive]
 pub struct ExploreError<W: TraceWorld> {
     pub reason: InconclusiveReason,
     pub partial: Exploration<W>,
+    /// The transition `(from_node, transition)` that exceeded `max_states`,
+    /// when `reason` is [`InconclusiveReason::MaxStatesExceeded`]. Preserved
+    /// separately because no target node exists in `partial.graph`.
+    pub overflow_step: Option<(usize, Transition<W>)>,
+}
+
+impl<W: TraceWorld> ExploreError<W> {
+    /// Scans reachable edges in `self.partial.graph` **plus**
+    /// `self.overflow_step` for the closest eager `UnsafeStep` violation
+    /// without treating unexpanded frontier nodes as terminal states.
+    pub fn first_unsafe_step(
+        &self,
+        edge_violation: impl Fn(&W::Effect) -> Option<String>,
+    ) -> Option<(Vec<W::Step>, String)>;
 }
 
 pub fn replay_trace<W: TraceWorld>(
@@ -248,9 +267,12 @@ pub fn trace_successors<W: TraceWorld>(
 /// Explores `world` using `std::thread::available_parallelism()` worker threads.
 pub fn explore_trace<W: TraceWorld>(world: &W) -> Result<Exploration<W>, ExploreError<W>>;
 
-/// Explores `world` with an explicit worker count; output graph, node IDs, edge
-/// order, first reported `Err`, and lowest-index panic payload are identical
-/// for any `threads >= 1`.
+/// Explores `world` with an explicit worker count. For any `threads >= 1`, the
+/// output graph, node IDs, edge order, first reported `Err`,
+/// `ExploreError::partial` (holding **exactly** the nodes and edges merged
+/// strictly before the lowest failing task index), `ExploreError::overflow_step`
+/// (the lowest-index overflow transition), and lowest-index **indexed task**
+/// panic payload are identical.
 pub fn explore_trace_with_threads<W: TraceWorld>(
     world: &W,
     threads: usize,
@@ -341,7 +363,7 @@ Both `explore_trace_with_threads` and the existing `explore_replay_world_with_th
    - After the `std::thread::scope` joins all workers, sort results strictly by task index.
    - **Precedence within a BFS level:** panics take precedence over `Err(Inconclusive)` — if any task panicked, call `std::panic::resume_unwind` with the **lowest task index's** panic payload; otherwise, if any task returned `Err`, return the **lowest task index's** `Err` (while preserving `partial` in `ExploreError`).
    - This eliminates both nondeterministic worker-join panic ordering and swallowed generic panic messages.
-3. **Consistent `worker_init` invocation:** capture `world.worker_init()` once per BFS level on the calling thread *before* spawning workers, and run it for both `threads == 1` and `threads > 1`.
+3. **Consistent `worker_init` invocation and initializer-panic handling:** capture `world.worker_init()` once per BFS level on the calling thread *before* spawning workers, and run it for both `threads == 1` and `threads > 1`. Wrap each worker's `worker_init()` call in `std::panic::catch_unwind(std::panic::AssertUnwindSafe(..))`, recording any initializer panic under worker index `0..worker_count` (and skipping further tasks on that worker). After join, resume the **lowest worker index's** initializer panic ahead of indexed task panics and `Err(Inconclusive)`. (The thread-count-invariant panic contract applies strictly to indexed task panics; for deterministic `worker_init` closures, worker `0` panics first for any `threads >= 1`.)
 
 *(Under Option A, `ReplayWorld` also gains defaulted `worker_init` and `step_label` methods.)*
 
@@ -429,7 +451,7 @@ impl<T: Send + 'static> Stepped<T> {
 
 **Design & portability notes:**
 - **Zero 64-bit atomics (`Rc<()>` token):** `Gate::install` creates an `Rc<()>` token shared between the thread-local entry (`RefCell<Vec<(Rc<()>, Gate)>>`) and `GateGuard` (no `AtomicU64`, so 32-bit targets without 64-bit atomics such as `powerpc-unknown-linux-gnu` compile cleanly). `Rc<()>` automatically makes `GateGuard: !Send + !Sync` under `#![forbid(unsafe_code)]`, so holding a guard across `.await` in a `Send` task fails to compile rather than dropping on the wrong thread. `Rc::ptr_eq` removes only that exact registration on drop, and records whether it was already consumed for `was_hit()`/`assert_hit()`.
-- **Bounded `Stepped::drop`:** `Stepped` tracks worker completion over a dedicated result channel. `Drop` drops the release channel so the worker can proceed, then waits on the completion channel for up to `patience` (**never** an unbounded `join()`). If it completes within `patience`, the handle is joined cleanly; if it times out, the thread is detached and `Drop` panics *only* when `!std::thread::panicking()` (turning reverse-lock-order deadlocks into clear panics without double-panic aborts).
+- **Bounded `Stepped::drop`:** `Stepped` tracks worker completion over a dedicated result channel. `Drop` drops the release channel so the worker can proceed, then waits on the completion channel for up to `patience` (**never** an unbounded `join()`). If it completes within `patience`, the handle is joined cleanly and **any worker panic payload is forwarded via `std::panic::resume_unwind` when `!std::thread::panicking()`** (so assertion failures while draining after an early drop are never silently swallowed); if it times out, the thread is detached and `Drop` panics *only* when `!std::thread::panicking()` (turning reverse-lock-order deadlocks into clear panics without double-panic aborts).
 - **Single-thread scope of `checkpoint`:** `checkpoint(name)` inspects only the calling thread's TLS gates and stop list; it never intercepts checkpoints on child threads spawned by the code under test.
 - **No crate-root `#![cfg(not(coverage))]`:** consumers keep `cupeler-esr` in `[dev-dependencies]` and guard instrumentation sites with `#[cfg(all(test, not(coverage)))]`.
 
@@ -499,9 +521,9 @@ pub fn check_progress<E>(
 
 | Downstream Consumer | `forbidden_at_rest` Policy | Rationale |
 | --- | --- | --- |
-| `minkgw-controller/src/esr_model/identity.rs` | `\|_| false` | Allows `good` cycles with harmless effects while rejecting `Unsafe`, `BadCycle`, and `BadEnd`. |
+| `minkgw-controller/src/esr_model/identity.rs` | `\|_\| false` | Allows `good` cycles with harmless effects while rejecting `Unsafe`, `BadCycle`, and `BadEnd`. |
 | `minkgw-dataplane-core/src/dp_model/verdict.rs` | `Effects::touches_sockets` | Allows quiet `good` timer/resting cycles, rejects socket-touching resting cycles; domain check `MissedBind` runs on `Exploration::graph` after `check_progress` returns `Ok(())`. |
-| `minkgw-dataplane/src/rama/dp_model/run.rs` (`assert_holds`) | **`\|_| true`** | Preserves Rama's strict no-cycle rule: rejecting every internal system edge inside any system SCC rejects *all* system cycles (including `good` self-loops). Maps `RestingEffect` to Rama's stuck diagnostic. |
+| `minkgw-dataplane/src/rama/dp_model/run.rs` (`assert_holds`) | **`\|_\| true`** | Preserves Rama's strict no-cycle rule: rejecting every internal system edge inside any system SCC rejects *all* system cycles (including `good` self-loops). Maps `RestingEffect` to Rama's stuck diagnostic. |
 
 *(Because `TraceWorld` intentionally omits `is_good` and `bounds`, `minkgw` keeps those two methods on a small local extension trait used by its generic scenario runners.)*
 
@@ -515,10 +537,10 @@ pub fn check_progress<E>(
 | `minkgw-model-check::lib` | `cupeler_esr::graph::{CheckGraph, CheckEdge, CheckNode, Components, EdgeKind, EdgeRef, ShortestPaths}` | Uses `EdgeKind::{User, System, SystemTimer}` instead of `is_system`/`is_timer` booleans. |
 | `minkgw-model-check::search` | `cupeler_esr::replay::{TraceWorld, Exploration, ExploreError, Transition, EqualFuturesConfig, EqualFuturesReport, EqualFuturesError, replay_trace, trace_successors, explore_trace, explore_trace_with_threads, check_equal_futures, assert_equal_futures}` | `inherit_fault` moves to `worker_init`; `is_good`/`bounds` stay on a local `minkgw` extension trait. |
 | `minkgw-model-check::race` | `cupeler_esr::race::{checkpoint, gate, Gate, GateGuard, Held, Stepped, Progress, DEFAULT_PATIENCE}` | Call sites bind `let _guard = gate.install();` (which is `!Send`) and assert unhit stops where appropriate. |
-| `minkgw-controller/src/esr_model/identity.rs` | `TraceWorld` + `explore_trace` + `progress::check_progress` | `forbidden_at_rest = \|_| false`; maps `ProgressCounterexample` to its diagnostic. |
+| `minkgw-controller/src/esr_model/identity.rs` | `TraceWorld` + `explore_trace` + `progress::check_progress` | `forbidden_at_rest = \|_\| false`; maps `ProgressCounterexample` to its diagnostic. |
 | `minkgw-dataplane-core/src/dp_model/{explore,run,verdict}.rs` | `cupeler_esr::replay` + `progress::check_progress` | `forbidden_at_rest = Effects::touches_sockets`; domain `Effects`, `describe()`, and `Failure::MissedBind` remain in `minkgw`. |
 | `minkgw-dataplane-core/src/{pool,outlier}.rs` | `cupeler_esr::race::{checkpoint, gate}` | Guarded by `#[cfg(all(test, not(coverage)))]` (`cupeler-esr` in `[dev-dependencies]`). |
-| `minkgw-dataplane/src/rama/dp_model/{budget,arrival,requests,run}.rs` | `cupeler_esr::race::{Stepped, Progress}` + `cupeler_esr::replay` + `progress::check_progress` | **`forbidden_at_rest = \|_| true`** so every system cycle (including `good` self-loops) fails, matching existing `assert_holds` on all 32 two-node graphs; maps `RestingEffect` to its stuck diagnostic. |
+| `minkgw-dataplane/src/rama/dp_model/{budget,arrival,requests,run}.rs` | `cupeler_esr::race::{Stepped, Progress}` + `cupeler_esr::replay` + `progress::check_progress` | **`forbidden_at_rest = \|_\| true`** so every system cycle (including `good` self-loops) fails, matching existing `assert_holds` on all 32 two-node graphs; maps `RestingEffect` to its stuck diagnostic. |
 
 ---
 
@@ -528,12 +550,12 @@ pub fn check_progress<E>(
 | --- | --- |
 | Key-visible divergent prefix replay (hidden global/env/RNG state) | `replay_trace`, `replay_step`, clean-start oracle replay, and once-per-node terminal-state re-validation assert `W::key(&harness) == expected`, failing closed with `Inconclusive`. *(Hidden state affecting only `Effect` without changing `Key` is outside key-only comparison.)* |
 | Key over-merging hiding distinct future behavior | `check_equal_futures` walks the bounded unmerged trace tree (`max_depth`, `max_transitions`, `min_revisits >= 1`) and returns exact `(key, prefix, expected, observed)` divergence. |
-| Thread-schedule nondeterminism in parallel BFS | Dynamic `AtomicUsize` work-stealing followed by sort-by-task-index before inserting nodes/edges, returning `Err`, or resuming panics. |
-| Nondeterministic or swallowed worker panics | `catch_unwind(AssertUnwindSafe(..))` stores panic payloads under task index; lowest-index panic takes precedence over higher-index panics and over `Err(Inconclusive)`, resumed via `std::panic::resume_unwind`. |
-| Early `max_states` / model error hiding concrete counterexample | `ExploreError { reason, partial }` preserves already-discovered edges so callers can still report concrete `UnsafeStep` violations. |
+| Thread-schedule nondeterminism in parallel BFS | Dynamic `AtomicUsize` work-stealing followed by sort-by-task-index before inserting nodes/edges, returning `Err`, populating `ExploreError::{partial, overflow_step}`, or resuming panics. |
+| Nondeterministic or swallowed worker / initializer panics | `catch_unwind(AssertUnwindSafe(..))` wraps both `worker_init()` (ordered by worker index `0..worker_count`, taking precedence over tasks) and each indexed task (lowest task index wins over higher-index panics and `Err(Inconclusive)`), resumed via `std::panic::resume_unwind`. |
+| Early `max_states` / model error hiding concrete counterexample or misleading `check_progress` | `ExploreError { reason, partial, overflow_step }` preserves already-discovered edges **plus** the exact overflow transition; callers use `ExploreError::first_unsafe_step` (never `check_progress(&err.partial.graph, ..)`). |
 | Leaked thread-local `Gate` on reused worker threads | `Gate::install` returns `GateGuard: !Send + !Sync` holding an `Rc<()>` token (no 64-bit atomics); cross-thread drop fails to compile, and `Rc::ptr_eq` removes the exact registration on drop. |
 | Silent missed checkpoints (typo, compiled out, wrong thread) | `GateGuard::was_hit`/`assert_hit` and `Stepped::remaining_stops`/`assert_all_stops`. |
-| Deadlock on `Stepped::drop` or lock-held checkpoint | Precondition documented; `Stepped::drop` uses a `patience`-bounded completion channel wait (detaching and panicking only when `!std::thread::panicking()`), never an unbounded `join()`; `Held::drop` always unblocks its worker. |
+| Deadlock or swallowed panic on `Stepped::drop` / lock-held checkpoint | Precondition documented; `Stepped::drop` uses a `patience`-bounded completion channel wait (never an unbounded `join()`), forwarding any draining worker panic via `resume_unwind` or panicking on timeout *only* when `!std::thread::panicking()`; `Held::drop` always unblocks its worker. |
 | Nested `Result` masking a progress violation as `Ok` | Flat `Result<(), ProgressError>` (`Violation` vs. `Inconclusive`). |
 | Crate-root `cfg(coverage)` breaking downstream builds | No `#![cfg(not(coverage))]` on `cupeler-esr`; downstream consumers keep `cupeler-esr` in `[dev-dependencies]` and gate their own instrumentation. |
 | Parallel edges sharing the same label | `EdgeRef = (node, edge_index)` identifies every transition uniquely across `CheckGraph`, `ShortestPaths`, `shortest_path_within`, `shortest_cycle`, `forbidden_edge_at_rest`, and `ProgressCounterexample`. |
@@ -543,9 +565,9 @@ pub fn check_progress<E>(
 ## 6. Testing, Coverage & CI Strategy
 
 - **Unit & integration tests in `crates/cupeler-esr`:**
-  - `graph`: `any_sleep_blocked`; excluded-entry regression tests for both `shortest_cycle` (including self-loop on excluded node `0`) and `shortest_path_within`; included-entry empty path (`shortest_path_within`) vs. non-empty cycle (`shortest_cycle`); `forbidden_edge_at_rest` (ignores non-system, exits, and unreachable nodes; deterministic `(distance, node, edge_idx)` tie-breaking).
-  - `replay`: thread-count invariance across `[1, 2, 5, 64]`; deterministic first-`Err` reporting across tied-depth errors; multi-panic deterministic lowest-index panic test (e.g., 8 tasks across 4 threads with tasks 1..7 panicking); panic-vs-`Err` precedence test; `worker_init` fault propagation tested on **both** `threads == 1` and `threads > 1`; key-visible divergent-replay detection on internal, oracle, and **terminal** nodes; `ExploreError::partial` preserving discovered edges when `max_states` is hit; `check_equal_futures` catching intentional over-merging, `InsufficientRevisits`, and `TransitionLimitExceeded`; compile check proving `W: TraceWorld` without `Debug`/`Clone`/`Eq` works with `.unwrap()` / `.unwrap_err()`.
-  - `race`: one-shot `gate` blocking/release; `compile_fail` doctest proving `GateGuard` is `!Send` (cannot be held across `.await` in a `Send` task); dropping the second of two same-name gates before hitting the first; `GateGuard::was_hit`/`assert_hit`; `Stepped` multi-stop sequencing and `remaining_stops`/`assert_all_stops`; `step()` panicking after `Done`; dropping an unreleased `Held` unblocking its worker; bounded `Stepped::drop` timeout with two lock-coupled `Stepped` workers (must fail/timeout instead of hanging); worker panic forwarding; and missed-checkpoint timeout failure.
+  - `graph`: `any_sleep_blocked`; excluded-entry regression tests for both `shortest_cycle` (including self-loop on excluded node `0`) and `shortest_path_within`; included-entry empty path (`shortest_path_within`) vs. non-empty cycle (`shortest_cycle`); `forbidden_edge_at_rest` (ignores non-system, exits, and unreachable nodes; deterministic `(distance, node, edge_idx)` tie-breaking); `PartialEq`/`Eq` on `CheckNode`/`CheckGraph`.
+  - `replay`: thread-count invariance across `[1, 2, 5, 64]` (including `ExploreError::partial` and `overflow_step`); deterministic first-`Err` reporting across tied-depth errors; multi-panic deterministic lowest-index panic test (e.g., 8 tasks across 4 threads with tasks 1..7 panicking); panic-vs-`Err` precedence test; focused `worker_init` panic test (verifying lowest worker index wins ahead of task panics and `Err`); `worker_init` fault propagation tested on **both** `threads == 1` and `threads > 1`; key-visible divergent-replay detection on internal, oracle, and **terminal** nodes; `ExploreError::first_unsafe_step` catching both in-graph and `overflow_step` violations (plus confirming `partial` is never passed to `check_progress`); `check_equal_futures` catching intentional over-merging, `InsufficientRevisits`, and `TransitionLimitExceeded`; compile check proving `W: TraceWorld` without `Debug`/`Clone`/`Eq` works with `.unwrap()` / `.unwrap_err()`.
+  - `race`: one-shot `gate` blocking/release; `compile_fail` doctest proving `GateGuard` is `!Send` (cannot be held across `.await` in a `Send` task) **paired with a compiling positive-control doctest** using the exact same setup holding an uninstalled `Gate` (`Gate: Send`); dropping the second of two same-name gates before hitting the first; `GateGuard::was_hit`/`assert_hit`; `Stepped` multi-stop sequencing and `remaining_stops`/`assert_all_stops`; `step()` panicking after `Done`; dropping an unreleased `Held` unblocking its worker; bounded `Stepped::drop` timeout with two lock-coupled `Stepped` workers (must fail/timeout instead of hanging); `Stepped::drop` forwarding a panic from a draining worker when `!std::thread::panicking()` (and not double-panicking when already unwinding); worker panic forwarding; and missed-checkpoint timeout failure.
   - `progress`: **Rama vs. identity parity test** (same `good` self-loop passes with `|_| false` and fails with `|_| true`); `UnsafeStep` on parallel duplicate-target edge; `UnsafeStep` beating `sleep_blocked` `Inconclusive`; `BadCycle` with exit to good state; `BadTerminal`; `RestingEffect`; empty-graph `Inconclusive`; and unreachable-node exclusion.
 - **Coverage gates:** All new modules reside in `crates/cupeler-esr` and are covered by the existing `cargo coverage` (`>= 85%` unverified gate in `.cargo/config.toml`).
 - **Packaging & CI:** Update CI's `Check external consumer smoke build` in `.github/workflows/ci.yml` to derive the workspace version dynamically from `Cargo.toml` (replacing hardcoded `0.1.0` paths) and exercise `cupeler_esr::replay`, `cupeler_esr::progress`, and `cupeler_esr::race` from the packaged `.crate` tarball.
