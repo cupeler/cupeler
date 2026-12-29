@@ -406,6 +406,7 @@ jobs:
         env:
           IMAGE_REPO: ${{ needs.verify.outputs.image_repo }}
           TAG: ${{ needs.verify.outputs.tag }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
           IS_LATEST: ${{ needs.verify.outputs.is_latest }}
         run: |
           set -euo pipefail
@@ -418,40 +419,54 @@ jobs:
             fi
           done
           image="ghcr.io/${IMAGE_REPO}"
-          if docker buildx imagetools inspect "${image}:${TAG}" >/dev/null 2>&1; then
-            echo "Skipping manifest creation: ${image}:${TAG} already exists (preserving pinned digests; use 'Re-run failed jobs' for partial recovery)."
-            {
-              echo "### Existing Container Image (preserved)"
-              echo ""
-              echo "- \`${image}:${TAG}\` (unchanged)"
-              echo ""
-              echo '```text'
-              docker buildx imagetools inspect "${image}:${TAG}"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            tags=(-t "${image}:${TAG}")
-            if [ "$IS_LATEST" = "true" ]; then
-              tags+=(-t "${image}:latest")
+          inspect_err="$(mktemp)"
+          raw_manifest="$(mktemp)"
+          trap 'rm -f "$inspect_err" "$raw_manifest"' EXIT
+          rc=0
+          docker buildx imagetools inspect --raw "${image}:${TAG}" > "$raw_manifest" 2>"$inspect_err" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            existing_rev="$(jq -r '.annotations["org.opencontainers.image.revision"] // empty' "$raw_manifest")"
+            if [ -n "$existing_rev" ] && [ "$existing_rev" != "$COMMIT" ]; then
+              echo "ERROR: ${image}:${TAG} already exists for commit '${existing_rev}', expected '${COMMIT}'" >&2
+              exit 1
             fi
-            docker buildx imagetools create "${tags[@]}" \
+            if [ -z "$existing_rev" ]; then
+              echo "ERROR: ${image}:${TAG} already exists without org.opencontainers.image.revision annotation; cannot verify commit match against '${COMMIT}'" >&2
+              exit 1
+            fi
+            echo "Skipping ${image}:${TAG} manifest creation: already exists for commit ${COMMIT} (preserving pinned digests)."
+            tag_status="existing (unchanged)"
+          elif grep -Eqi 'not found|manifest unknown|no such manifest' "$inspect_err"; then
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.revision=${COMMIT}" \
+              --annotation "index:org.opencontainers.image.version=${TAG#v}" \
+              -t "${image}:${TAG}" \
               "${image}@${amd64_digest}" \
               "${image}@${arm64_digest}"
-            {
-              echo "### Published Container Image"
-              echo ""
-              echo "- \`${image}:${TAG}\`"
-              if [ "$IS_LATEST" = "true" ]; then
-                echo "- \`${image}:latest\`"
-              fi
-              echo "- \`linux/amd64\`: \`${amd64_digest}\`"
-              echo "- \`linux/arm64\`: \`${arm64_digest}\`"
-              echo ""
-              echo '```text'
-              docker buildx imagetools inspect "${image}:${TAG}"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            tag_status="published"
+          else
+            cat "$inspect_err" >&2
+            exit "$rc"
           fi
+
+          if [ "$IS_LATEST" = "true" ]; then
+            docker buildx imagetools create -t "${image}:latest" "${image}:${TAG}"
+          fi
+
+          {
+            echo "### Container Image"
+            echo ""
+            echo "- \`${image}:${TAG}\` (${tag_status})"
+            if [ "$IS_LATEST" = "true" ]; then
+              echo "- \`${image}:latest\` (updated to \`${image}:${TAG}\`)"
+            fi
+            echo "- \`linux/amd64\`: \`${amd64_digest}\`"
+            echo "- \`linux/arm64\`: \`${arm64_digest}\`"
+            echo ""
+            echo '```text'
+            docker buildx imagetools inspect "${image}:${TAG}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publish-crates:
     name: Publish library crates to crates.io
@@ -646,14 +661,34 @@ jobs:
           else
             flag_args=(--prerelease=false --latest=false)
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            existing_assets="$(gh release view "$TAG" --json assets --jq '.assets | length')"
-            if [ "$existing_assets" -eq 0 ]; then
-              gh release upload "$TAG" dist/*
+          view_err="$(mktemp)"
+          release_json="$(mktemp)"
+          trap 'rm -f "$view_err" "$release_json"' EXIT
+          rc=0
+          gh release view "$TAG" --json isDraft,assets > "$release_json" 2>"$view_err" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            is_draft="$(jq -r '.isDraft' "$release_json")"
+            if [ "$is_draft" = "true" ]; then
+              gh release upload "$TAG" dist/* --clobber
+              gh release edit "$TAG" --draft=false --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
             else
-              echo "Preserving ${existing_assets} existing release asset(s) on ${TAG} (use 'Re-run failed jobs' for partial recovery)."
+              for expected in \
+                "cupeler-${TAG}-linux-amd64.tar.gz" \
+                "cupeler-${TAG}-linux-arm64.tar.gz" \
+                "cupeler-${TAG}-deploy.tar.gz" \
+                "cupeler-${TAG}-crd.yaml" \
+                "SHA256SUMS.txt"; do
+                if ! jq -e --arg n "$expected" '.assets | any(.name == $n)' "$release_json" >/dev/null; then
+                  echo "ERROR: published release '${TAG}' is missing expected asset '${expected}'" >&2
+                  exit 1
+                fi
+              done
+              echo "Preserving complete published assets on ${TAG}."
+              gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
             fi
-            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
-          else
+          elif grep -Eqi 'release not found' "$view_err"; then
             gh release create "$TAG" dist/* --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
+          else
+            cat "$view_err" >&2
+            exit "$rc"
           fi
