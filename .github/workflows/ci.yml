@@ -135,6 +135,10 @@ jobs:
               echo "ERROR: packaged $crate Cargo.toml contains cupeler-types or workspace = true" >&2
               exit 1
             fi
+            if ! cmp -s LICENSE "$smoke/unpacked/$crate-0.1.0/LICENSE"; then
+              echo "ERROR: packaged $crate LICENSE missing or differs from workspace LICENSE" >&2
+              exit 1
+            fi
           done
 
           cp "$repo_root/Cargo.lock" "$smoke/consumer/Cargo.lock"

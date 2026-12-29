@@ -1,3 +1,20 @@
+# Tag-triggered and manually dispatchable release pipeline for cupeler.
+#
+# Recovery guidance:
+#   For partial release failures, prefer GitHub Actions "Re-run failed jobs"
+#   so the original run's built binaries and container digests are reused.
+#   Re-dispatching an already-released tag preserves existing GHCR image tags
+#   and GitHub Release assets instead of clobbering pinned digests/checksums.
+#
+# crates.io authentication:
+#   crates.io Trusted Publishing (OIDC) handles all subsequent releases once a
+#   crate already exists on crates.io, but the *initial* publish of any new
+#   crate requires an API token (`publish-new` scope). Provide a one-time
+#   `CARGO_REGISTRY_TOKEN` repository secret for the first release (or publish
+#   0.1.0 manually once), then configure Trusted Publishing on crates.io and
+#   revoke/delete the secret token. `environment:` is intentionally omitted so
+#   Trusted Publishing can leave the Environment field blank unless configured
+#   on both GitHub and crates.io.
 name: Release
 
 on:
@@ -37,6 +54,7 @@ jobs:
       version: ${{ steps.ref.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
       prerelease: ${{ steps.ref.outputs.prerelease }}
+      is_latest: ${{ steps.meta.outputs.is_latest }}
       image_repo: ${{ steps.ref.outputs.image_repo }}
       publish_crates: ${{ steps.ref.outputs.publish_crates }}
     steps:
@@ -101,6 +119,8 @@ jobs:
           VERSION: ${{ steps.ref.outputs.version }}
           PRERELEASE: ${{ steps.ref.outputs.prerelease }}
           IMAGE_REPO: ${{ steps.ref.outputs.image_repo }}
+          PUBLISH_CRATES: ${{ steps.ref.outputs.publish_crates }}
+          HAS_CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
@@ -114,21 +134,43 @@ jobs:
 
           sh scripts/ci/extract-changelog.sh "$VERSION" CHANGELOG.md >/dev/null
 
-          python3 - <<'PY'
-          import pathlib, re
+          python3 - "$IMAGE_REPO" "$TAG" "$PRERELEASE" <<'PY'
+          import pathlib, re, sys
+          image_repo, tag, prerelease = sys.argv[1], sys.argv[2], sys.argv[3]
           text = pathlib.Path("deploy/deployment.yaml").read_text()
-          matches = re.findall(r'^\s*image:\s*ghcr\.io/[^\s]+$', text, flags=re.MULTILINE)
+          matches = re.findall(r'^\s*image:\s*(ghcr\.io/[^\s]+)\s*$', text, flags=re.MULTILINE)
           if len(matches) != 1:
               raise SystemExit(f"ERROR: expected exactly 1 ghcr.io image line in deploy/deployment.yaml, matched {len(matches)}")
+          if prerelease == "false":
+              expected = f"ghcr.io/{image_repo}:{tag}"
+              if matches[0] != expected:
+                  raise SystemExit(f"ERROR: deploy/deployment.yaml image '{matches[0]}' != expected '{expected}'")
           PY
 
-          if [ "$PRERELEASE" = "false" ]; then
-            expected_image="image: ghcr.io/${IMAGE_REPO}:${TAG}"
-            if ! grep -Fq "$expected_image" deploy/deployment.yaml; then
-              echo "ERROR: deploy/deployment.yaml does not contain '$expected_image'" >&2
+          if [ "$PRERELEASE" = "true" ]; then
+            is_latest="false"
+          else
+            refs="$(gh api --paginate "repos/${REPOSITORY}/git/matching-refs/tags/v" --jq '.[].ref' || true)"
+            is_latest="$(printf '%s\n' "$refs" | python3 - "$VERSION" <<'PY'
+          import re, sys
+          cur = tuple(int(p) for p in sys.argv[1].split("."))
+          stable = [cur]
+          for line in sys.stdin:
+              m = re.fullmatch(r'refs/tags/v([0-9]+)\.([0-9]+)\.([0-9]+)', line.strip())
+              if m:
+                  stable.append(tuple(int(g) for g in m.groups()))
+          print("true" if cur == max(stable) else "false")
+          PY
+            )"
+          fi
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
+
+          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+            if ! cmp -s LICENSE "crates/${crate}/LICENSE"; then
+              echo "ERROR: crates/${crate}/LICENSE is missing or differs from workspace LICENSE" >&2
               exit 1
             fi
-          fi
+          done
 
           cargo metadata --no-deps --format-version 1 --offline --locked | jq -e --arg v "$VERSION" '
             [.packages[] | {name, version, publish}] |
@@ -137,7 +179,21 @@ jobs:
             (map(select(.name == "cupeler" or .name == "cupeler-controller" or .name == "cupeler-core" or .name == "cupeler-sandbox" or .name == "cupeler-types")) | length == 5 and all(.publish == [])) and
             (map(select(.name == "cupeler-esr" or .name == "cupeler-k8s-model" or .name == "cupeler-kube-runtime" or .name == "cupeler-kine-harness")) | length == 4 and all(.publish == null))
           ' >/dev/null
-          echo "OK: verified $TAG ($commit), version $VERSION, changelog, deploy image, and publish metadata"
+
+          if [ "$PUBLISH_CRATES" = "true" ] && [ "$HAS_CARGO_REGISTRY_TOKEN" != "true" ]; then
+            ua="cupeler-release/${VERSION} (https://github.com/cupeler/cupeler)"
+            for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}")"
+              if [ "$code" = "404" ]; then
+                echo "ERROR: crate '${crate}' does not exist on crates.io yet (HTTP 404) and CARGO_REGISTRY_TOKEN is not set. crates.io Trusted Publishing (OIDC) cannot perform the initial publish of a new crate; add a one-time CARGO_REGISTRY_TOKEN secret (publish-new scope) for the initial release (or publish manually once), then configure Trusted Publishing and revoke/delete the token." >&2
+                exit 1
+              elif [ "$code" != "200" ]; then
+                echo "ERROR: unexpected HTTP ${code} checking crates.io existence for '${crate}'" >&2
+                exit 1
+              fi
+            done
+          fi
+          echo "OK: verified $TAG ($commit), version $VERSION, is_latest=$is_latest, changelog, deploy image, LICENSE copies, and publish metadata"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -182,21 +238,27 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          mkdir -p "$tmp/unpacked"
-          cargo package -p cupeler-esr --locked --target-dir "$tmp/verify-target"
-          cargo package \
+          # Verify all four packaged crates together in this credential-free job
+          # so publish-crates can safely run `cargo publish --no-verify`.
+          cargo publish --dry-run --locked \
             -p cupeler-esr \
             -p cupeler-k8s-model \
             -p cupeler-kube-runtime \
             -p cupeler-kine-harness \
-            --no-verify --locked --target-dir "$tmp/pkg-target"
-          for tarball in "$tmp/pkg-target/package"/cupeler-*-"${VERSION}".crate; do
-            tar -xzf "$tarball" -C "$tmp/unpacked"
-          done
+            --target-dir "$tmp/dry-run"
           for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
-            manifest="$tmp/unpacked/${crate}-${VERSION}/Cargo.toml"
+            pkg_dir="$tmp/dry-run/package/${crate}-${VERSION}"
+            manifest="${pkg_dir}/Cargo.toml"
+            if [ ! -f "$manifest" ]; then
+              echo "ERROR: missing unpacked manifest '$manifest'" >&2
+              exit 1
+            fi
             if grep -qE 'cupeler-types|workspace *= *true' "$manifest"; then
               echo "ERROR: packaged $crate Cargo.toml contains cupeler-types or workspace = true" >&2
+              exit 1
+            fi
+            if ! cmp -s LICENSE "${pkg_dir}/LICENSE"; then
+              echo "ERROR: packaged $crate LICENSE missing or differs from workspace LICENSE" >&2
               exit 1
             fi
           done
@@ -340,7 +402,7 @@ jobs:
         env:
           IMAGE_REPO: ${{ needs.verify.outputs.image_repo }}
           TAG: ${{ needs.verify.outputs.tag }}
-          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          IS_LATEST: ${{ needs.verify.outputs.is_latest }}
         run: |
           set -euo pipefail
           amd64_digest="$(tr -d '[:space:]' < digests/amd64.txt)"
@@ -352,27 +414,128 @@ jobs:
             fi
           done
           image="ghcr.io/${IMAGE_REPO}"
-          tags=(-t "${image}:${TAG}")
-          if [ "$PRERELEASE" = "false" ]; then
-            tags+=(-t "${image}:latest")
-          fi
-          docker buildx imagetools create "${tags[@]}" \
-            "${image}@${amd64_digest}" \
-            "${image}@${arm64_digest}"
-          {
-            echo "### Published Container Image"
-            echo ""
-            echo "- \`${image}:${TAG}\`"
-            if [ "$PRERELEASE" = "false" ]; then
-              echo "- \`${image}:latest\`"
+          if docker buildx imagetools inspect "${image}:${TAG}" >/dev/null 2>&1; then
+            echo "Skipping manifest creation: ${image}:${TAG} already exists (preserving pinned digests; use 'Re-run failed jobs' for partial recovery)."
+            {
+              echo "### Existing Container Image (preserved)"
+              echo ""
+              echo "- \`${image}:${TAG}\` (unchanged)"
+              echo ""
+              echo '```text'
+              docker buildx imagetools inspect "${image}:${TAG}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            tags=(-t "${image}:${TAG}")
+            if [ "$IS_LATEST" = "true" ]; then
+              tags+=(-t "${image}:latest")
             fi
-            echo "- \`linux/amd64\`: \`${amd64_digest}\`"
-            echo "- \`linux/arm64\`: \`${arm64_digest}\`"
+            docker buildx imagetools create "${tags[@]}" \
+              "${image}@${amd64_digest}" \
+              "${image}@${arm64_digest}"
+            {
+              echo "### Published Container Image"
+              echo ""
+              echo "- \`${image}:${TAG}\`"
+              if [ "$IS_LATEST" = "true" ]; then
+                echo "- \`${image}:latest\`"
+              fi
+              echo "- \`linux/amd64\`: \`${amd64_digest}\`"
+              echo "- \`linux/arm64\`: \`${arm64_digest}\`"
+              echo ""
+              echo '```text'
+              docker buildx imagetools inspect "${image}:${TAG}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  publish-crates:
+    name: Publish library crates to crates.io
+    needs: [verify, build-binaries, merge-image]
+    if: needs.verify.outputs.publish_crates == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+
+      - name: Select crates.io authentication mode
+        id: auth_mode
+        env:
+          HAS_SECRET_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_SECRET_TOKEN" = "true" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate via crates.io Trusted Publishing
+        id: crates_auth
+        if: steps.auth_mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish library crates in topological order
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth_mode.outputs.use_oidc == 'true' && steps.crates_auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN is empty; configure CARGO_REGISTRY_TOKEN (for initial publish) or crates.io Trusted Publishing (for existing crates)" >&2
+            exit 1
+          fi
+
+          ua="cupeler-release/${VERSION} (https://github.com/cupeler/cupeler)"
+          {
+            echo "### Published crates.io Crates"
             echo ""
-            echo '```text'
-            docker buildx imagetools inspect "${image}:${TAG}"
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # Topological order: cupeler-kine-harness dev-depends on cupeler-kube-runtime.
+          # Use --no-verify because all four crates were already compiled and verified
+          # together in the credential-free `verify` job; this prevents exposing publish
+          # credentials or OIDC request tokens to third-party build scripts/proc macros.
+          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
+            if [ "$code" = "200" ]; then
+              echo "Skipping ${crate} ${VERSION} upload: already published on crates.io"
+              echo "- \`${crate}\` \`${VERSION}\` (already published)" >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$code" = "404" ]; then
+              cargo publish --no-verify --locked -p "$crate"
+              echo "- \`${crate}\` \`${VERSION}\` (published)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "ERROR: unexpected HTTP ${code} checking crates.io for ${crate} ${VERSION}" >&2
+              exit 1
+            fi
+
+            p1="$(printf '%s' "$crate" | cut -c1-2)"
+            p2="$(printf '%s' "$crate" | cut -c3-4)"
+            index_url="https://index.crates.io/${p1}/${p2}/${crate}"
+            visible="false"
+            for _ in $(seq 1 36); do
+              if curl -fsSL -A "$ua" "$index_url" 2>/dev/null | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null 2>&1; then
+                visible="true"
+                break
+              fi
+              sleep 5
+            done
+            if [ "$visible" != "true" ]; then
+              echo "ERROR: ${crate} ${VERSION} did not appear in sparse index (${index_url}) within 180s" >&2
+              exit 1
+            fi
+          done
 
   github-release:
     name: Publish GitHub Release
@@ -425,9 +588,12 @@ jobs:
           )
           if count != 1:
               raise SystemExit(f"ERROR: expected exactly 1 ghcr.io image line in deploy/deployment.yaml, matched {count}")
+          matches = re.findall(r'^\s*image:\s*(ghcr\.io/[^\s]+)\s*$', updated, flags=re.MULTILINE)
+          expected = f"ghcr.io/{image_repo}:{tag}"
+          if matches != [expected]:
+              raise SystemExit(f"ERROR: rendered deploy/deployment.yaml image {matches!r} != [{expected!r}]")
           path.write_text(updated)
           PY
-          grep -Fq "image: ghcr.io/${IMAGE_REPO}:${TAG}" stage/deploy/deployment.yaml
           tar -C stage -czf "dist/cupeler-${TAG}-deploy.tar.gz" deploy
           cp stage/deploy/crd.yaml "dist/cupeler-${TAG}-crd.yaml"
           for asset in \
@@ -466,94 +632,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.tag }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          IS_LATEST: ${{ needs.verify.outputs.is_latest }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            edit_args=(--title "$TAG" --notes-file release-notes.md --verify-tag)
-            if [ "$PRERELEASE" = "true" ]; then
-              edit_args+=(--prerelease)
-            else
-              edit_args+=(--prerelease=false)
-            fi
-            gh release edit "$TAG" "${edit_args[@]}"
+          if [ "$PRERELEASE" = "true" ]; then
+            flag_args=(--prerelease)
+          elif [ "$IS_LATEST" = "true" ]; then
+            flag_args=(--prerelease=false --latest)
           else
-            create_args=(--title "$TAG" --notes-file release-notes.md --verify-tag)
-            if [ "$PRERELEASE" = "true" ]; then
-              create_args+=(--prerelease)
-            fi
-            gh release create "$TAG" dist/* "${create_args[@]}"
+            flag_args=(--prerelease=false --latest=false)
           fi
-
-  publish-crates:
-    name: Publish library crates to crates.io
-    needs: verify
-    if: needs.verify.outputs.publish_crates == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.verify.outputs.commit }}
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: |
-          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)"
-          rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
-
-      - name: Authenticate via crates.io Trusted Publishing
-        id: crates_auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish library crates in topological order
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
-        run: |
-          set -euo pipefail
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "ERROR: CARGO_REGISTRY_TOKEN is empty; verify crates.io Trusted Publishing configuration for cupeler/cupeler (release.yml)" >&2
-            exit 1
-          fi
-
-          ua="cupeler-release/${VERSION} (https://github.com/cupeler/cupeler)"
-          {
-            echo "### Published crates.io Crates"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # Topological order: cupeler-kine-harness dev-depends on cupeler-kube-runtime.
-          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
-            code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
-            if [ "$code" = "200" ]; then
-              echo "Skipping ${crate} ${VERSION} upload: already published on crates.io"
-              echo "- \`${crate}\` \`${VERSION}\` (already published)" >> "$GITHUB_STEP_SUMMARY"
-            elif [ "$code" = "404" ]; then
-              # Do NOT pass --locked: unpacked sibling dependencies must resolve against crates.io.
-              cargo publish -p "$crate"
-              echo "- \`${crate}\` \`${VERSION}\` (published)" >> "$GITHUB_STEP_SUMMARY"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            existing_assets="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+            if [ "$existing_assets" -eq 0 ]; then
+              gh release upload "$TAG" dist/*
             else
-              echo "ERROR: unexpected HTTP ${code} checking crates.io for ${crate} ${VERSION}" >&2
-              exit 1
+              echo "Preserving ${existing_assets} existing release asset(s) on ${TAG} (use 'Re-run failed jobs' for partial recovery)."
             fi
-
-            p1="$(printf '%s' "$crate" | cut -c1-2)"
-            p2="$(printf '%s' "$crate" | cut -c3-4)"
-            index_url="https://index.crates.io/${p1}/${p2}/${crate}"
-            visible="false"
-            for _ in $(seq 1 36); do
-              if curl -fsSL -A "$ua" "$index_url" 2>/dev/null | jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null 2>&1; then
-                visible="true"
-                break
-              fi
-              sleep 5
-            done
-            if [ "$visible" != "true" ]; then
-              echo "ERROR: ${crate} ${VERSION} did not appear in sparse index (${index_url}) within 180s" >&2
-              exit 1
-            fi
-          done
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
+          fi
