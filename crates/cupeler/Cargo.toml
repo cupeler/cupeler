@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Language-agnostic, zero-recompile runtime clean-start oracle and guarded auto-remediator for Kubernetes operators."
 
 [lints]

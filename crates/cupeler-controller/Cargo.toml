@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Cupel reconciliation controller state machine and MIP-0003 bounded ESR formal verifier."
 
 [lints]

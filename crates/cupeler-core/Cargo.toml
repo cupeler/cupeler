@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Core discovery, quiescence, sanitization, diffing, and remediation engine for cupeler."
 
 [lints]

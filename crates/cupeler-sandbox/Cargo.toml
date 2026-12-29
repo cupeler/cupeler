@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://cupeler.org"
+homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Scratch control plane pre-seeder (kine SQLite), isolation manifests, external status replayer, and SandboxBackend for cupeler."
 
 [lints]

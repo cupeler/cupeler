@@ -8,6 +8,8 @@ homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 description = "Reusable production HA runtime, client-side epoch write-gating, probes/metrics, structured logging, strict YAML validation, and ESR-safe controller combinators for kube-rs."
+keywords = ["kubernetes", "kube", "operator", "controller", "leader-election"]
+categories = ["asynchronous", "api-bindings"]
 
 [lints]
 workspace = true

@@ -8,6 +8,8 @@ homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 description = "Generic std-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier and explorer."
+keywords = ["verification", "model-checking", "esr", "reconciliation", "state-machine"]
+categories = ["development-tools::testing", "algorithms"]
 
 [lints]
 workspace = true
