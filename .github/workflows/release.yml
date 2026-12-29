@@ -150,18 +150,22 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then
             is_latest="false"
           else
-            refs="$(gh api --paginate "repos/${REPOSITORY}/git/matching-refs/tags/v" --jq '.[].ref' || true)"
-            is_latest="$(printf '%s\n' "$refs" | python3 - "$VERSION" <<'PY'
-          import re, sys
+            refs_file="$(mktemp)"
+            trap 'rm -f "$refs_file"' EXIT
+            gh api --paginate "repos/${REPOSITORY}/git/matching-refs/tags/v" --jq '.[].ref' > "$refs_file"
+            is_latest="$(python3 - "$VERSION" "$refs_file" <<'PY'
+          import pathlib, re, sys
           cur = tuple(int(p) for p in sys.argv[1].split("."))
           stable = [cur]
-          for line in sys.stdin:
+          for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
               m = re.fullmatch(r'refs/tags/v([0-9]+)\.([0-9]+)\.([0-9]+)', line.strip())
               if m:
                   stable.append(tuple(int(g) for g in m.groups()))
           print("true" if cur == max(stable) else "false")
           PY
             )"
+            rm -f "$refs_file"
+            trap - EXIT
           fi
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
 
