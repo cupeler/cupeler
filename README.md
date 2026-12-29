@@ -37,15 +37,14 @@ and self-verification details.
 ## Writing a `kube-rs` Operator
 
 The four reusable library crates (`cupeler-kube-runtime`, `cupeler-k8s-model`,
-`cupeler-esr`, and `cupeler-kine-harness`) can be used directly to build,
-operate, and verify `kube-rs` operators. Keep test and verification crates
-strictly in `[dev-dependencies]` (using `git = "https://github.com/cupeler/cupeler"`
-until `0.1.0` is published on crates.io):
+`cupeler-esr`, and `cupeler-kine-harness`) are published on crates.io and can be
+used directly to build, operate, and verify `kube-rs` operators. Keep test and
+verification crates strictly in `[dev-dependencies]`:
 
 ```toml
 [dependencies]
-cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler" } # default features only
-cupeler-kube-runtime = { git = "https://github.com/cupeler/cupeler" }
+cupeler-k8s-model = "0.1.0" # default features only
+cupeler-kube-runtime = "0.1.0"
 k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
 kube = { version = "5", default-features = false, features = ["derive", "client", "runtime", "rustls-tls", "ring"] }
 schemars = "1"
@@ -53,9 +52,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-cupeler-esr = { git = "https://github.com/cupeler/cupeler" }
-cupeler-k8s-model = { git = "https://github.com/cupeler/cupeler", features = ["paused-time"] }
-cupeler-kine-harness = { git = "https://github.com/cupeler/cupeler" }
+cupeler-esr = "0.1.0"
+cupeler-k8s-model = { version = "0.1.0", features = ["paused-time"] }
+cupeler-kine-harness = "0.1.0"
 ```
 
 ```rust,ignore
