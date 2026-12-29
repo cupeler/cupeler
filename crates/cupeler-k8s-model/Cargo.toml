@@ -8,6 +8,8 @@ homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 description = "Reusable Kubernetes model types, canonicalization, clock, and dev-only in-memory API server harness for bounded ESR verification."
+keywords = ["kubernetes", "kube", "testing", "verification", "operator"]
+categories = ["development-tools::testing", "api-bindings"]
 
 [lints]
 workspace = true

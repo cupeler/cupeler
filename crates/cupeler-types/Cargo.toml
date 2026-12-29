@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
+publish = false
 description = "Kubernetes CRD and domain types for cupeler.org/v1alpha1."
 
 [lints]

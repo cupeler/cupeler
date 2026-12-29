@@ -8,6 +8,8 @@ homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 description = "Reusable Tier-3 local kine + kube-apiserver test harness: ephemeral ECDSA P-256 PKI, direct kine SQLite pre-seeding, environment status replay, and local process runner."
+keywords = ["kubernetes", "kine", "apiserver", "testing", "harness"]
+categories = ["development-tools::testing"]
 
 [lints]
 workspace = true
