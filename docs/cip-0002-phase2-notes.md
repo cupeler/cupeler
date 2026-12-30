@@ -26,8 +26,7 @@
 
 ### 3. New `cupeler::progress` (`crates/cupeler/src/progress.rs`, §3.4)
 
-- Added `#[non_exhaustive]` `ProgressFailure` (`UnsafeStep { detail }`, `BadCycle`, `BadTerminal`, `RestingEffect`), `ProgressCounterexample`, and `ProgressError` (`Violation`, `Inconclusive(String)` implementing `Display` and `std::error::Error`).
-  - *Note:* `ProgressError::Inconclusive` holds `String` per the Phase 2 task brief (whereas CIP-0002 §3.4 sketches `Inconclusive(Inconclusive)`).
+- Added `#[non_exhaustive]` `ProgressFailure` (`UnsafeStep { detail }`, `BadCycle`, `BadTerminal`, `RestingEffect`), `ProgressCounterexample`, and `ProgressError` (`Violation`, `Inconclusive(Inconclusive)` implementing `Display` and `std::error::Error`, matching CIP-0002 §3.4 verbatim).
 - Implemented `check_progress` over reachable nodes with exact §3.4 priority ordering: empty graph -> `Inconclusive`, eager `UnsafeStep` (checked before `sleep_blocked`, deterministic `(distance, from, edge_index)` tie-break), reachable `sleep_blocked` -> `Inconclusive`, then `BadCycle`, `BadTerminal`, and `RestingEffect` (using `graph.forbidden_edge_at_rest`, `graph.shortest_cycle`, and `graph.shortest_path_within`).
 - Re-exported `pub mod progress;` and its public items from `crates/cupeler/src/lib.rs`.
 

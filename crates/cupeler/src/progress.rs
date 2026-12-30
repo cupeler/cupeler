@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::checker::Inconclusive;
 use crate::graph::{CheckEdge, CheckGraph, EdgeRef};
 
 /// Kind of progress violation detected by [`check_progress`].
@@ -52,7 +53,7 @@ pub enum ProgressError {
     Violation(ProgressCounterexample),
     /// Progress could not be proved (empty graph or reachable `sleep_blocked`
     /// node).
-    Inconclusive(String),
+    Inconclusive(Inconclusive),
 }
 
 impl fmt::Display for ProgressError {
@@ -111,9 +112,9 @@ pub fn check_progress<E>(
     forbidden_at_rest: impl Fn(&E) -> bool,
 ) -> Result<(), ProgressError> {
     if graph.nodes.is_empty() {
-        return Err(ProgressError::Inconclusive(
+        return Err(ProgressError::Inconclusive(Inconclusive(
             "cannot check progress on an empty graph".to_owned(),
-        ));
+        )));
     }
 
     let paths = graph.shortest_paths();
@@ -149,9 +150,9 @@ pub fn check_progress<E>(
 
     // 2. Fail closed if any reachable node is marked sleep_blocked.
     if graph.any_sleep_blocked(&reachable) {
-        return Err(ProgressError::Inconclusive(
+        return Err(ProgressError::Inconclusive(Inconclusive(
             "reachable graph contains sleep_blocked node(s)".to_owned(),
-        ));
+        )));
     }
 
     // 3. System SCC analysis for BadCycle, BadTerminal, and RestingEffect.
@@ -286,7 +287,7 @@ mod tests {
 
         // Without an unsafe edge, sleep_blocked returns Inconclusive.
         let inc = check_progress(&g, |_| true, |_| None, |_| false).unwrap_err();
-        assert!(matches!(inc, ProgressError::Inconclusive(_)));
+        assert!(matches!(inc, ProgressError::Inconclusive(Inconclusive(_))));
         assert!(inc.to_string().contains("inconclusive"));
     }
 
@@ -351,7 +352,7 @@ mod tests {
     fn empty_graph_returns_inconclusive() {
         let g: CheckGraph<()> = CheckGraph::new(0);
         let err = check_progress(&g, |_| true, |_| None, |_| false).unwrap_err();
-        assert!(matches!(err, ProgressError::Inconclusive(_)));
+        assert!(matches!(err, ProgressError::Inconclusive(Inconclusive(_))));
         assert!(err.to_string().contains("empty"));
     }
 
