@@ -4,7 +4,7 @@
 - **Title:** Rename `cupeler-esr` to `cupeler` and Add Generic Trace-Replay Model Checking & Thread-Interleaving Primitives
 - **Status:** Draft (Amended for `cupeler-esr` → `cupeler` Rename — Proposed for Review)
 - **Created:** 2026-12-29
-- **Affected Components:** `Cargo.toml`, `crates/cupeler` (renamed from `crates/cupeler-esr`), `crates/cupeler-cli` (renamed from `crates/cupeler`, keeping `[[bin]] name = "cupeler"`), `crates/cupeler-{k8s-model,kube-runtime,kine-harness,core,controller}`, `.github/workflows/{ci,release}.yml`, `README.md`, `docs/minkgw-adoption-guide.md`
+- **Affected Components:** `Cargo.toml`, `crates/cupeler` (renamed from `crates/cupeler-esr`), `crates/cupeler-cli` (renamed from `crates/cupeler`, keeping `[[bin]] name = "cupeler"` with `doc = false`), `crates/cupeler-{k8s-model,kube-runtime,kine-harness,core,controller}`, `crates/cupeler-{k8s-model,kube-runtime,kine-harness}/README.md`, `packaging/cupeler-esr-deprecated/`, `.github/workflows/{ci,release}.yml`, `scripts/ci/docs-only.sh`, `README.md`, `docs/minkgw-adoption-guide.md`
 - **Schema / Deployment Impact:** None (`cupeler.org/v1alpha1` `Cupel` CRD, `deploy/` runtime behavior, `Dockerfile`, and shipped `cupeler` binary/container image remain unchanged; the `cupeler` library stays zero-dependency `std`-only and `#![forbid(unsafe_code)]`; `cupeler-cli` stays `publish = false`. Note: `cupeler-k8s-model` depends on `cupeler`, `cupeler-core` depends on `cupeler-k8s-model`, and `cupeler-cli` depends on `cupeler-core`, so `cupeler::race` enters `cupeler-cli`'s binary dependency graph while remaining zero-dependency and inert unless called; downstream operators keep `cupeler` in `[dev-dependencies]`, or transitively via `cupeler-k8s-model`'s default features.)
 
 ---
@@ -53,7 +53,7 @@
 - Keep `cupeler` zero-dependency (`std`-only), `#![forbid(unsafe_code)]`, portable to targets without 64-bit atomics, and compatible with Edition 2024 / MSRV `1.100.1`.
 - Preserve deterministic, thread-count-independent exploration graphs, edge ordering, `ExploreError::{partial, overflow_step}`, first error, and lowest-index indexed-task panic reporting.
 - Keep `race` safe against leaked thread-local gates on reused threads (via `!Send` `GateGuard`) and unbounded drops (via `patience`-bounded completion waits).
-- Provide a clean migration path on crates.io by publishing a single terminal `cupeler-esr 0.2.0` deprecation-pointer release pointing to `cupeler`.
+- Provide a clean migration path on crates.io by bootstrapping `cupeler 0.1.0` in Phase 0 (so `v0.2.0` publishes all 4 crates via OIDC) and publishing a single terminal un-yanked `cupeler-esr 0.2.0` deprecation-pointer release pointing to `cupeler` while leaving `cupeler-esr 0.1.0` un-yanked.
 
 **Non-Goals:**
 - Extracting dataplane-specific worlds or verdicts (`dp_model/verdict.rs`, `Effects::touches_sockets`, `Failure::MissedBind`, `rama/dp_model/*`) into `cupeler`. Those stay in `minkgw`, layered directly over `cupeler`'s graph and exploration APIs.
@@ -70,7 +70,7 @@
 
 | Option | Pros | Cons | Decision |
 | --- | --- | --- | --- |
-| **Rename `cupeler-esr` → `cupeler` (and `crates/cupeler` → `cupeler-cli`, `[[bin]] name = "cupeler"`)** | Claims flagship crates.io name (currently `404`); matches broader ESR + trace-replay + progress + `race` scope; shares `CheckGraph`, `Components`, `ShortestPaths`, and `EdgeRef` directly with zero adapter layer; keeps zero dependencies and 4 published crates; leaves shipped `cupeler` binary/Docker image unchanged. | Requires lockstep `v0.2.0` bump, one-time initial-publish bootstrap for brand-new `cupeler`, and one terminal `cupeler-esr 0.2.0` deprecation-pointer upload; crates.io README/description must clearly state it is a library (not `cargo install cupeler`). | **Adopted (Amended Q5)** |
+| **Rename `cupeler-esr` → `cupeler` (and `crates/cupeler` → `cupeler-cli`, `[[bin]] name = "cupeler"`, `doc = false`)** | Claims flagship crates.io name (currently `404`); matches broader ESR + trace-replay + progress + `race` scope; shares `CheckGraph`, `Components`, `ShortestPaths`, and `EdgeRef` directly with zero adapter layer; keeps zero dependencies and 4 published crates; leaves shipped `cupeler` binary/Docker image unchanged. | Requires lockstep `v0.2.0` bump, one-time initial-publish bootstrap of `cupeler 0.1.0` right after Phase 0 (so `v0.2.0` uses OIDC), and one terminal un-yanked `cupeler-esr 0.2.0` deprecation-pointer upload (leaving `0.1.0` un-yanked); crates.io README/description must clearly state it is a library (not `cargo install cupeler`). | **Adopted (Amended Q5)** |
 | Keep `cupeler-esr` | Additive `0.1.1` possible; zero crates.io bootstrap churn. | Leaves the root `cupeler` name unclaimed and misnames a general trace-replay/`race` verifier as ESR-only. | Superseded |
 | Separate 5th crate (`cupeler-model-check` or `cupeler-replay`) | Narrower crate name for `cupeler-esr`. | Duplicates graph/SCC types or forces a dependency edge from `cupeler-esr` onto the new crate; adds permanent release/Trusted Publishing overhead for ~500 LOC of `std`-only code. | Rejected |
 
@@ -99,7 +99,7 @@ Because renaming `cupeler-esr` → `cupeler` (re-exported by `cupeler-k8s-model`
 
 | Current | Renamed | Publishable | Key Details |
 | --- | --- | --- | --- |
-| `crates/cupeler` (`name = "cupeler"`) | `crates/cupeler-cli` (`name = "cupeler-cli"`) | `publish = false` | Add explicit `[[bin]] name = "cupeler" path = "src/main.rs"`; library target becomes `cupeler_cli`. Update `src/main.rs` and `tests/live_e2e.rs` (`use cupeler::cli` → `use cupeler_cli::cli`). Keep `#![doc = include_str!("../../../README.md")]` in `crates/cupeler-cli/src/lib.rs` so the relative path and `.dockerignore` stay unchanged. `src/cli.rs` already prints `cupeler <CARGO_PKG_VERSION>`. |
+| `crates/cupeler` (`name = "cupeler"`) | `crates/cupeler-cli` (`name = "cupeler-cli"`) | `publish = false` | Add explicit `[[bin]] name = "cupeler" path = "src/main.rs" doc = false`; library target becomes `cupeler_cli`. **`doc = false` is required:** Cargo only avoids rustdoc output collisions when lib and bin share one package; without it, `cargo doc --workspace --no-deps --all-features` hits an `output filename collision` at `target/doc/cupeler/index.html` (with the CLI binary overwriting the `cupeler` library docs while Cargo still exits 0 even under `RUSTDOCFLAGS="-D warnings"`). Setting `doc = false` removes the collision, keeps both `cupeler` and `cupeler_cli` library docs, and still builds `--bin cupeler`. Update `src/main.rs` and `tests/live_e2e.rs` (`use cupeler::cli` → `use cupeler_cli::cli`). Keep `#![doc = include_str!("../../../README.md")]` in `crates/cupeler-cli/src/lib.rs` so the relative path and `.dockerignore` stay unchanged. `src/cli.rs` already prints `cupeler <CARGO_PKG_VERSION>`. |
 | `crates/cupeler-esr` (`name = "cupeler-esr"`) | `crates/cupeler` (`name = "cupeler"`) | Yes | Keep `readme = "README.md"` and `crates/cupeler/LICENSE`; update `description`, `keywords`, and `README.md` (first sentence identifies it as the `std`-only verification library and links GitHub Releases / GHCR for the CLI). **No `[[bin]]` target**, so `cargo build --release --locked --bin cupeler` in `Dockerfile`, `ci.yml`, and `release.yml` remains unambiguous. |
 
 #### Workspace dependency updates
@@ -113,45 +113,82 @@ Because renaming `cupeler-esr` → `cupeler` (re-exported by `cupeler-k8s-model`
 - **`.github/workflows/ci.yml`:**
   - `Run examples`: `cargo run -p cupeler --example job_lease --locked`.
   - `Verify README examples`: `cargo test -p cupeler --test esr_mutations readme_job_lease_example_stays_in_sync --locked`, `cargo run -p cupeler --example job_lease --locked`, and `cargo test -p cupeler-cli --test readme_widget_example --locked`.
+  - `docs` job comment (line 501): update `crates/cupeler/src/lib.rs` → `crates/cupeler-cli/src/lib.rs`.
   - Dev-only feature isolation loop: replace old `cupeler` with `cupeler-cli`, and assert `cargo tree -p cupeler -e normal --locked` has zero external dependencies.
   - `Check external consumer smoke build`:
+    - Update the standalone verify line `cargo package -p cupeler-esr --locked --target-dir "$smoke/verify-target"` (line 126) to `-p cupeler`.
     - Derive `$version` dynamically from `Cargo.toml` instead of hardcoding `0.1.0`.
-    - **Critical glob fix:** replace `cupeler-*-0.1.0.crate` (which would silently **miss** `cupeler-<version>.crate` because it has only one hyphen!) with an explicit `for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness` loop unpacking `${crate}-${version}.crate`.
+    - **Glob fix:** replace `cupeler-*-0.1.0.crate` (which misses `cupeler-<version>.crate` because it has only one hyphen, causing the subsequent `LICENSE` comparison to fail on the missing unpacked file) with an explicit `for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness` loop unpacking `${crate}-${version}.crate`.
     - Switch the `pkg-test/Cargo.toml` heredoc from `<<'EOF'` to `<<EOF` so `$version` expands, and patch `cupeler = { path = "$smoke/unpacked/cupeler-${version}" }`.
+- **`scripts/ci/docs-only.sh`:**
+  - Update the comment on line 12 (`crates/cupeler/src/lib.rs` → `crates/cupeler-cli/src/lib.rs`).
 - **`.github/workflows/release.yml`:**
   - Update `LICENSE` copy loop, `cargo metadata` assertion (still 9 packages total: **5 unpublished** — `cupeler-cli`, `cupeler-controller`, `cupeler-core`, `cupeler-sandbox`, `cupeler-types`; **4 published** — `cupeler`, `cupeler-k8s-model`, `cupeler-kube-runtime`, `cupeler-kine-harness`), crates.io existence check, dev-only feature isolation loop (`cupeler-cli`), `cargo publish --dry-run`, topological publish order (`cupeler` → `cupeler-k8s-model` → `cupeler-kube-runtime` → `cupeler-kine-harness`), and release notes list.
   - Sparse-index URL computation (`cut -c1-2` / `cut -c3-4`) stays valid for `cupeler` (7 characters → `https://index.crates.io/cu/pe/cupeler`).
   - `Dockerfile` and `release.yml` `--bin cupeler` build steps require **no changes**.
+- **README & docs touchpoints (sequenced so nothing 404s or ships stale `0.1.0` instructions):**
+  - **Phase 0:** update root `README.md`'s Workspace Crates table (point the library row to `crates/cupeler/README.md` so it does not 404 once `crates/cupeler-esr` is removed, and change the CLI row to `cupeler-cli`), update `crates/cupeler/README.md` (library-first `0.1.0` description linking GitHub Releases / GHCR for the CLI), and rename `cupeler-esr` references to `cupeler` in companion crate READMEs (`crates/cupeler-{k8s-model,kube-runtime,kine-harness}/README.md`).
+  - **Phase 4 (in the `v0.2.0` release-prep PR, *before* tagging `v0.2.0`):** update root `README.md` (which `release.yml` packages into the `v0.2.0` binary tarballs), `crates/cupeler/README.md` (documenting `replay`/`progress`/`race` and `0.2.0`), all companion crate READMEs (which are packaged into the immutable `0.2.0` crates.io uploads and currently cite `0.1.0`), and `docs/minkgw-adoption-guide.md` (updating to `0.2.0` and updating the `minkgw-dataplane` / `minkgw-dataplane-core` row to reflect `[dev-dependencies]` verification usage).
 
 #### Updating `cupeler-esr` on crates.io (one-time terminal `0.2.0` deprecation pointer)
 
 Because crates.io metadata (`description`, `README`, `Cargo.toml`) for an already-published version (`cupeler-esr 0.1.0`) is **immutable**, it cannot be edited in place. To point `https://crates.io/crates/cupeler-esr` at `cupeler` as we go directly to `0.2.0` **without** keeping a permanent 5th crate in the workspace or `release.yml`:
 
 1. Remove `cupeler-esr` from the workspace in Phase 0 so `release.yml` manages only the 4 active crates.
-2. Immediately after `v0.2.0` publishes `cupeler 0.2.0` on crates.io, publish **one final, terminal `cupeler-esr 0.2.0` deprecation-pointer crate** (from a temporary directory, not committed as a workspace member):
-   - `name = "cupeler-esr"`, `version = "0.2.0"`, `edition = "2024"`, `license = "Apache-2.0"`
-   - `description = "Deprecated: renamed to \`cupeler\`. Please depend on \`cupeler\` instead."`
-   - `[badges] maintenance = { status = "deprecated" }`
-   - `README.md` pointing prominently to `https://crates.io/crates/cupeler`
-   - `[dependencies] cupeler = "0.2.0"`
-   - `src/lib.rs`:
-     ```rust
-     #![forbid(unsafe_code)]
-     #![deprecated(
-         since = "0.2.0",
-         note = "cupeler-esr has been renamed to `cupeler`; depend on `cupeler = \"0.2.0\"` instead"
-     )]
+2. Commit a reviewed, standalone pointer package **outside `crates/*`** at `packaging/cupeler-esr-deprecated/` (its own `[workspace]` table excludes it from root `Cargo.toml`'s `members = ["crates/*"]`, and `Dockerfile`'s `COPY crates ./crates` skips it), containing `Cargo.toml`, a copy of the Apache-2.0 `LICENSE`, a `README.md` pointing prominently to `https://crates.io/crates/cupeler`, and `src/lib.rs`:
 
-     pub use cupeler::*;
-     ```
-3. Leave `cupeler-esr 0.2.0` **un-yanked** (and optionally yank `0.1.0` once `0.2.0` is live) so crates.io displays the updated description and README as the default crate page and anyone using `cupeler-esr` sees a compile-time deprecation warning pointing straight to `cupeler`. Because `cupeler-esr 0.2.0` is terminal, it is never bumped again in `0.2.1+`/`0.3.0+`.
+   ```toml
+   [workspace]
 
-#### `cupeler 0.2.0` initial-publish authentication
+   [package]
+   name = "cupeler-esr"
+   version = "0.2.0"
+   edition = "2024"
+   rust-version = "1.100.1"
+   license = "Apache-2.0"
+   repository = "https://github.com/cupeler/cupeler"
+   homepage = "https://cupeler.org"
+   readme = "README.md"
+   description = "Deprecated: renamed to `cupeler`. Please depend on `cupeler` instead."
 
-Because `cupeler` does not exist on crates.io yet (`HTTP 404`), Trusted Publishing (OIDC) cannot perform its initial upload. Two options exist for `v0.2.0`:
+   [badges]
+   maintenance = { status = "deprecated" }
 
-1. **Least-privilege manual bootstrap (recommended):** manually run `cargo publish -p cupeler` once for `0.2.0` using a short-lived `publish-new` token scoped only to `cupeler`, immediately configure Trusted Publishing on `cupeler` (`cupeler/cupeler`, `release.yml`, blank environment), revoke the token, and then push tag `v0.2.0`. `release.yml` sees `cupeler 0.2.0` as HTTP `200`, verifies it on the sparse index, and publishes the remaining 3 crates purely via OIDC with no GitHub Actions secret stored.
-2. **Temporary workflow token:** temporarily configure `CARGO_REGISTRY_TOKEN` (`publish-new` + `publish-update`) as a GitHub Actions secret for `v0.2.0`, push tag `v0.2.0`, then configure Trusted Publishing on `cupeler` and delete/revoke the token.
+   [dependencies]
+   cupeler = "0.2.0"
+   ```
+
+   ```rust
+   #![forbid(unsafe_code)]
+   #![deprecated(
+       since = "0.2.0",
+       note = "cupeler-esr has been renamed to `cupeler`; depend on `cupeler = \"0.2.0\"` instead"
+   )]
+
+   pub use cupeler::*;
+   ```
+
+   - **Primary vs. best-effort deprecation notices:** The crates.io metadata (`description`, `[badges] maintenance = { status = "deprecated" }`, and `README.md` on the default `0.2.0` crate page), docs.rs, `CHANGELOG.md`, and migration notes are the **primary** deprecation notices. The crate-level `#![deprecated(...)]` attribute with `pub use cupeler::*;` is **best-effort only**: in Edition 2024 (verified on Rust 1.100.1), it triggers the `deprecated` lint on an explicit `extern crate cupeler_esr;`, **not** on ordinary `use cupeler_esr::...` or qualified-path imports (nor on trait imports).
+   - **Pre-publish verification:** Before uploading, run `cargo publish --dry-run --manifest-path packaging/cupeler-esr-deprecated/Cargo.toml` and compile a separate external consumer crate fixture against `packaging/cupeler-esr-deprecated` (verifying both the re-exported API and the expected deprecation behavior).
+
+3. **Credentials & Trusted Publisher retirement:** Immediately after `v0.2.0` publishes `cupeler 0.2.0` on crates.io, publish `cupeler-esr 0.2.0` using a **separate short-lived `publish-update` token scoped strictly to `cupeler-esr`** (the Phase 0 `cupeler` `publish-new` token is already revoked). If `cupeler-esr` has crates.io Trusted-Publishing-only enforcement enabled, temporarily allow token publishing for this single upload (or publish via an authenticated one-off workflow) and lock it down again afterward. Once `cupeler-esr 0.2.0` is live, revoke the token and **remove the `release.yml` Trusted Publisher entry from `cupeler-esr`** on crates.io so the retired crate cannot be published by `release.yml`.
+
+4. **Leave both `cupeler-esr 0.2.0` and `cupeler-esr 0.1.0` un-yanked (do not yank `0.1.0`):**
+   - `0.2.0` automatically becomes the default version displayed on `https://crates.io/crates/cupeler-esr`, so yanking `0.1.0` is unnecessary for the crate page.
+   - Published `cupeler-k8s-model 0.1.0` and `cupeler-kine-harness 0.1.0` have normal dependencies on `cupeler-esr ^0.1.0` (and `cupeler-kube-runtime 0.1.0` depends on it transitively through `cupeler-k8s-model`), which `0.2.0` does not satisfy. Yanking `0.1.0` would break fresh dependency resolution for those `0.1.0` crates whenever no existing lockfile is present.
+   - Because `cupeler-esr 0.2.0` is terminal, it is never bumped again in `0.2.1+`/`0.3.0+`. After publishing, run a **fresh consumer resolution check** for `cupeler-k8s-model = "=0.1.0"` in a clean temporary crate with no workspace `Cargo.lock` and no `[patch.crates-io]`.
+
+#### `cupeler` initial-publish bootstrap (claiming the name in Phase 0)
+
+Because `cupeler` does not exist on crates.io yet (`HTTP 404`), Trusted Publishing (OIDC) cannot perform its initial upload.
+
+- **Pre-merge availability check & fallback:** Re-check that `https://crates.io/api/v1/crates/cupeler` returns HTTP `404` right before merging Phase 0. If `cupeler` has been claimed in the meantime, **do not merge Phase 0**; fall back to keeping `cupeler-esr` (or amend CIP-0002 to choose an unclaimed alternate name before merging any rename PR).
+- **Option 1 (Recommended — Early Phase 0 `0.1.0` bootstrap):** Because Phase 0 keeps `[workspace.package].version = "0.1.0"` and `crates/cupeler` is a complete, tested, zero-dependency ESR library:
+  1. Immediately after Phase 0 merges to `main`, check out that exact green `main` commit and verify `cargo publish --dry-run --locked -p cupeler` passes.
+  2. Manually run `cargo publish --locked -p cupeler` once for `0.1.0` using a short-lived `publish-new` token scoped strictly to `cupeler`.
+  3. Immediately configure Trusted Publishing on `cupeler` (`cupeler/cupeler`, `release.yml`, blank environment) and revoke the `publish-new` token.
+  4. This claims `cupeler` immediately with working `0.1.0` code (no empty placeholder, no `v0.1.1` tag, and no changes to the published companion `0.1.0` crates). When `v0.2.0` is tagged in Phase 4, **all four** `0.2.0` crates (`cupeler` → `cupeler-k8s-model` → `cupeler-kube-runtime` → `cupeler-kine-harness`) publish cleanly through `release.yml`'s verified OIDC path *only after* `verify`, `build-binaries`, and `merge-image` succeed — eliminating both the unclaimed-name window during Phases 0–3 and any risk of burning `cupeler 0.2.0` before `release.yml` verifies the tag (since `publish-crates` skips HTTP `200` without comparing tarball contents).
+- **Option 2 (Fallback — Late `v0.2.0` bootstrap):** If deferring bootstrap until Phase 4, either (a) temporarily configure `CARGO_REGISTRY_TOKEN` (`publish-new` + `publish-update`) as a GitHub Actions secret for the `v0.2.0` tag run so `release.yml` publishes all 4 crates only after `verify` + `build-binaries` + `merge-image` succeed (then configure Trusted Publishing on `cupeler` and delete/revoke the secret), or (b) if publishing `cupeler 0.2.0` manually, only upload from the **exact commit to be tagged `v0.2.0`** after green `main` CI and a full four-crate `cargo publish --dry-run --locked` pass (accepting that `cupeler` stays unclaimed until Phase 4 and any subsequent fix to `crates/cupeler` requires bumping past `0.2.0`).
 
 ---
 
@@ -649,8 +686,9 @@ pub fn check_progress<E>(
 | Silent missed checkpoints (typo, compiled out, wrong thread) | `GateGuard::was_hit`/`assert_hit` and `Stepped::remaining_stops`/`assert_all_stops`. |
 | Deadlock or swallowed panic on `Stepped::drop` / lock-held checkpoint | Precondition documented; `Stepped::drop` uses a `patience`-bounded completion channel wait (never an unbounded `join()`), forwarding any draining worker panic via `resume_unwind` or panicking on timeout *only* when `!std::thread::panicking()`; `Held::drop` always unblocks its worker. |
 | Nested `Result` masking a progress violation as `Ok` | Flat `Result<(), ProgressError>` (`Violation` vs. `Inconclusive`). |
-| Smoke-build glob silently skipping `cupeler-<version>.crate` | Explicit `for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness` loop unpacking `${crate}-${version}.crate` with dynamic `$version` lookup. |
-| Conflicting `--bin cupeler` target after rename | Library `crates/cupeler` defines no `[[bin]]`; only `crates/cupeler-cli` defines `[[bin]] name = "cupeler"`. |
+| Smoke-build glob missing `cupeler-<version>.crate` (causing `LICENSE` check failure) | Explicit `for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness` loop unpacking `${crate}-${version}.crate` with dynamic `$version` lookup. |
+| Conflicting `--bin cupeler` target or rustdoc output collision after rename | Library `crates/cupeler` defines no `[[bin]]`; only `crates/cupeler-cli` defines `[[bin]] name = "cupeler" doc = false` (preventing `target/doc/cupeler/index.html` collision). |
+| Yanking `cupeler-esr 0.1.0` breaking published `0.1.0` consumers | Keep `cupeler-esr 0.1.0` un-yanked alongside terminal un-yanked `cupeler-esr 0.2.0`, and verify fresh `cupeler-k8s-model = "=0.1.0"` resolution with no workspace `Cargo.lock` or `[patch.crates-io]`. |
 | Crate-root `cfg(coverage)` breaking downstream builds | No `#![cfg(not(coverage))]` on `cupeler`; downstream consumers keep `cupeler` in `[dev-dependencies]` and gate their own instrumentation. |
 | Parallel edges sharing the same label | `EdgeRef = (node, edge_index)` identifies every transition uniquely across `CheckGraph`, `ShortestPaths`, `shortest_path_within`, `shortest_cycle`, `forbidden_edge_at_rest`, and `ProgressCounterexample`. |
 
@@ -660,9 +698,11 @@ pub fn check_progress<E>(
 
 - **Rename verification (Phase 0):**
   - `cargo build --release --locked --bin cupeler` succeeds unambiguously and `./target/release/cupeler version` outputs `cupeler <version>`.
+  - `cargo doc --workspace --no-deps --all-features --locked` completes with **zero** `output filename collision` warnings on stderr and writes the library crate's docs to `target/doc/cupeler/index.html` (and `cupeler_cli`'s docs to `target/doc/cupeler_cli/index.html`).
   - `cupeler-cli`'s `live_e2e` and `readme_widget_example` integration tests pass.
   - `cargo tree -p cupeler -e normal --locked` shows zero external dependencies.
-  - `ci.yml` external consumer smoke build unpacks `cupeler-${version}.crate` explicitly (plus the 3 companion crates) using dynamically derived `$version`.
+  - `ci.yml` external consumer smoke build runs `cargo package -p cupeler --locked` and unpacks `cupeler-${version}.crate` explicitly (plus the 3 companion crates) using dynamically derived `$version`.
+  - Phase 4 pointer verification: `cargo publish --dry-run --manifest-path packaging/cupeler-esr-deprecated/Cargo.toml` plus a separate external consumer fixture test before publishing `cupeler-esr 0.2.0`, followed by a fresh consumer resolution check for `cupeler-k8s-model = "=0.1.0"` with no workspace `Cargo.lock` and no `[patch.crates-io]`.
 - **Unit & integration tests in `crates/cupeler`:**
   - `graph`: `any_sleep_blocked`; excluded-entry regression tests for both `shortest_cycle` (including self-loop on excluded node `0`) and `shortest_path_within`; included-entry empty path (`shortest_path_within`) vs. non-empty cycle (`shortest_cycle`); `forbidden_edge_at_rest` (ignores non-system, exits, and unreachable nodes; deterministic `(distance, node, edge_idx)` tie-breaking); `PartialEq`/`Eq` on `CheckNode`/`CheckGraph`.
   - `replay`: thread-count invariance across `[1, 2, 5, 64]` (including `ExploreError::partial` and `overflow_step`); deterministic first-`Err` reporting across tied-depth errors; multi-panic deterministic lowest-index panic test (e.g., 8 tasks across 4 threads with tasks 1..7 panicking); panic-vs-`Err` precedence test; focused `worker_init` panic test (verifying lowest worker index wins ahead of task panics and `Err`); `worker_init` fault propagation tested on **both** `threads == 1` and `threads > 1`; key-visible divergent-replay detection on internal, oracle, and **terminal** nodes; `ExploreError::first_unsafe_step` catching both in-graph and `overflow_step` violations (plus confirming `partial` is never passed to `check_progress`); `check_equal_futures` catching intentional over-merging, `InsufficientRevisits`, and `TransitionLimitExceeded`; `ReplayWorld: TraceWorld` interoperability with `explore_trace`/`check_equal_futures`; compile check proving `W: TraceWorld` without `Debug`/`Clone`/`Eq` works with `.unwrap()` / `.unwrap_err()`.
@@ -675,33 +715,39 @@ pub fn check_progress<E>(
 
 ## 7. Phased Implementation Plan
 
-0. **Phase 0 — Workspace & workflow rename (`cupeler-esr` → `cupeler`, `crates/cupeler` → `crates/cupeler-cli`):**
+0. **Phase 0 — Workspace & workflow rename (`cupeler-esr` → `cupeler`, `crates/cupeler` → `crates/cupeler-cli`) + `cupeler 0.1.0` bootstrap:**
+   - Re-verify `https://crates.io/api/v1/crates/cupeler` returns HTTP `404` before merging; if already claimed, stop and keep `cupeler-esr` (or amend CIP-0002 with an unclaimed alternate name).
    - Mechanical rename PR first (keeping `[workspace.package].version = "0.1.0"` and `deploy/deployment.yaml` pointing at live `v0.1.0` on `main` until Phase 4).
-   - Remove `cupeler-esr` from the workspace; rename `crates/cupeler` → `crates/cupeler-cli` (`[[bin]] name = "cupeler"`) and `crates/cupeler-esr` → `crates/cupeler` (no `[[bin]]`).
-   - Update workspace/crate `Cargo.toml` files (dropping unused direct dep in `cupeler-core`), Rust imports, `crates/cupeler/README.md` (library-first description linking GitHub Releases / GHCR for the CLI), `.github/workflows/ci.yml` (including dynamic `$version` lookup and replacing the `cupeler-*-0.1.0.crate` glob), and `.github/workflows/release.yml`.
-1. **Phase 1 — `graph` helpers, bug fix, & shared BFS engine (`ReplayWorld: TraceWorld`):**
+   - Remove `cupeler-esr` from the workspace; rename `crates/cupeler` → `crates/cupeler-cli` (`[[bin]] name = "cupeler" path = "src/main.rs" doc = false`) and `crates/cupeler-esr` → `crates/cupeler` (no `[[bin]]`). Verify `cargo doc --workspace --no-deps --all-features --locked` has zero output filename collisions and writes library docs to `target/doc/cupeler/index.html`.
+   - Update workspace/crate `Cargo.toml` files (dropping unused direct dep in `cupeler-core`), Rust imports, root `README.md`'s Workspace Crates table (fixing the deleted `crates/cupeler-esr/README.md` link and `cupeler-cli` row), `crates/cupeler/README.md` (library-first `0.1.0` description linking GitHub Releases / GHCR for the CLI), companion crate READMEs (`cupeler-esr` → `cupeler`), `.github/workflows/ci.yml` (including `cargo package -p cupeler --locked`, the `crates/cupeler-cli/src/lib.rs` comment, dynamic `$version` lookup, and replacing the `cupeler-*-0.1.0.crate` glob), `scripts/ci/docs-only.sh` (`crates/cupeler-cli/src/lib.rs` comment), and `.github/workflows/release.yml`.
+   - Immediately after Phase 0 merges to `main`, bootstrap **`cupeler 0.1.0`** from that exact green `main` commit (after `cargo publish --dry-run --locked -p cupeler` passes) using a short-lived `publish-new` token scoped strictly to `cupeler`, configure Trusted Publishing (`cupeler/cupeler`, `release.yml`, blank environment), and revoke the token.
+1. **Phase 1 — `graph` helpers, bug fix, `TraceWorld`, & shared BFS engine (`ReplayWorld: TraceWorld`):**
    - Fix `shortest_cycle` membership-before-fast-path ordering, derive `PartialEq, Eq` on `CheckNode`/`CheckGraph`, and add `any_sleep_blocked`, `shortest_path_within`, and `forbidden_edge_at_rest` in `crates/cupeler/src/graph.rs` (sharing one internal BFS walk helper).
-   - Unify `ReplayWorld: TraceWorld` over the shared private BFS engine with a per-successor observation hook, adding key-visible prefix-replay verification (including terminal nodes), `AtomicUsize` work-stealing with `catch_unwind` index-ordered panic/`Err` reporting, and `worker_init` on both `threads == 1` and `threads > 1` (with worker-index initializer-panic ordering).
-2. **Phase 2 — `replay` and `progress` modules:**
-   - Add `crates/cupeler/src/replay.rs` (`TraceWorld`, `Transition`, `Exploration`, `ExploreError` with `overflow_step` and `first_unsafe_step`, `EqualFuturesConfig`, `EqualFuturesReport`, `EqualFuturesError`, `replay_trace`, `trace_successors`, `explore_trace`, `explore_trace_with_threads`, `check_equal_futures`, `assert_equal_futures`) with hand-written bounded trait impls and `#[non_exhaustive]`.
+   - Introduce `pub trait TraceWorld` (in `crates/cupeler/src/replay.rs`, re-exported from `crates/cupeler/src/lib.rs`) and unify `pub trait ReplayWorld: TraceWorld` over the shared private BFS engine with a per-successor observation hook, adding key-visible prefix-replay verification (including terminal nodes), `AtomicUsize` work-stealing with `catch_unwind` index-ordered panic/`Err` reporting, and `worker_init` on both `threads == 1` and `threads > 1` (with worker-index initializer-panic ordering).
+2. **Phase 2 — remaining `replay` API & `progress` module:**
+   - Complete `crates/cupeler/src/replay.rs` (`Transition`, `Exploration`, `ExploreError` with `overflow_step` and `first_unsafe_step`, `EqualFuturesConfig`, `EqualFuturesReport`, `EqualFuturesError`, `replay_trace`, `trace_successors`, `explore_trace`, `explore_trace_with_threads`, `check_equal_futures`, `assert_equal_futures`) with hand-written bounded trait impls and `#[non_exhaustive]`.
    - Add `crates/cupeler/src/progress.rs` (`ProgressFailure`, `ProgressCounterexample`, `ProgressError`, `check_progress`).
 3. **Phase 3 — `race` module:**
    - Add `crates/cupeler/src/race.rs` (`DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`, `GateGuard` with `Rc<()>` token, `Held`, `Stepped`, `Progress`).
-4. **Phase 4 — Prototype migration, lockstep `v0.2.0` release, `cupeler-esr 0.2.0` deprecation pointer, & doc updates:**
+4. **Phase 4 — Prototype migration, pre-tag `v0.2.0` release prep, OIDC release, & `cupeler-esr 0.2.0` deprecation pointer:**
    - **First, prototype the `minkgw/minkgw` migration against a pinned git `rev` of `cupeler/cupeler`** to validate every signature and retire `crates/minkgw-model-check` while APIs can still change.
-   - Bump lockstep workspace version directly to **`0.2.0`** (`Cargo.toml`, `deploy/deployment.yaml` → `ghcr.io/cupeler/cupeler:v0.2.0`, and `CHANGELOG.md` documenting the `cupeler-esr` → `cupeler` rename, `ReplayWorld: TraceWorld`, and key-visible divergent-replay `Inconclusive` behavior).
-   - Bootstrap `cupeler 0.2.0` on crates.io (Option 1 recommended: one-time manual `publish-new` scoped to `cupeler` + Trusted Publishing + revoke token; or Option 2 temporary workflow secret), push tag `v0.2.0` to publish all 4 workspace crates and release artifacts, then publish the **one-time terminal `cupeler-esr 0.2.0` deprecation-pointer crate** (un-yanked, pointing to `cupeler`, optionally yanking `cupeler-esr 0.1.0`).
-   - Open a follow-up docs PR updating `README.md` and `docs/minkgw-adoption-guide.md` to `cupeler = "0.2.0"` and companion `0.2.0` crates (including updating the `minkgw-dataplane` / `minkgw-dataplane-core` row to reflect `[dev-dependencies]` verification usage).
+   - Open and merge the **`v0.2.0` release-prep PR *before* tagging `v0.2.0`**:
+     - Bump lockstep workspace version directly to **`0.2.0`** (`Cargo.toml`, `deploy/deployment.yaml` → `ghcr.io/cupeler/cupeler:v0.2.0`).
+     - Update `CHANGELOG.md` documenting: the `cupeler-esr` → `cupeler` rename; the `ReplayWorld: TraceWorld` supertrait split (implementors split into `impl TraceWorld` + `impl ReplayWorld`, and callers invoking `W::key(..)`/`W::apply(..)`/etc. on a concrete type `W` must also import `TraceWorld` to avoid `E0599`, while generic `W: ReplayWorld` bounds still compile); and key-visible divergent-replay `Inconclusive` behavior.
+     - Update root `README.md` (packaged into `v0.2.0` binary tarballs), `crates/cupeler/README.md`, companion crate READMEs (`crates/cupeler-{k8s-model,kube-runtime,kine-harness}/README.md`, packaged into immutable `0.2.0` crates.io tarballs — updating `0.1.0` references to `0.2.0`), and `docs/minkgw-adoption-guide.md` (updating to `0.2.0` and updating the `minkgw-dataplane` / `minkgw-dataplane-core` row to reflect `[dev-dependencies]` verification usage).
+     - Commit the reviewed standalone deprecation-pointer crate in `packaging/cupeler-esr-deprecated/` (outside `crates/*`, own `[workspace]` table, matching `LICENSE`).
+   - Push tag `v0.2.0`: `release.yml` runs `verify`, `build-binaries`, `merge-image`, and publishes all 4 `0.2.0` crates via pure OIDC Trusted Publishing (using the Phase 0 `cupeler` bootstrap; if deferred under Option 2, follow the §2.4 fallback).
+   - Immediately after `cupeler 0.2.0` is live: run `cargo publish --dry-run --manifest-path packaging/cupeler-esr-deprecated/Cargo.toml` and compile the external consumer fixture, publish terminal un-yanked `cupeler-esr 0.2.0` using a separate short-lived `publish-update` token scoped strictly to `cupeler-esr` (respecting any Trusted-Publishing-only setting), **do NOT yank `cupeler-esr 0.1.0`**, revoke the token, remove `cupeler-esr`'s `release.yml` Trusted Publisher entry on crates.io, and run a fresh consumer resolution check for `cupeler-k8s-model = "=0.1.0"` with no workspace `Cargo.lock` and no `[patch.crates-io]`.
 
 ---
 
 ## 8. Review Consensus & Amendment Decisions (Q1–Q5)
 
 - **Q1 (SemVer & trait hierarchy — Amended):** **`0.2.0` unified `pub trait ReplayWorld: TraceWorld`** backed by **one shared private BFS engine** with a per-successor observation hook. Because the `cupeler-esr` → `cupeler` rename already requires lockstep `v0.2.0`, unifying `ReplayWorld: TraceWorld` eliminates parallel traits while preserving all existing ESR pre-merge checks.
-- **Q2 (`progress` module inclusion):** **Include `cupeler::progress::check_progress`** with a flat `Result<(), ProgressError>` and explicit per-consumer cycle policy (`\|_\| false` for identity, `touches_sockets` for `dp_model/verdict.rs`, **`\|_\| true` for Rama**). `minkgw` retains `is_good` and `bounds` on a local extension trait.
+- **Q2 (`progress` module inclusion):** **Include `cupeler::progress::check_progress`** with a flat `Result<(), ProgressError>` and explicit per-consumer cycle policy (`|_| false` for identity, `touches_sockets` for `dp_model/verdict.rs`, **`|_| true` for Rama**). `minkgw` retains `is_good` and `bounds` on a local extension trait.
 - **Q3 (`worker_init` signature):** **Keep the `'static` boxed closure** (`Box<dyn Fn() + Send + Sync + 'static>`), documented as capturing owned values rather than borrowing `self`, captured on the calling thread *before* spawning workers, wrapped in `catch_unwind` under worker index `0..worker_count`, and tested on both `threads == 1` and `threads > 1`.
 - **Q4 (`race` gating):** **Always compile `cupeler::race`** (zero extra deps, `Rc<()>` token for portability without 64-bit atomics, inert unless called). Acknowledge explicitly that `cupeler-cli`'s transitive dependency on `cupeler` (via `cupeler-core` → `cupeler-k8s-model`) brings the module into the binary dependency graph.
-- **Q5 (Crate naming & positioning — Amended):** **Rename `cupeler-esr` → `cupeler`** (moving the unpublished binary package `crates/cupeler` → `crates/cupeler-cli` with `[[bin]] name = "cupeler"`), go directly to lockstep **`v0.2.0`**, publish a single terminal un-yanked `cupeler-esr 0.2.0` deprecation-pointer crate redirecting crates.io visitors and downstream builds to `cupeler`, clearly mark `cupeler` as the `std`-only verification library in its README/description, distinguish termination from eventual goodness in examples, and update `docs/minkgw-adoption-guide.md`.
+- **Q5 (Crate naming & positioning — Amended):** **Rename `cupeler-esr` → `cupeler`** (moving the unpublished binary package `crates/cupeler` → `crates/cupeler-cli` with `[[bin]] name = "cupeler" doc = false`), bootstrap `cupeler 0.1.0` immediately after Phase 0 merges (so `v0.2.0` publishes all 4 crates through `release.yml`'s verified OIDC path), go directly to lockstep **`v0.2.0`**, publish a single reviewed terminal un-yanked `cupeler-esr 0.2.0` deprecation-pointer crate (**leaving `cupeler-esr 0.1.0` un-yanked**, with crates.io README/description/badge as primary deprecation notice and best-effort `#![deprecated]`), clearly mark `cupeler` as the `std`-only verification library in its README/description, distinguish termination from eventual goodness in examples, and update root/crate READMEs and `docs/minkgw-adoption-guide.md` before tagging `v0.2.0`.
 
 ---
 
