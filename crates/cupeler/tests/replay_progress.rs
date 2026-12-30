@@ -610,7 +610,8 @@ fn check_equal_futures_catches_over_merging_insufficient_revisits_and_limit() {
         }
     }
 
-    let err = check_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(3, 100)).unwrap_err();
+    // Boundary regression: the divergent revisit lands exactly at prefix.len() == max_depth == 1.
+    let err = check_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(1, 100)).unwrap_err();
     assert!(matches!(
         err,
         EqualFuturesError::DivergentFutures {
@@ -624,13 +625,18 @@ fn check_equal_futures_catches_over_merging_insufficient_revisits_and_limit() {
     ));
     assert!(err.to_string().contains("divergent futures"));
 
+    // Larger depth catches the same divergence.
+    let deeper_err =
+        check_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(3, 100)).unwrap_err();
+    assert_eq!(deeper_err, err);
+
     // assert_equal_futures panics cleanly on failure.
     let panic_res = catch_unwind(AssertUnwindSafe(|| {
-        assert_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(3, 100))
+        assert_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(1, 100))
     }));
     assert!(panic_message(panic_res.unwrap_err()).contains("equal-futures check failed"));
 
-    // max_depth == 0 cannot vacuously pass with default min_revisits == 1.
+    // max_depth == 0 evaluates root (len 0) with zero revisits and cannot vacuously pass.
     let zero_depth =
         check_equal_futures(&OverMergedWorld, EqualFuturesConfig::new(0, 100)).unwrap_err();
     assert_eq!(

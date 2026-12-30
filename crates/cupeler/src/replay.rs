@@ -444,7 +444,7 @@ pub fn explore_trace_with_threads<W: TraceWorld>(
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqualFuturesConfig {
-    /// Maximum prefix depth to explore in the unmerged trace tree.
+    /// Maximum prefix depth (inclusive) to evaluate in the unmerged trace tree.
     pub max_depth: usize,
     /// Maximum number of transitions to evaluate before returning
     /// [`EqualFuturesError::TransitionLimitExceeded`].
@@ -676,9 +676,6 @@ pub fn check_equal_futures<W: TraceWorld>(
     let mut transitions_checked = 0usize;
 
     while let Some((prefix, key)) = queue.pop_front() {
-        if prefix.len() >= config.max_depth {
-            continue;
-        }
         let successors = trace_successors(world, &prefix, &key)
             .map_err(|e| EqualFuturesError::Inconclusive(InconclusiveReason::ModelError(e)))?;
         if successors.len() > config.max_transitions.saturating_sub(transitions_checked) {
@@ -711,7 +708,7 @@ pub fn check_equal_futures<W: TraceWorld>(
             }
         }
 
-        if prefix.len() + 1 < config.max_depth {
+        if prefix.len() < config.max_depth {
             for t in successors {
                 let mut next_prefix = prefix.clone();
                 next_prefix.push(t.step);
