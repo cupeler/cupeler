@@ -1,4 +1,4 @@
-use cupeler_esr::{
+use cupeler::{
     DeadlineRelation, EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model,
 };
 

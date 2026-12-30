@@ -15,7 +15,7 @@ unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
 [workspace.dependencies]
-cupeler-esr = { version = "0.1.0", path = "crates/cupeler-esr" }
+cupeler = { version = "0.1.0", path = "crates/cupeler" }
 cupeler-k8s-model = { version = "0.1.0", path = "crates/cupeler-k8s-model" }
 cupeler-kube-runtime = { version = "0.1.0", path = "crates/cupeler-kube-runtime" }
 cupeler-kine-harness = { version = "0.1.0", path = "crates/cupeler-kine-harness" }

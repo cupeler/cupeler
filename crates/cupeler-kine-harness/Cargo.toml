@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
-cupeler-esr.workspace = true
+cupeler.workspace = true
 cupeler-k8s-model.workspace = true
 http.workspace = true
 k8s-openapi.workspace = true

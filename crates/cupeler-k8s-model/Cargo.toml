@@ -20,7 +20,7 @@ test-harness = ["dep:http", "dep:http-body-util", "dep:kube", "dep:tokio", "dep:
 paused-time = ["test-harness", "tokio/test-util"]
 
 [dependencies]
-cupeler-esr.workspace = true
+cupeler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

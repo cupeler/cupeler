@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cupeler::cli::run_cli;
+use cupeler_cli::cli::run_cli;
 use cupeler_controller::leader::LeaderConfig;
 use cupeler_controller::port::{ClusterPort, InMemoryCluster, TargetWorkloadState};
 use cupeler_controller::runtime::{

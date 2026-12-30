@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use cupeler_esr::checker::Inconclusive;
-use cupeler_esr::projection::{DeadlineRelation, RankTable, TimestampRelation};
+use cupeler::checker::Inconclusive;
+use cupeler::projection::{DeadlineRelation, RankTable, TimestampRelation};
 use serde_json::{Map, Value, json};
 
 use crate::canonical::eq_without_rv_and_managed;

@@ -1,11 +1,11 @@
 use std::io::Write as _;
 
-use cupeler::cli::{CliError, Command, execute, parse_args};
+use cupeler_cli::cli::{CliError, Command, execute, parse_args};
 use cupeler_controller::logging::init_logging_with_filter;
 use cupeler_controller::runtime::run_controller;
 use cupeler_kube_runtime::runner::shutdown_signal;
 
-fn run_live_controller(args: cupeler::cli::RunArgs) -> i32 {
+fn run_live_controller(args: cupeler_cli::cli::RunArgs) -> i32 {
     let config = args.to_runtime_config();
     if let Err(err) = init_logging_with_filter(args.log_format, args.log_filter) {
         let _ = writeln!(std::io::stderr(), "failed to initialize logging: {err}");

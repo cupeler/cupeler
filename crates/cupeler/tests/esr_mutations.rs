@@ -1,7 +1,7 @@
-//! Phase 1 mandatory mutation and regression tests for `cupeler-esr`
+//! Phase 1 mandatory mutation and regression tests for `cupeler`
 //! (CIP-0001 §7 and §8).
 
-use cupeler_esr::{
+use cupeler::{
     CheckGraph, DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation,
     ExploreConfig, Inconclusive, InconclusiveReason, PeriodicWriteCheck, PeriodicWriteRule,
     RankTable, ReplayWorld, SchedulerBudgets, StepOutcome, TimestampRelation, WorkqueueScheduler,
@@ -1950,7 +1950,7 @@ fn readme_job_lease_example_stays_in_sync() {
     assert_eq!(
         snippet,
         example.trim(),
-        "crates/cupeler-esr/README.md rust snippet must match examples/job_lease.rs verbatim"
+        "crates/cupeler/README.md rust snippet must match examples/job_lease.rs verbatim"
     );
 }
 

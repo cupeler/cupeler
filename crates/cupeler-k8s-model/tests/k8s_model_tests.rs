@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use cupeler_esr::{
+use cupeler::{
     DeterministicBuildHasher, EdgeKind, EsrModel, EsrOutcome, EsrViolation, ExploreConfig,
     Inconclusive, InconclusiveReason, PeriodicWriteCheck, PeriodicWriteRule, SmallDiffBucket,
     StepOutcome, explore_model_with_context,
@@ -3829,7 +3829,7 @@ fn round2_managed_fields_only_apply_seed_counters_and_project_state_key_gap() {
             self.clone()
         }
     }
-    let report = cupeler_esr::explore_model(
+    let report = cupeler::explore_model(
         DirectHttpGapModel {
             server: InMemoryApiServer::new(registry_with_crds()),
             done: false,

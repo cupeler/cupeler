@@ -31,7 +31,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-cupeler-esr.workspace = true
+cupeler.workspace = true
 cupeler-k8s-model = { workspace = true, features = ["paused-time"] }
 http-body-util.workspace = true
 schemars.workspace = true

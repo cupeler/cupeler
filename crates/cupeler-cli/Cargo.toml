@@ -1,0 +1,39 @@
+[package]
+name = "cupeler-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Language-agnostic, zero-recompile runtime clean-start oracle and guarded auto-remediator for Kubernetes operators."
+
+[[bin]]
+name = "cupeler"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cupeler-controller.workspace = true
+cupeler-core.workspace = true
+cupeler-kube-runtime.workspace = true
+cupeler-sandbox.workspace = true
+cupeler-types.workspace = true
+hostname.workspace = true
+kube = { workspace = true, features = ["client", "rustls-tls", "ring"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cupeler-k8s-model = { workspace = true, features = ["paused-time"] }
+futures.workspace = true
+k8s-openapi.workspace = true
+schemars.workspace = true
+tempfile.workspace = true
