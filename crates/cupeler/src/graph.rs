@@ -88,7 +88,7 @@ pub struct CheckEdge<E = StepOutcome> {
 }
 
 /// Single state node in a [`CheckGraph`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckNode<E = StepOutcome> {
     /// Outgoing directed edges from this node.
     pub edges: Vec<CheckEdge<E>>,
@@ -114,7 +114,7 @@ impl<E> Default for CheckNode<E> {
 }
 
 /// Finite directed transition graph rooted at node `0`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckGraph<E = StepOutcome> {
     /// Indexed state nodes starting at root node `0`.
     pub nodes: Vec<CheckNode<E>>,
@@ -264,6 +264,12 @@ impl<E> CheckGraph<E> {
         }
     }
 
+    /// Returns `true` if any node in `members` is marked `sleep_blocked`.
+    #[must_use]
+    pub fn any_sleep_blocked(&self, members: &[usize]) -> bool {
+        members.iter().any(|&node| self.nodes[node].sleep_blocked)
+    }
+
     /// Returns a shortest directed cycle starting and ending at `entry`,
     /// staying within `members`, and following only edges satisfying `follow`.
     #[must_use]
@@ -273,39 +279,100 @@ impl<E> CheckGraph<E> {
         members: &[usize],
         follow: F,
     ) -> Option<Vec<EdgeRef>> {
-        // Check for a self-loop first (length 1).
-        for (idx, edge) in self.nodes[entry].edges.iter().enumerate() {
-            if follow(edge) && edge.to == entry {
-                return Some(vec![(entry, idx)]);
-            }
-        }
-
-        let member_set: BTreeSet<usize> = members.iter().copied().collect();
-        if !member_set.contains(&entry) {
+        if !members.contains(&entry) {
             return None;
         }
+        let member_set: BTreeSet<usize> = members.iter().copied().collect();
+        self.shortest_non_empty_walk(entry, entry, &member_set, follow)
+    }
 
-        let mut parent: BTreeMap<usize, (usize, EdgeRef)> = BTreeMap::new();
-        let mut queue = VecDeque::from([entry]);
+    /// Returns a shortest path over followed edges staying within `members`.
+    ///
+    /// Checks `members.contains(&from) && members.contains(&to)` before any
+    /// zero-length shortcut: returns `Some(Vec::new())` when `from == to` and
+    /// `from` is in `members`, and `None` if either endpoint is outside
+    /// `members` or unreachable.
+    #[must_use]
+    pub fn shortest_path_within<F: Fn(&CheckEdge<E>) -> bool>(
+        &self,
+        from: usize,
+        to: usize,
+        members: &[usize],
+        follow: F,
+    ) -> Option<Vec<EdgeRef>> {
+        if !members.contains(&from) || !members.contains(&to) {
+            return None;
+        }
+        if from == to {
+            return Some(Vec::new());
+        }
+        let member_set: BTreeSet<usize> = members.iter().copied().collect();
+        self.shortest_non_empty_walk(from, to, &member_set, follow)
+    }
+
+    /// Returns a reachable system edge staying inside `component` whose effect
+    /// satisfies `forbidden_at_rest`, breaking ties deterministically by
+    /// `(paths.distance(from), from, edge_index)`.
+    #[must_use]
+    pub fn forbidden_edge_at_rest<F: Fn(&E) -> bool>(
+        &self,
+        components: &Components,
+        component: usize,
+        paths: &ShortestPaths,
+        forbidden_at_rest: F,
+    ) -> Option<EdgeRef> {
+        let forbidden_at_rest = &forbidden_at_rest;
+        components
+            .members(component)
+            .iter()
+            .copied()
+            .filter(|&from| paths.is_reachable(from))
+            .flat_map(|from| {
+                self.nodes[from]
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, edge)| {
+                        edge.kind.is_system()
+                            && components.component_of(edge.to) == component
+                            && forbidden_at_rest(&edge.effect)
+                    })
+                    .map(move |(idx, _)| (from, idx))
+            })
+            .min_by_key(|&(from, idx)| (paths.distance(from), from, idx))
+    }
+
+    /// Breadth-first search for a non-empty walk from `start` to `goal`,
+    /// staying within `member_set` and following only edges satisfying
+    /// `follow`.
+    fn shortest_non_empty_walk<F: Fn(&CheckEdge<E>) -> bool>(
+        &self,
+        start: usize,
+        goal: usize,
+        member_set: &BTreeSet<usize>,
+        follow: F,
+    ) -> Option<Vec<EdgeRef>> {
+        let mut parent: BTreeMap<usize, EdgeRef> = BTreeMap::new();
+        let mut queue = VecDeque::from([start]);
         while let Some(u) = queue.pop_front() {
             for (idx, edge) in self.nodes[u].edges.iter().enumerate() {
-                if !follow(edge) {
+                if !follow(edge) || !member_set.contains(&edge.to) {
                     continue;
                 }
                 let er = (u, idx);
-                if edge.to == entry {
-                    let mut cycle = vec![er];
+                if edge.to == goal {
+                    let mut path = vec![er];
                     let mut cur = u;
-                    while cur != entry {
-                        let &(prev, prev_er) = parent.get(&cur)?;
-                        cycle.push(prev_er);
-                        cur = prev;
+                    while cur != start {
+                        let &prev_er = parent.get(&cur)?;
+                        path.push(prev_er);
+                        cur = prev_er.0;
                     }
-                    cycle.reverse();
-                    return Some(cycle);
+                    path.reverse();
+                    return Some(path);
                 }
-                if member_set.contains(&edge.to) && !parent.contains_key(&edge.to) {
-                    parent.insert(edge.to, (u, er));
+                if edge.to != start && !parent.contains_key(&edge.to) {
+                    parent.insert(edge.to, er);
                     queue.push_back(edge.to);
                 }
             }
@@ -553,5 +620,140 @@ mod tests {
             .expect("long cycle");
         assert_eq!(long_cycle.len(), 4);
         assert_eq!(&long_cycle[..3], &[a, b, c]);
+    }
+
+    #[test]
+    fn shortest_cycle_and_path_within_check_membership_before_shortcuts() {
+        let mut g = CheckGraph::new(3);
+        let self_e = g.add_edge(0, 0, "Self", EdgeKind::System, StepOutcome::no_op());
+        let e01 = g.add_edge(0, 1, "E01", EdgeKind::System, StepOutcome::no_op());
+        let e12 = g.add_edge(1, 2, "E12", EdgeKind::System, StepOutcome::no_op());
+        let _e20 = g.add_edge(2, 0, "E20", EdgeKind::System, StepOutcome::no_op());
+
+        // Excluded entry with self-loop must return None (regression for old bug).
+        assert_eq!(g.shortest_cycle(0, &[1, 2], |e| e.kind.is_system()), None);
+        // Excluded endpoints for shortest_path_within (including from == to).
+        assert_eq!(
+            g.shortest_path_within(0, 0, &[1, 2], |e| e.kind.is_system()),
+            None
+        );
+        assert_eq!(
+            g.shortest_path_within(0, 1, &[1, 2], |e| e.kind.is_system()),
+            None
+        );
+        assert_eq!(
+            g.shortest_path_within(1, 0, &[1, 2], |e| e.kind.is_system()),
+            None
+        );
+
+        // Included entry: empty path for shortest_path_within vs non-empty cycle.
+        assert_eq!(
+            g.shortest_path_within(0, 0, &[0, 1], |e| e.kind.is_system()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            g.shortest_cycle(0, &[0, 1], |e| e.kind.is_system()),
+            Some(vec![self_e])
+        );
+        assert_eq!(
+            g.shortest_path_within(0, 2, &[0, 1, 2], |e| e.kind.is_system()),
+            Some(vec![e01, e12])
+        );
+        // Blocking intermediate member breaks path.
+        assert_eq!(
+            g.shortest_path_within(0, 2, &[0, 2], |e| e.kind.is_system()),
+            None
+        );
+        // Non-empty cycle requires following only allowed edges within members.
+        assert_eq!(g.shortest_cycle(1, &[0, 1, 2], |e| e.label != "E20"), None);
+    }
+
+    #[test]
+    fn any_sleep_blocked_and_check_graph_equality() {
+        let mut g1 = CheckGraph::new(3);
+        g1.add_edge(0, 1, "A", EdgeKind::System, StepOutcome::no_op());
+        let mut g2 = g1.clone();
+        assert_eq!(g1, g2);
+        assert!(!g1.any_sleep_blocked(&[]));
+        assert!(!g1.any_sleep_blocked(&[0, 1, 2]));
+
+        g2.set_sleep_blocked(2, true);
+        assert_ne!(g1, g2);
+        assert_ne!(g1.nodes[2], g2.nodes[2]);
+        assert!(!g2.any_sleep_blocked(&[0, 1]));
+        assert!(g2.any_sleep_blocked(&[0, 2]));
+        assert_eq!(g2.nodes[0], g1.nodes[0]);
+    }
+
+    #[test]
+    fn forbidden_edge_at_rest_filters_and_breaks_ties_deterministically() {
+        // Node 0 -> 1 (dist 1) -> 2 (dist 2) and 0 -> 3 (dist 1).
+        // Component {1, 2, 3} is cyclic via system edges.
+        // Node 4 is unreachable and has a forbidden self-loop.
+        let mut g = CheckGraph::new(6);
+        g.add_edge(0, 3, "to3", EdgeKind::User, false);
+        g.add_edge(0, 1, "to1", EdgeKind::User, false);
+        // Node 1: dist 1, lower node id than 3.
+        g.add_edge(1, 2, "1->2-ok", EdgeKind::System, false);
+        g.add_edge(1, 2, "1->2-user-bad", EdgeKind::User, true);
+        g.add_edge(1, 5, "1->5-exit-bad", EdgeKind::System, true);
+        let e1_idx2 = g.add_edge(1, 2, "1->2-bad-first", EdgeKind::System, true);
+        let _e1_idx3 = g.add_edge(1, 2, "1->2-bad-second", EdgeKind::System, true);
+        g.add_edge(2, 3, "2->3-bad", EdgeKind::System, true);
+        let e3_bad = g.add_edge(3, 1, "3->1-bad", EdgeKind::System, true);
+        // Unreachable component {4}.
+        g.add_edge(4, 4, "4->4-bad", EdgeKind::System, true);
+        // Exit target {5}.
+        g.add_edge(5, 5, "5->5-ok", EdgeKind::System, false);
+
+        let paths = g.shortest_paths();
+        let comps = g.components(|e| e.kind.is_system());
+        let cid = comps.component_of(1);
+        assert_eq!(cid, comps.component_of(2));
+        assert_eq!(cid, comps.component_of(3));
+
+        // Ties between (dist=1, node=1, idx=2), (dist=1, node=1, idx=3), (dist=1, node=3, idx=0),
+        // and (dist=2, node=2, idx=0) resolve to e1_idx2.
+        assert_eq!(
+            g.forbidden_edge_at_rest(&comps, cid, &paths, |&bad| bad),
+            Some(e1_idx2)
+        );
+
+        // Unreachable component returns None even though it has a forbidden system self-loop.
+        let unreach_cid = comps.component_of(4);
+        assert_eq!(
+            g.forbidden_edge_at_rest(&comps, unreach_cid, &paths, |&bad| bad),
+            None
+        );
+
+        // When only exit/user edges are forbidden, returns None.
+        let mut g2 = CheckGraph::new(3);
+        g2.add_edge(0, 1, "to1", EdgeKind::User, false);
+        g2.add_edge(1, 1, "user-bad", EdgeKind::User, true);
+        g2.add_edge(1, 2, "exit-bad", EdgeKind::System, true);
+        g2.add_edge(1, 1, "sys-ok", EdgeKind::System, false);
+        let p2 = g2.shortest_paths();
+        let c2 = g2.components(|e| e.kind.is_system());
+        assert_eq!(
+            g2.forbidden_edge_at_rest(&c2, c2.component_of(1), &p2, |&bad| bad),
+            None
+        );
+
+        // Verify distance beats node ID: add a shorter path to node 3 via a new graph.
+        let mut g3 = CheckGraph::new(4);
+        g3.add_edge(0, 3, "to3", EdgeKind::User, false); // dist(3) = 1
+        g3.add_edge(0, 2, "to2", EdgeKind::User, false); // dist(2) = 1
+        g3.add_edge(2, 1, "to1", EdgeKind::User, false); // dist(1) = 2
+        g3.add_edge(1, 3, "1->3-bad", EdgeKind::System, true);
+        let e3 = g3.add_edge(3, 1, "3->1-bad", EdgeKind::System, true);
+        let p3 = g3.shortest_paths();
+        let c3 = g3.components(|e| e.kind.is_system());
+        assert_eq!(
+            g3.forbidden_edge_at_rest(&c3, c3.component_of(1), &p3, |&bad| bad),
+            Some(e3)
+        );
+
+        // Verify unused variable e3_bad sanity.
+        assert_eq!(e3_bad, (3, 0));
     }
 }

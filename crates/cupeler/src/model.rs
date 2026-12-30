@@ -14,6 +14,7 @@ use std::hash::Hash;
 
 use crate::checker::Inconclusive;
 use crate::graph::{EdgeKind, StepOutcome};
+use crate::replay::TraceWorld;
 
 /// A cloneable state-machine model checked by [`crate::explore_model`] or
 /// [`crate::explore_model_with_context`].
@@ -73,54 +74,15 @@ pub trait EsrModel: Clone {
     }
 }
 
-/// A non-[`Clone`] model explored by deterministic prefix replay via
-/// [`crate::explore_replay_world`] or
+/// Extension of [`TraceWorld`] for ESR controller verification, explored by
+/// deterministic prefix replay via [`crate::explore_replay_world`] or
 /// [`crate::explore_replay_world_with_threads`].
-pub trait ReplayWorld: Sync {
-    /// Non-[`Clone`] execution harness reconstructed from [`Self::start`] for
-    /// each replayed prefix.
-    type Harness;
-
-    /// Comparable state key identifying explored states.
-    type Key: Clone + Debug + Eq + Hash + Send + Sync;
-
-    /// Transition label/command type.
-    type Step: Clone + Debug + PartialEq + Send + Sync;
-
-    /// Transition effect recorded on graph edges.
-    type Effect: Clone + Debug + PartialEq + Send;
-
+pub trait ReplayWorld: TraceWorld {
     /// Canonical observable value compared for Stability and Convergence.
     type Observable: Eq + Debug + Display + Send;
 
-    /// Human-readable name of this replay world.
-    fn name(&self) -> &'static str;
-
-    /// Maximum number of distinct states to explore before returning
-    /// [`crate::InconclusiveReason::MaxStatesExceeded`].
-    fn max_states(&self) -> usize;
-
-    /// Creates a fresh initial harness for replaying a prefix.
-    fn start(&self) -> Result<Self::Harness, Inconclusive>;
-
-    /// Returns the comparable key for the current state of `harness`.
-    fn key(harness: &Self::Harness) -> Self::Key;
-
     /// Returns the canonical observable value for `harness`.
     fn observable(harness: &Self::Harness) -> Self::Observable;
-
-    /// Applies `step` to `harness` and returns its recorded effect.
-    fn apply(harness: &mut Self::Harness, step: &Self::Step) -> Result<Self::Effect, Inconclusive>;
-
-    /// Returns the steps enabled from the state identified by `(prefix, key)`.
-    fn enabled(
-        &self,
-        prefix: &[Self::Step],
-        key: &Self::Key,
-    ) -> Result<Vec<Self::Step>, Inconclusive>;
-
-    /// Classifies `step` as user/environment, system, or system-timer work.
-    fn edge_kind(step: &Self::Step) -> EdgeKind;
 
     /// Returns `true` if `effect` mutated authoritative server state.
     fn mutated_server(effect: &Self::Effect) -> bool;

@@ -15,15 +15,19 @@
 //!   `std::thread::scope`) for non-[`Clone`] [`ReplayWorld`] harnesses, with
 //!   debug-mode observable and resting-invariant checks on merged keys.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::checker::{
-    EsrOutcome, EsrReport, EsrViolation, InconclusiveReason, format_observable_pair,
+    EsrOutcome, EsrReport, EsrViolation, Inconclusive, InconclusiveReason, format_observable_pair,
     sort_violations, verify_check_graph_core,
 };
 use crate::graph::{CheckGraph, EdgeKind, StepOutcome};
 use crate::hash::DeterministicBuildHasher;
 use crate::model::{EsrModel, ReplayWorld};
+use crate::replay::TraceWorld;
 
 /// Configuration controlling bounded ESR exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,61 +373,194 @@ pub fn explore_replay_world<W: ReplayWorld>(world: &W) -> EsrReport {
 /// step_index)` order so node IDs, edge ordering, and violation traces are
 /// identical regardless of `threads`.
 pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usize) -> EsrReport {
+    let mut observer = ReplayObserver::<W>::new();
+    match explore_bfs(world, threads, &mut observer) {
+        BfsOutcome::Stopped(stopped) => {
+            finalize_early_inconclusive(&stopped.graph, stopped.reason, observer.safety_violations)
+        }
+        BfsOutcome::Complete(done) => {
+            let report = verify_check_graph_core(
+                &done.graph,
+                |effect| W::mutated_server(effect) && !W::exempt_periodic_write(effect),
+                |a, b| observer.observables[a] == observer.observables[b],
+                |first, id| {
+                    let harness = replay_prefix(world, &done.prefixes[id], &done.keys[id])?;
+                    match world.clean_start_observable(&harness) {
+                        None => Ok(None),
+                        Some(expected) => {
+                            let actual = &observer.observables[first];
+                            if actual == &expected {
+                                Ok(None)
+                            } else {
+                                Ok(Some(format_observable_pair(actual, &expected)))
+                            }
+                        }
+                    }
+                },
+                |id| observer.resting_invariants[id].clone(),
+            );
+
+            merge_safety_violations(&done.graph, report, observer.safety_violations)
+        }
+    }
+}
+
+/// Per-node / per-successor observation hook for [`explore_bfs`].
+pub(crate) trait BfsObserver<W: TraceWorld> {
+    type Obs: Send;
+
+    fn observe(harness: &W::Harness) -> Self::Obs;
+    fn on_root(&mut self, root_id: usize, obs: Self::Obs);
+    fn on_merge(&mut self, from_id: usize, step_label: &str, existing_id: usize, obs: Self::Obs);
+    fn on_new_node(&mut self, from_id: usize, step_label: &str, new_id: usize, obs: Self::Obs);
+    fn on_overflow(&mut self, from_id: usize, step_label: String, obs: Self::Obs);
+}
+
+#[allow(dead_code)] // Fields are consumed by Phase 2's ExploreError::overflow_step.
+pub(crate) struct BfsTransition<W: TraceWorld> {
+    pub(crate) step: W::Step,
+    pub(crate) effect: W::Effect,
+    pub(crate) to: W::Key,
+}
+
+#[allow(dead_code)] // `steps` is consumed by Phase 2's Exploration<W>.
+pub(crate) struct BfsComplete<W: TraceWorld> {
+    pub(crate) graph: CheckGraph<W::Effect>,
+    pub(crate) keys: Vec<W::Key>,
+    pub(crate) prefixes: Vec<Vec<W::Step>>,
+    pub(crate) steps: Vec<Vec<W::Step>>,
+}
+
+#[allow(dead_code)] // `keys`, `steps`, and `overflow_step` are consumed by Phase 2's ExploreError<W>.
+pub(crate) struct BfsStopped<W: TraceWorld> {
+    pub(crate) reason: InconclusiveReason,
+    pub(crate) graph: CheckGraph<W::Effect>,
+    pub(crate) keys: Vec<W::Key>,
+    pub(crate) steps: Vec<Vec<W::Step>>,
+    pub(crate) overflow_step: Option<(usize, BfsTransition<W>)>,
+}
+
+pub(crate) enum BfsOutcome<W: TraceWorld> {
+    Complete(BfsComplete<W>),
+    Stopped(BfsStopped<W>),
+}
+
+enum BfsTask<S> {
+    Step { from_id: usize, step: S },
+    ValidateNode(usize),
+}
+
+struct BfsStepResult<W: TraceWorld, Obs> {
+    effect: W::Effect,
+    key: W::Key,
+    obs: Obs,
+}
+
+enum BfsTaskSuccess<W: TraceWorld, Obs> {
+    Step(BfsStepResult<W, Obs>),
+    Validated,
+}
+
+type PanicPayload = Box<dyn Any + Send>;
+type WorkerResult<W, Obs> = (
+    Option<PanicPayload>,
+    Vec<(usize, TaskOutcome<BfsTaskSuccess<W, Obs>>)>,
+);
+
+enum TaskOutcome<T> {
+    Ok(T),
+    Err(InconclusiveReason),
+    Panic(PanicPayload),
+}
+
+pub(crate) fn replay_prefix<W: TraceWorld>(
+    world: &W,
+    prefix: &[W::Step],
+    expected: &W::Key,
+) -> Result<W::Harness, InconclusiveReason> {
+    let mut harness = world.start().map_err(InconclusiveReason::ModelError)?;
+    for prev in prefix {
+        W::apply(&mut harness, prev).map_err(InconclusiveReason::ModelError)?;
+    }
+    let observed = W::key(&harness);
+    if observed != *expected {
+        return Err(InconclusiveReason::ModelError(Inconclusive(format!(
+            "divergent replay of {prefix:?}: expected {expected:?}, observed {observed:?}"
+        ))));
+    }
+    Ok(harness)
+}
+
+pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
+    world: &W,
+    threads: usize,
+    observer: &mut O,
+) -> BfsOutcome<W> {
     let max_states = world.max_states();
     if max_states == 0 {
-        return inconclusive_report(
-            0,
-            0,
-            InconclusiveReason::MaxStatesExceeded { max_states: 0 },
-        );
+        return BfsOutcome::Stopped(BfsStopped {
+            reason: InconclusiveReason::MaxStatesExceeded { max_states: 0 },
+            graph: CheckGraph::new(0),
+            keys: Vec::new(),
+            steps: Vec::new(),
+            overflow_step: None,
+        });
     }
 
     let init_harness = match world.start() {
         Ok(h) => h,
-        Err(err) => return inconclusive_report(0, 0, InconclusiveReason::ModelError(err)),
+        Err(err) => {
+            return BfsOutcome::Stopped(BfsStopped {
+                reason: InconclusiveReason::ModelError(err),
+                graph: CheckGraph::new(0),
+                keys: Vec::new(),
+                steps: Vec::new(),
+                overflow_step: None,
+            });
+        }
     };
 
     let init_key = W::key(&init_harness);
+    let init_obs = O::observe(&init_harness);
     let mut visited: HashMap<W::Key, usize, DeterministicBuildHasher> =
         HashMap::with_hasher(DeterministicBuildHasher);
     let mut keys: Vec<W::Key> = Vec::new();
     let mut prefixes: Vec<Vec<W::Step>> = Vec::new();
-    let mut observables: Vec<W::Observable> = Vec::new();
-    let mut resting_invariants: Vec<Option<String>> = Vec::new();
-    let mut safety_invariants: Vec<Option<String>> = Vec::new();
-    let mut safety_violations: Vec<(SafetyOrigin, String)> = Vec::new();
+    let mut steps: Vec<Vec<W::Step>> = Vec::new();
     let mut graph: CheckGraph<W::Effect> = CheckGraph::new(0);
 
     let init_id = graph.add_node();
     visited.insert(init_key.clone(), init_id);
     keys.push(init_key);
     prefixes.push(Vec::new());
-    observables.push(W::observable(&init_harness));
-    resting_invariants.push(W::check_resting_invariant(&init_harness));
-    let init_safety = W::check_safety_invariant(&init_harness);
-    if let Some(detail) = init_safety.clone() {
-        safety_violations.push((SafetyOrigin::Node(init_id), detail));
-    }
-    safety_invariants.push(init_safety);
+    steps.push(Vec::new());
+    observer.on_root(init_id, init_obs);
 
-    let worker_count = threads.max(1);
     let mut frontier: Vec<usize> = vec![init_id];
 
     while !frontier.is_empty() {
-        let mut tasks: Vec<(usize, W::Step)> = Vec::new();
+        let mut tasks: Vec<BfsTask<W::Step>> = Vec::new();
         for &from_id in &frontier {
             let enabled = match world.enabled(&prefixes[from_id], &keys[from_id]) {
-                Ok(steps) => steps,
+                Ok(enabled) => enabled,
                 Err(err) => {
-                    return finalize_early_inconclusive(
-                        &graph,
-                        InconclusiveReason::ModelError(err),
-                        safety_violations,
-                    );
+                    return BfsOutcome::Stopped(BfsStopped {
+                        reason: InconclusiveReason::ModelError(err),
+                        graph,
+                        keys,
+                        steps,
+                        overflow_step: None,
+                    });
                 }
             };
-            for step in enabled {
-                tasks.push((from_id, step));
+            if enabled.is_empty() {
+                // Re-validate terminal nodes once so key-visible divergent
+                // replay into a terminal state is still caught.
+                tasks.push(BfsTask::ValidateNode(from_id));
+            } else {
+                for step in enabled {
+                    tasks.push(BfsTask::Step { from_id, step });
+                }
             }
         }
 
@@ -431,93 +568,52 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
             break;
         }
 
-        let results: Vec<Result<ReplayOutcome<W>, InconclusiveReason>> =
-            if worker_count <= 1 || tasks.len() <= 1 {
-                tasks
-                    .iter()
-                    .map(|(from_id, step)| replay_step(world, &prefixes[*from_id], step))
-                    .collect()
-            } else {
-                let n = worker_count.min(tasks.len());
-                let chunk_size = tasks.len().div_ceil(n);
-                let prefixes_ref = &prefixes;
-                let chunks: Vec<Vec<Result<ReplayOutcome<W>, InconclusiveReason>>> =
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(n);
-                        for chunk in tasks.chunks(chunk_size) {
-                            handles.push(scope.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|(from_id, step)| {
-                                        replay_step(world, &prefixes_ref[*from_id], step)
-                                    })
-                                    .collect::<Vec<_>>()
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("replay worker thread panicked"))
-                            .collect()
-                    });
-                chunks.into_iter().flatten().collect()
-            };
+        let results = run_bfs_level(world, &prefixes, &keys, &tasks, threads, O::observe);
 
         let mut next_frontier = Vec::new();
-        for ((from_id, step), res) in tasks.into_iter().zip(results) {
-            let out = match res {
-                Ok(out) => out,
+        for (task, res) in tasks.into_iter().zip(results) {
+            let val = match res {
+                Ok(val) => val,
                 Err(reason) => {
-                    return finalize_early_inconclusive(&graph, reason, safety_violations);
+                    return BfsOutcome::Stopped(BfsStopped {
+                        reason,
+                        graph,
+                        keys,
+                        steps,
+                        overflow_step: None,
+                    });
                 }
             };
 
-            let step_label = format!("{step:?}");
-            let out_safety = out.safety_invariant;
-
-            let to_id = if let Some(&existing_id) = visited.get(&out.key) {
-                assert!(
-                    out.observable == observables[existing_id],
-                    "ReplayWorld key merge violation at node {existing_id}: observables differ \
-                     (new={:?}, representative={:?})",
-                    out.observable,
-                    observables[existing_id]
-                );
-                assert!(
-                    out.resting_invariant.is_some() == resting_invariants[existing_id].is_some(),
-                    "ReplayWorld key merge violation at node {existing_id}: resting invariant \
-                     differs (new={:?}, representative={:?})",
-                    out.resting_invariant,
-                    resting_invariants[existing_id]
-                );
-
-                if let Some(detail) = out_safety
-                    && safety_invariants[existing_id].as_deref() != Some(detail.as_str())
-                {
-                    safety_violations.push((
-                        SafetyOrigin::Incoming {
-                            from: from_id,
-                            label: step_label.clone(),
-                        },
-                        detail,
-                    ));
+            let (from_id, step, out) = match (task, val) {
+                (BfsTask::ValidateNode(_), BfsTaskSuccess::Validated) => continue,
+                (BfsTask::Step { from_id, step }, BfsTaskSuccess::Step(out)) => {
+                    (from_id, step, out)
                 }
+                _ => unreachable!("BFS task and outcome variant mismatch"),
+            };
+
+            let step_label = W::step_label(&step);
+            let to_id = if let Some(&existing_id) = visited.get(&out.key) {
+                observer.on_merge(from_id, &step_label, existing_id, out.obs);
                 existing_id
             } else {
                 if graph.nodes.len() >= max_states {
-                    if let Some(detail) = out_safety {
-                        safety_violations.push((
-                            SafetyOrigin::Incoming {
-                                from: from_id,
-                                label: step_label,
+                    observer.on_overflow(from_id, step_label, out.obs);
+                    return BfsOutcome::Stopped(BfsStopped {
+                        reason: InconclusiveReason::MaxStatesExceeded { max_states },
+                        graph,
+                        keys,
+                        steps,
+                        overflow_step: Some((
+                            from_id,
+                            BfsTransition {
+                                step,
+                                effect: out.effect,
+                                to: out.key,
                             },
-                            detail,
-                        ));
-                    }
-                    return finalize_early_inconclusive(
-                        &graph,
-                        InconclusiveReason::MaxStatesExceeded { max_states },
-                        safety_violations,
-                    );
+                        )),
+                    });
                 }
                 let id = graph.add_node();
                 let mut next_prefix = prefixes[from_id].clone();
@@ -525,53 +621,155 @@ pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usi
                 visited.insert(out.key.clone(), id);
                 keys.push(out.key);
                 prefixes.push(next_prefix);
-                observables.push(out.observable);
-                resting_invariants.push(out.resting_invariant);
-                if let Some(detail) = out_safety.clone() {
-                    safety_violations.push((
-                        SafetyOrigin::Incoming {
-                            from: from_id,
-                            label: step_label.clone(),
-                        },
-                        detail,
-                    ));
-                }
-                safety_invariants.push(out_safety);
+                steps.push(Vec::new());
+                observer.on_new_node(from_id, &step_label, id, out.obs);
                 next_frontier.push(id);
                 id
             };
 
+            steps[from_id].push(step.clone());
             graph.add_edge(from_id, to_id, step_label, W::edge_kind(&step), out.effect);
         }
 
         frontier = next_frontier;
     }
 
-    let report = verify_check_graph_core(
-        &graph,
-        |effect| W::mutated_server(effect) && !W::exempt_periodic_write(effect),
-        |a, b| observables[a] == observables[b],
-        |first, id| {
-            let mut harness = world.start().map_err(InconclusiveReason::ModelError)?;
-            for step in &prefixes[id] {
-                W::apply(&mut harness, step).map_err(InconclusiveReason::ModelError)?;
-            }
-            match world.clean_start_observable(&harness) {
-                None => Ok(None),
-                Some(expected) => {
-                    let actual = &observables[first];
-                    if actual == &expected {
-                        Ok(None)
-                    } else {
-                        Ok(Some(format_observable_pair(actual, &expected)))
-                    }
-                }
-            }
-        },
-        |id| resting_invariants[id].clone(),
-    );
+    BfsOutcome::Complete(BfsComplete {
+        graph,
+        keys,
+        prefixes,
+        steps,
+    })
+}
 
-    merge_safety_violations(&graph, report, safety_violations)
+fn run_bfs_level<W, Obs, F>(
+    world: &W,
+    prefixes: &[Vec<W::Step>],
+    keys: &[W::Key],
+    tasks: &[BfsTask<W::Step>],
+    threads: usize,
+    observe: F,
+) -> Vec<Result<BfsTaskSuccess<W, Obs>, InconclusiveReason>>
+where
+    W: TraceWorld,
+    Obs: Send,
+    F: Fn(&W::Harness) -> Obs + Sync,
+{
+    let task_count = tasks.len();
+    let worker_count = threads.max(1).min(task_count);
+    let init = world.worker_init();
+
+    let mut init_panics: Vec<Option<PanicPayload>> = Vec::with_capacity(worker_count);
+    let mut outcomes: Vec<Option<TaskOutcome<BfsTaskSuccess<W, Obs>>>> =
+        (0..task_count).map(|_| None).collect();
+
+    if worker_count == 1 {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(&init)) {
+            init_panics.push(Some(payload));
+        } else {
+            init_panics.push(None);
+            for (idx, task) in tasks.iter().enumerate() {
+                let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                    run_bfs_task(world, prefixes, keys, task, &observe)
+                })) {
+                    Ok(Ok(val)) => TaskOutcome::Ok(val),
+                    Ok(Err(reason)) => TaskOutcome::Err(reason),
+                    Err(payload) => TaskOutcome::Panic(payload),
+                };
+                outcomes[idx] = Some(outcome);
+            }
+        }
+    } else {
+        let next_task = AtomicUsize::new(0);
+        let next_ref = &next_task;
+        let init_ref = &init;
+        let observe_ref = &observe;
+
+        let worker_results: Vec<WorkerResult<W, Obs>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(move || {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(init_ref)) {
+                        return (Some(payload), Vec::new());
+                    }
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = tasks.get(idx) else {
+                            return (None, local);
+                        };
+                        let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                            run_bfs_task(world, prefixes, keys, task, observe_ref)
+                        })) {
+                            Ok(Ok(val)) => TaskOutcome::Ok(val),
+                            Ok(Err(reason)) => TaskOutcome::Err(reason),
+                            Err(payload) => TaskOutcome::Panic(payload),
+                        };
+                        local.push((idx, outcome));
+                    }
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .expect("replay worker thread panicked outside catch_unwind")
+                })
+                .collect()
+        });
+
+        for (init_err, local) in worker_results {
+            init_panics.push(init_err);
+            for (idx, outcome) in local {
+                outcomes[idx] = Some(outcome);
+            }
+        }
+    }
+
+    // 1. Lowest worker index's worker_init panic takes precedence over everything.
+    if let Some(payload) = init_panics.into_iter().flatten().next() {
+        resume_unwind(payload);
+    }
+
+    // 2. Lowest task index's task panic takes precedence over any Err(InconclusiveReason).
+    let mut results = Vec::with_capacity(task_count);
+    for slot in outcomes {
+        match slot.expect("every BFS task index must have an outcome") {
+            TaskOutcome::Panic(payload) => resume_unwind(payload),
+            TaskOutcome::Ok(val) => results.push(Ok(val)),
+            TaskOutcome::Err(reason) => results.push(Err(reason)),
+        }
+    }
+
+    results
+}
+
+fn run_bfs_task<W, Obs, F>(
+    world: &W,
+    prefixes: &[Vec<W::Step>],
+    keys: &[W::Key],
+    task: &BfsTask<W::Step>,
+    observe: &F,
+) -> Result<BfsTaskSuccess<W, Obs>, InconclusiveReason>
+where
+    W: TraceWorld,
+    F: Fn(&W::Harness) -> Obs,
+{
+    match task {
+        BfsTask::ValidateNode(from_id) => {
+            let _harness = replay_prefix(world, &prefixes[*from_id], &keys[*from_id])?;
+            Ok(BfsTaskSuccess::Validated)
+        }
+        BfsTask::Step { from_id, step } => {
+            let mut harness = replay_prefix(world, &prefixes[*from_id], &keys[*from_id])?;
+            let effect = W::apply(&mut harness, step).map_err(InconclusiveReason::ModelError)?;
+            Ok(BfsTaskSuccess::Step(BfsStepResult {
+                effect,
+                key: W::key(&harness),
+                obs: observe(&harness),
+            }))
+        }
+    }
 }
 
 enum SafetyOrigin {
@@ -579,31 +777,106 @@ enum SafetyOrigin {
     Incoming { from: usize, label: String },
 }
 
-struct ReplayOutcome<W: ReplayWorld> {
-    effect: W::Effect,
-    key: W::Key,
+struct ReplayObs<W: ReplayWorld> {
     observable: W::Observable,
     resting_invariant: Option<String>,
     safety_invariant: Option<String>,
 }
 
-fn replay_step<W: ReplayWorld>(
-    world: &W,
-    prefix: &[W::Step],
-    step: &W::Step,
-) -> Result<ReplayOutcome<W>, InconclusiveReason> {
-    let mut harness = world.start().map_err(InconclusiveReason::ModelError)?;
-    for prev in prefix {
-        W::apply(&mut harness, prev).map_err(InconclusiveReason::ModelError)?;
+struct ReplayObserver<W: ReplayWorld> {
+    observables: Vec<W::Observable>,
+    resting_invariants: Vec<Option<String>>,
+    safety_invariants: Vec<Option<String>>,
+    safety_violations: Vec<(SafetyOrigin, String)>,
+}
+
+impl<W: ReplayWorld> ReplayObserver<W> {
+    fn new() -> Self {
+        Self {
+            observables: Vec::new(),
+            resting_invariants: Vec::new(),
+            safety_invariants: Vec::new(),
+            safety_violations: Vec::new(),
+        }
     }
-    let effect = W::apply(&mut harness, step).map_err(InconclusiveReason::ModelError)?;
-    Ok(ReplayOutcome {
-        effect,
-        key: W::key(&harness),
-        observable: W::observable(&harness),
-        resting_invariant: W::check_resting_invariant(&harness),
-        safety_invariant: W::check_safety_invariant(&harness),
-    })
+}
+
+impl<W: ReplayWorld> BfsObserver<W> for ReplayObserver<W> {
+    type Obs = ReplayObs<W>;
+
+    fn observe(harness: &W::Harness) -> Self::Obs {
+        ReplayObs {
+            observable: W::observable(harness),
+            resting_invariant: W::check_resting_invariant(harness),
+            safety_invariant: W::check_safety_invariant(harness),
+        }
+    }
+
+    fn on_root(&mut self, root_id: usize, obs: Self::Obs) {
+        self.observables.push(obs.observable);
+        self.resting_invariants.push(obs.resting_invariant);
+        if let Some(detail) = obs.safety_invariant.clone() {
+            self.safety_violations
+                .push((SafetyOrigin::Node(root_id), detail));
+        }
+        self.safety_invariants.push(obs.safety_invariant);
+    }
+
+    fn on_merge(&mut self, from_id: usize, step_label: &str, existing_id: usize, obs: Self::Obs) {
+        assert!(
+            obs.observable == self.observables[existing_id],
+            "ReplayWorld key merge violation at node {existing_id}: observables differ \
+             (new={:?}, representative={:?})",
+            obs.observable,
+            self.observables[existing_id]
+        );
+        assert!(
+            obs.resting_invariant.is_some() == self.resting_invariants[existing_id].is_some(),
+            "ReplayWorld key merge violation at node {existing_id}: resting invariant \
+             differs (new={:?}, representative={:?})",
+            obs.resting_invariant,
+            self.resting_invariants[existing_id]
+        );
+
+        if let Some(detail) = obs.safety_invariant
+            && self.safety_invariants[existing_id].as_deref() != Some(detail.as_str())
+        {
+            self.safety_violations.push((
+                SafetyOrigin::Incoming {
+                    from: from_id,
+                    label: step_label.to_owned(),
+                },
+                detail,
+            ));
+        }
+    }
+
+    fn on_new_node(&mut self, from_id: usize, step_label: &str, _new_id: usize, obs: Self::Obs) {
+        self.observables.push(obs.observable);
+        self.resting_invariants.push(obs.resting_invariant);
+        if let Some(detail) = obs.safety_invariant.clone() {
+            self.safety_violations.push((
+                SafetyOrigin::Incoming {
+                    from: from_id,
+                    label: step_label.to_owned(),
+                },
+                detail,
+            ));
+        }
+        self.safety_invariants.push(obs.safety_invariant);
+    }
+
+    fn on_overflow(&mut self, from_id: usize, step_label: String, obs: Self::Obs) {
+        if let Some(detail) = obs.safety_invariant {
+            self.safety_violations.push((
+                SafetyOrigin::Incoming {
+                    from: from_id,
+                    label: step_label,
+                },
+                detail,
+            ));
+        }
+    }
 }
 
 fn finalize_early_inconclusive<E>(

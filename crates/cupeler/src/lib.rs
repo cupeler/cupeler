@@ -28,6 +28,7 @@ pub mod graph;
 pub mod hash;
 pub mod model;
 pub mod projection;
+pub mod replay;
 pub mod scheduler;
 
 pub use checker::{
@@ -44,4 +45,5 @@ pub use graph::{
 pub use hash::{DeterministicBuildHasher, DeterministicHasher};
 pub use model::{EsrModel, ReplayWorld};
 pub use projection::{DeadlineRelation, RankTable, SmallDiffBucket, TimestampRelation};
+pub use replay::TraceWorld;
 pub use scheduler::{SchedulerBudgets, WorkqueueScheduler};
