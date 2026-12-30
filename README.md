@@ -24,7 +24,7 @@ and self-verification details.
 
 | Crate | Purpose |
 | --- | --- |
-| [`cupeler-esr`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-esr/README.md) | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
+| [`cupeler`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md) | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
 | [`cupeler-k8s-model`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-k8s-model/README.md) | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
 | [`cupeler-kube-runtime`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kube-runtime/README.md) | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
 | [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md) | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
@@ -32,7 +32,7 @@ and self-verification details.
 | `cupeler-core` | Auto-discovery, prod quiescence and oscillation/write-war detection, input sanitization, volatile-field canonicalization, observable diffing, and ordered remediation planner. |
 | `cupeler-sandbox` | Isolation manifests (default-deny `NetworkPolicy`, Service/Secret, shadow `Pod` overrides), `SandboxBackend` + live `KubeSandboxBackend`, and `cupeler`-scoped adapters over `cupeler-kine-harness`. |
 | `cupeler-controller` | `Cupel` reconciliation state machine (`ClusterPort` + live `KubeClusterPort` + `SandboxBackend`) and bounded MIP-0003 model verifier (`esr_model.rs`). |
-| `cupeler` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`). |
+| `cupeler-cli` | CLI and controller binary (`cupeler run`, `cupeler crd`, `cupeler validate`, `cupeler version`; unpublished workspace package building `[[bin]] name = "cupeler"`). |
 
 ## Writing a `kube-rs` Operator
 

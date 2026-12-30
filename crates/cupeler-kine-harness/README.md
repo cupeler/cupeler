@@ -26,7 +26,7 @@ checks directly from `cargo test -- --ignored`.
 ## Feature & Dependency Discipline
 
 - `#![forbid(unsafe_code)]`, Edition 2024.
-- Depends on `cupeler-esr` and `cupeler-k8s-model` with **default features
+- Depends on `cupeler` and `cupeler-k8s-model` with **default features
   only** (never `test-harness` or `paused-time`) and on `tokio` **without
   `test-util` or `macros`**.
 - Intended as a `[dev-dependencies]` crate for downstream controllers (or a

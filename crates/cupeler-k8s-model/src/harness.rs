@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
-use cupeler_esr::checker::Inconclusive;
-use cupeler_esr::projection::TimestampRelation;
+use cupeler::checker::Inconclusive;
+use cupeler::projection::TimestampRelation;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio::sync::Notify;

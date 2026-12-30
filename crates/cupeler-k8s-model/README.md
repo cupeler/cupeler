@@ -3,18 +3,18 @@
 Reusable Kubernetes model types, JSON/`FieldsV1` path helpers, observable
 canonicalization, injectable clock, clean-start oracle sanitization, and a
 dev-only value-owned in-memory Kubernetes API server harness behind
-`kube::Client` for bounded ESR verification (`cupeler-esr`).
+`kube::Client` for bounded ESR verification (`cupeler`).
 
 ## Feature Flags & Dev-Only Isolation
 
 | Feature | Dependencies added | Intended use |
 | --- | --- | --- |
-| `default` (`[]`) | `cupeler-esr`, `serde`, `serde_json` | Production library crates (`cupeler-core`). Zero async, TLS, or HTTP dependencies. |
+| `default` (`[]`) | `cupeler`, `serde`, `serde_json` | Production library crates (`cupeler-core`). Zero async, TLS, or HTTP dependencies. |
 | `test-harness` | `http`, `http-body-util`, `kube` (`client`), `tokio` (`rt`, `sync`), `tower` (`util`) | `[dev-dependencies]` only. Enables `api_server` and `harness`. |
 | `paused-time` | `test-harness`, `tokio/test-util` | `[dev-dependencies]` only. Enables `KubeHarness::new_paused` for controllers that await `tokio::time` timers. |
 
 Keep `test-harness` and `paused-time` strictly in `[dev-dependencies]`. CI
-verifies that production dependency trees (`cupeler`, `cupeler-core`,
+verifies that production dependency trees (`cupeler-cli`, `cupeler-core`,
 `cupeler-controller`) never enable `test-harness`, `paused-time`, or
 `tokio/test-util`, and that `cupeler-k8s-model --no-default-features` pulls no
 async or HTTP crates.
@@ -33,7 +33,7 @@ are required.
   `StoredObject`, and `ClusterSnapshot` (wire-compatible with `cupeler-types`
   without depending on `schemars` or `cupeler-types`).
 - `hash_ext`: Re-exports `DeterministicBuildHasher` and `DeterministicHasher`
-  from `cupeler-esr` and adds `DeterministicHasherExt` (`write_object_key`,
+  from `cupeler` and adds `DeterministicHasherExt` (`write_object_key`,
   `write_json`).
 - `paths`: `FieldsV1` and JSON path helpers (`get_path`, `get_managed_path`,
   `parse_ignore_path`, `remove_ignored_path`, `match_ignore_path`,
@@ -154,7 +154,7 @@ are required.
   `/metadata/managedFields`, preserving `lastTransitionTime`), and
   `created_or_deleted_objects()` reports any create/delete since the last
   `reset_step_ledger()` (even if canceled out), so
-  `cupeler_esr::PeriodicWriteRule` allowlists can be checked safely.
+  `cupeler::PeriodicWriteRule` allowlists can be checked safely.
 - **Revision, counter, and time-relation projections:** `RvDomainTable` and
   `CounterDomainTable` map absent values to `0` and present values (including
   `"0"` / `0`) to 1-based ranks (`>= 1`). `project_state_key` omits exact

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use cupeler_esr::hash::DeterministicHasher;
+use cupeler::hash::DeterministicHasher;
 use cupeler_k8s_model::{ClusterSnapshot, StoredObject};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};

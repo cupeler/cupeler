@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cupeler_esr::{
+use cupeler::{
     EdgeKind, EsrModel, EsrOutcome, EsrViolation, ExploreConfig, Inconclusive, StepOutcome,
     explore_model_with_context,
 };

@@ -30,5 +30,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-cupeler-esr.workspace = true
+cupeler.workspace = true
 http-body-util.workspace = true

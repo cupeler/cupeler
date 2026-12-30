@@ -3,7 +3,7 @@
 //! dev-only `test-harness` feature) a value-owned in-memory Kubernetes API
 //! server behind [`kube::Client`].
 //!
-//! Default features pull only `cupeler-esr`, `serde`, and `serde_json` (zero
+//! Default features pull only `cupeler`, `serde`, and `serde_json` (zero
 //! async, TLS, or HTTP dependencies). Enable `test-harness` (and optionally
 //! `paused-time`) strictly in `[dev-dependencies]`.
 
@@ -26,7 +26,7 @@ pub use canonical::{
     canonicalize_value, canonicalize_value_for_gvr, eq_without_rv_and_managed,
 };
 pub use clock::{Clock, ManualClock, SystemClock, format_unix_secs_rfc3339};
-pub use cupeler_esr::hash::{DeterministicBuildHasher, DeterministicHasher};
+pub use cupeler::hash::{DeterministicBuildHasher, DeterministicHasher};
 pub use hash_ext::DeterministicHasherExt;
 pub use oracle::{
     OracleSanitizeConfig, RecoveryEvidence, apply_status_strip_rule, clean_cluster_for_oracle,

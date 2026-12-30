@@ -86,12 +86,12 @@ jobs:
         run: cargo test --workspace --doc --all-features --locked
 
       - name: Run examples
-        run: cargo run -p cupeler-esr --example job_lease --locked
+        run: cargo run -p cupeler --example job_lease --locked
 
       - name: Check dev-only feature isolation
         if: matrix.arch == 'x86_64'
         run: |
-          for pkg in cupeler cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
+          for pkg in cupeler-cli cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
             if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
               echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
@@ -102,6 +102,13 @@ jobs:
               exit 1
             fi
           done
+          cupeler_tree="$(cargo tree -p cupeler -e normal --locked)"
+          cupeler_lines="$(wc -l <<< "$cupeler_tree")"
+          if [ "$cupeler_lines" -ne 1 ] || ! grep -qE '^cupeler v' <<< "$cupeler_tree"; then
+            echo "ERROR: cupeler must have zero external normal dependencies, got:" >&2
+            echo "$cupeler_tree" >&2
+            exit 1
+          fi
           model_tree="$(cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked)"
           if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower) v' <<< "$model_tree"; then
             echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
@@ -113,29 +120,27 @@ jobs:
         run: |
           set -euo pipefail
           repo_root="$PWD"
+          version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
           smoke="$(mktemp -d)"
           trap 'rm -rf "$smoke"' EXIT
           mkdir -p "$smoke/consumer/src" "$smoke/consumer/tests" "$smoke/unpacked" "$smoke/pkg-test"
 
           cargo package \
-            -p cupeler-esr \
+            -p cupeler \
             -p cupeler-k8s-model \
             -p cupeler-kube-runtime \
             -p cupeler-kine-harness \
             --no-verify --locked --target-dir "$smoke/pkg-target"
-          cargo package -p cupeler-esr --locked --target-dir "$smoke/verify-target"
+          cargo package -p cupeler --locked --target-dir "$smoke/verify-target"
 
-          for tarball in "$smoke/pkg-target/package"/cupeler-*-0.1.0.crate; do
-            tar -xzf "$tarball" -C "$smoke/unpacked"
-          done
-
-          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
-            manifest="$smoke/unpacked/$crate-0.1.0/Cargo.toml"
+          for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+            tar -xzf "$smoke/pkg-target/package/${crate}-${version}.crate" -C "$smoke/unpacked"
+            manifest="$smoke/unpacked/${crate}-${version}/Cargo.toml"
             if grep -qE 'cupeler-types|workspace *= *true' "$manifest"; then
               echo "ERROR: packaged $crate Cargo.toml contains cupeler-types or workspace = true" >&2
               exit 1
             fi
-            if ! cmp -s LICENSE "$smoke/unpacked/$crate-0.1.0/LICENSE"; then
+            if ! cmp -s LICENSE "$smoke/unpacked/${crate}-${version}/LICENSE"; then
               echo "ERROR: packaged $crate LICENSE missing or differs from workspace LICENSE" >&2
               exit 1
             fi
@@ -151,8 +156,8 @@ jobs:
           edition = "2024"
 
           [dependencies]
-          cupeler-k8s-model = "0.1.0"
-          cupeler-kube-runtime = "0.1.0"
+          cupeler-k8s-model = "${version}"
+          cupeler-kube-runtime = "${version}"
           k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
           kube = { version = "5", default-features = false, features = ["derive", "client", "runtime"] }
           schemars = "1"
@@ -160,16 +165,16 @@ jobs:
           serde_json = "1"
 
           [dev-dependencies]
-          cupeler-esr = "0.1.0"
-          cupeler-k8s-model = { version = "0.1.0", features = ["paused-time"] }
-          cupeler-kine-harness = "0.1.0"
+          cupeler = "${version}"
+          cupeler-k8s-model = { version = "${version}", features = ["paused-time"] }
+          cupeler-kine-harness = "${version}"
           tokio = { version = "1", features = ["rt-multi-thread"] }
 
           [patch.crates-io]
-          cupeler-esr = { path = "$smoke/unpacked/cupeler-esr-0.1.0" }
-          cupeler-k8s-model = { path = "$smoke/unpacked/cupeler-k8s-model-0.1.0" }
-          cupeler-kube-runtime = { path = "$smoke/unpacked/cupeler-kube-runtime-0.1.0" }
-          cupeler-kine-harness = { path = "$smoke/unpacked/cupeler-kine-harness-0.1.0" }
+          cupeler = { path = "$smoke/unpacked/cupeler-${version}" }
+          cupeler-k8s-model = { path = "$smoke/unpacked/cupeler-k8s-model-${version}" }
+          cupeler-kube-runtime = { path = "$smoke/unpacked/cupeler-kube-runtime-${version}" }
+          cupeler-kine-harness = { path = "$smoke/unpacked/cupeler-kine-harness-${version}" }
           EOF
           cat > "$smoke/consumer/src/lib.rs" <<'EOF'
           use std::sync::Arc;
@@ -222,7 +227,7 @@ jobs:
           cat > "$smoke/consumer/tests/smoke.rs" <<'EOF'
           use std::collections::BTreeMap;
           use std::sync::Arc;
-          use cupeler_esr::{EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model_with_context};
+          use cupeler::{EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model_with_context};
           use cupeler_k8s_model::{GvrSelector, InMemoryApiServer, KubeHarness, ManualClock, ObjectKey, ResourceRegistry};
           use cupeler_kine_harness::ScratchPki;
           use external_consumer_smoke::{Smoke, reconcile_smoke};
@@ -326,22 +331,32 @@ jobs:
           fi
           cargo test --manifest-path "$smoke/consumer/Cargo.toml" --offline
 
-          cp -R "$smoke/unpacked/cupeler-k8s-model-0.1.0" "$smoke/pkg-test/cupeler-k8s-model-0.1.0"
+          cp -R "$smoke/unpacked/cupeler-k8s-model-${version}" "$smoke/pkg-test/cupeler-k8s-model-${version}"
           cp "$repo_root/Cargo.lock" "$smoke/pkg-test/Cargo.lock"
-          cat > "$smoke/pkg-test/Cargo.toml" <<'EOF'
+          cat > "$smoke/pkg-test/Cargo.toml" <<EOF
           [workspace]
           resolver = "3"
-          members = ["cupeler-k8s-model-0.1.0"]
+          members = ["cupeler-k8s-model-${version}"]
 
           [patch.crates-io]
-          cupeler-esr = { path = "../unpacked/cupeler-esr-0.1.0" }
+          cupeler = { path = "../unpacked/cupeler-${version}" }
           EOF
           cargo test --manifest-path "$smoke/pkg-test/Cargo.toml" --all-features --offline
 
       - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          stderr_log="$(mktemp)"
+          trap 'rm -f "$stderr_log"' EXIT
+          cargo doc --workspace --no-deps --all-features --locked 2> >(tee "$stderr_log" >&2)
+          if grep -q 'output filename collision' "$stderr_log"; then
+            echo "ERROR: cargo doc emitted an output filename collision warning" >&2
+            exit 1
+          fi
+          test -f target/doc/cupeler/model/trait.EsrModel.html
+          test -f target/doc/cupeler_cli/index.html
 
       - name: Verify Dockerfile builder stage inputs
         if: matrix.arch == 'x86_64' && hashFiles('Dockerfile') != ''
@@ -498,7 +513,7 @@ jobs:
           cargo check --offline --locked --bin cupeler --manifest-path "$ctx/Cargo.toml"
 
   # Runs instead of the build and test jobs when only documentation
-  # changed. The README is the crate's rustdoc (crates/cupeler/src/lib.rs
+  # changed. The README is the crate's rustdoc (crates/cupeler-cli/src/lib.rs
   # includes it), so its doctests and links are still checked, and on main so
   # are its badges.
   docs:
@@ -518,15 +533,25 @@ jobs:
         run: cargo test --workspace --doc --all-features --locked
 
       - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          stderr_log="$(mktemp)"
+          trap 'rm -f "$stderr_log"' EXIT
+          cargo doc --workspace --no-deps --all-features --locked 2> >(tee "$stderr_log" >&2)
+          if grep -q 'output filename collision' "$stderr_log"; then
+            echo "ERROR: cargo doc emitted an output filename collision warning" >&2
+            exit 1
+          fi
+          test -f target/doc/cupeler/model/trait.EsrModel.html
+          test -f target/doc/cupeler_cli/index.html
 
       - name: Verify README examples
         run: |
-          cargo test -p cupeler-esr --test esr_mutations readme_job_lease_example_stays_in_sync --locked
-          cargo run -p cupeler-esr --example job_lease --locked
-          cargo test -p cupeler --test readme_widget_example --locked
+          cargo test -p cupeler --test esr_mutations readme_job_lease_example_stays_in_sync --locked
+          cargo run -p cupeler --example job_lease --locked
+          cargo test -p cupeler-cli --test readme_widget_example --locked
 
       # A docs-only push to main publishes no badges but may have changed
       # the README that embeds them, so check that it still renders the

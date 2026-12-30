@@ -169,7 +169,7 @@ jobs:
           fi
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
 
-          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+          for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
             if ! cmp -s LICENSE "crates/${crate}/LICENSE"; then
               echo "ERROR: crates/${crate}/LICENSE is missing or differs from workspace LICENSE" >&2
               exit 1
@@ -180,13 +180,13 @@ jobs:
             [.packages[] | {name, version, publish}] |
             length == 9 and
             all(.version == $v) and
-            (map(select(.name == "cupeler" or .name == "cupeler-controller" or .name == "cupeler-core" or .name == "cupeler-sandbox" or .name == "cupeler-types")) | length == 5 and all(.publish == [])) and
-            (map(select(.name == "cupeler-esr" or .name == "cupeler-k8s-model" or .name == "cupeler-kube-runtime" or .name == "cupeler-kine-harness")) | length == 4 and all(.publish == null))
+            (map(select(.name == "cupeler-cli" or .name == "cupeler-controller" or .name == "cupeler-core" or .name == "cupeler-sandbox" or .name == "cupeler-types")) | length == 5 and all(.publish == [])) and
+            (map(select(.name == "cupeler" or .name == "cupeler-k8s-model" or .name == "cupeler-kube-runtime" or .name == "cupeler-kine-harness")) | length == 4 and all(.publish == null))
           ' >/dev/null
 
           if [ "$PUBLISH_CRATES" = "true" ] && [ "$HAS_CARGO_REGISTRY_TOKEN" != "true" ]; then
             ua="cupeler-release/${VERSION} (https://github.com/cupeler/cupeler)"
-            for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+            for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
               code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}")"
               if [ "$code" = "404" ]; then
                 echo "ERROR: crate '${crate}' does not exist on crates.io yet (HTTP 404) and CARGO_REGISTRY_TOKEN is not set. crates.io Trusted Publishing (OIDC) cannot perform the initial publish of a new crate; add a one-time CARGO_REGISTRY_TOKEN secret (publish-new scope) for the initial release (or publish manually once), then configure Trusted Publishing and revoke/delete the token." >&2
@@ -218,7 +218,7 @@ jobs:
 
       - name: Check dev-only feature isolation
         run: |
-          for pkg in cupeler cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
+          for pkg in cupeler-cli cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
             if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
               echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
@@ -229,6 +229,13 @@ jobs:
               exit 1
             fi
           done
+          cupeler_tree="$(cargo tree -p cupeler -e normal --locked)"
+          cupeler_lines="$(wc -l <<< "$cupeler_tree")"
+          if [ "$cupeler_lines" -ne 1 ] || ! grep -qE '^cupeler v' <<< "$cupeler_tree"; then
+            echo "ERROR: cupeler must have zero external normal dependencies, got:" >&2
+            echo "$cupeler_tree" >&2
+            exit 1
+          fi
           model_tree="$(cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked)"
           if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower) v' <<< "$model_tree"; then
             echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
@@ -245,12 +252,12 @@ jobs:
           # Verify all four packaged crates together in this credential-free job
           # so publish-crates can safely run `cargo publish --no-verify`.
           cargo publish --dry-run --locked \
-            -p cupeler-esr \
+            -p cupeler \
             -p cupeler-k8s-model \
             -p cupeler-kube-runtime \
             -p cupeler-kine-harness \
             --target-dir "$tmp/dry-run"
-          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+          for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
             pkg_dir="$tmp/dry-run/package/${crate}-${VERSION}"
             manifest="${pkg_dir}/Cargo.toml"
             if [ ! -f "$manifest" ]; then
@@ -526,7 +533,7 @@ jobs:
           # Use --no-verify because all four crates were already compiled and verified
           # together in the credential-free `verify` job; this prevents exposing publish
           # credentials or OIDC request tokens to third-party build scripts/proc macros.
-          for crate in cupeler-esr cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
+          for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
             code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
             if [ "$code" = "200" ]; then
               echo "Skipping ${crate} ${VERSION} upload: already published on crates.io"
@@ -639,7 +646,7 @@ jobs:
               echo ""
               echo "## Library Crates"
               echo ""
-              echo "- \`cupeler-esr\` \`${VERSION}\`"
+              echo "- \`cupeler\` \`${VERSION}\`"
               echo "- \`cupeler-k8s-model\` \`${VERSION}\`"
               echo "- \`cupeler-kube-runtime\` \`${VERSION}\`"
               echo "- \`cupeler-kine-harness\` \`${VERSION}\`"

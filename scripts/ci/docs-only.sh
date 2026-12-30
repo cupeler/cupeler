@@ -9,7 +9,7 @@
 #
 # Documentation is any Markdown file and any file named LICENSE. Both
 # commits must be present locally. The README is also the crate's rustdoc
-# (crates/cupeler/src/lib.rs includes it), so CI still runs the doctests
+# (crates/cupeler-cli/src/lib.rs includes it), so CI still runs the doctests
 # and rustdoc for a docs-only change; see the `docs` job in
 # .github/workflows/ci.yml.
 set -eu

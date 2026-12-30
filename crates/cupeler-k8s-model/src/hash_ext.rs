@@ -1,14 +1,14 @@
-//! Deterministic 128-bit FNV-1a hasher re-exported from [`cupeler_esr::hash`],
+//! Deterministic 128-bit FNV-1a hasher re-exported from [`cupeler::hash`],
 //! plus JSON and [`ObjectKey`] extension helpers.
 
 use serde_json::Value;
 
-pub use cupeler_esr::hash::{DeterministicBuildHasher, DeterministicHasher};
+pub use cupeler::hash::{DeterministicBuildHasher, DeterministicHasher};
 
 use crate::types::ObjectKey;
 
 /// Extension helpers feeding Kubernetes object keys and canonical JSON values
-/// into [`DeterministicHasher`] without coupling `cupeler-esr` to `serde_json`
+/// into [`DeterministicHasher`] without coupling `cupeler` to `serde_json`
 /// or Kubernetes types.
 pub trait DeterministicHasherExt {
     /// Feeds all components of an [`ObjectKey`] with delimiters.

@@ -13,7 +13,6 @@ description = "Core discovery, quiescence, sanitization, diffing, and remediatio
 workspace = true
 
 [dependencies]
-cupeler-esr.workspace = true
 cupeler-k8s-model.workspace = true
 cupeler-types.workspace = true
 serde.workspace = true

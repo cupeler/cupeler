@@ -11,7 +11,7 @@ for `kube-rs` controllers.
 - Depends on `cupeler-k8s-model` **with default features only** (never
   `test-harness` or `paused-time`) and on `tokio` **without `test-util` or
   `macros`**.
-- `cupeler-esr` and `cupeler-k8s-model/paused-time` (which implies
+- `cupeler` and `cupeler-k8s-model/paused-time` (which implies
   `test-harness` and `tokio/test-util`) are used strictly in
   `[dev-dependencies]` (including formal bounded ESR verification of
   `LeaseElector`).
@@ -32,7 +32,7 @@ for `kube-rs` controllers.
 - `leader`: `LeaseElector`, `LeaderConfig`, value-owned `LeaseElectorState`,
   injectable wall (`TimestampClockFn` / `cupeler_k8s_model::Clock`) and
   monotonic (`MonotonicClockFn`) clocks, and `default_lease_identity*` helpers.
-  Verified via `cupeler-esr` in `tests/lease_esr.rs` (closing MIP-0003 Gap 5).
+  Verified via `cupeler` in `tests/lease_esr.rs` (closing MIP-0003 Gap 5).
 - `http_server`: Zero-extra-dependency HTTP/1.1 `/healthz`, `/readyz`, and
   Prometheus `/metrics` server (`spawn_http_server`, `RuntimeMetrics` with
   configurable prefix and `ExtraMetricsRenderer` hook).

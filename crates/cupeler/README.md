@@ -1,12 +1,24 @@
-# `cupeler-esr`
+# `cupeler`
 
-Generic, zero-dependency (`std`-only), `#![forbid(unsafe_code)]` bounded
-Eventually Stable Reconciliation (ESR) verifier and state-space explorer
-implementing **MIP-0003 §2.2**.
+`cupeler` on crates.io is the core, zero-dependency (`std`-only),
+`#![forbid(unsafe_code)]` verification library — implementing **MIP-0003 §2.2**
+bounded Eventually Stable Reconciliation (ESR) verification and state-space
+exploration for finite state machines. For the Kubernetes runtime oracle CLI
+binary and container image (`cupeler run`, `cupeler crd`, `cupeler validate`),
+use [GitHub Releases](https://github.com/cupeler/cupeler/releases) or
+`ghcr.io/cupeler/cupeler` (built from the unpublished `cupeler-cli` workspace
+package).
 
-Although extracted from `cupeler`'s Kubernetes controller verification suite,
-`cupeler-esr` has no Kubernetes, async runtime, or serialization dependencies
-and works for any finite state machine.
+> **Compatibility note (`0.1.0`):** The published `0.1.0` companion crates
+> (`cupeler-k8s-model 0.1.0`, `cupeler-kube-runtime 0.1.0`, and
+> `cupeler-kine-harness 0.1.0`) depend on `cupeler-esr = "0.1.0"`. Because
+> `cupeler 0.1.0` and `cupeler-esr 0.1.0` are distinct crates, mixing them
+> causes `E0308` type mismatches. If you use any `0.1.0` companion crate, stay
+> on `cupeler-esr = "0.1.0"` until `0.2.0` is released.
+
+Although extracted from the `cupeler` Kubernetes controller verification suite,
+this crate has no Kubernetes, async runtime, or serialization dependencies and
+works for any finite state machine.
 
 ## Properties Verified
 
@@ -76,7 +88,7 @@ concrete violations already collected are preserved and returned instead).
 ## Non-Kubernetes Example (Idempotent Job Lease)
 
 ```rust
-use cupeler_esr::{
+use cupeler::{
     DeadlineRelation, EdgeKind, EsrModel, ExploreConfig, Inconclusive, StepOutcome, explore_model,
 };
 

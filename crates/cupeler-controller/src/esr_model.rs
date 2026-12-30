@@ -3,16 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cupeler::{
+    DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation, ExploreConfig,
+    Inconclusive, RankTable, SmallDiffBucket, StepOutcome, TimestampRelation, explore_model,
+    explore_model_with_context,
+};
 use cupeler_core::canonical::canonicalize_value;
 use cupeler_core::discovery::{ControllerTargetInfo, DiscoveredFootprint, RbacRule};
 use cupeler_core::quiescence::ObservationFrame;
 use cupeler_core::sanitize::SanitizedSeed;
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
-use cupeler_esr::{
-    DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation, ExploreConfig,
-    Inconclusive, RankTable, SmallDiffBucket, StepOutcome, TimestampRelation, explore_model,
-    explore_model_with_context,
-};
 use cupeler_sandbox::backend::{
     ActiveSandboxInfo, InMemorySandboxBackend, InMemorySandboxEntry, SandboxBackend, SandboxError,
     SandboxRequest, ShadowPollStatus,

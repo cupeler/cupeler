@@ -36,6 +36,6 @@ fn root_readme_widget_example_stays_in_sync() {
     assert_eq!(
         snippet,
         fixture.trim(),
-        "README.md kube-rs operator snippet must match crates/cupeler/tests/fixtures/readme_widget_operator.rs verbatim"
+        "README.md kube-rs operator snippet must match crates/cupeler-cli/tests/fixtures/readme_widget_operator.rs verbatim"
     );
 }
