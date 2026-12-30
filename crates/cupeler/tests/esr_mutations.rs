@@ -4,8 +4,9 @@
 use cupeler::{
     CheckGraph, DeadlineRelation, EdgeKind, EsrModel, EsrOutcome, EsrReport, EsrViolation,
     ExploreConfig, Inconclusive, InconclusiveReason, PeriodicWriteCheck, PeriodicWriteRule,
-    RankTable, ReplayWorld, SchedulerBudgets, StepOutcome, TimestampRelation, WorkqueueScheduler,
-    explore_model, explore_replay_world, explore_replay_world_with_threads, verify_check_graph,
+    RankTable, ReplayWorld, SchedulerBudgets, StepOutcome, TimestampRelation, TraceWorld,
+    WorkqueueScheduler, explore_model, explore_replay_world, explore_replay_world_with_threads,
+    verify_check_graph,
 };
 
 // ---------------------------------------------------------------------------
@@ -1501,12 +1502,11 @@ enum ReplayStep {
     BranchRight,
 }
 
-impl ReplayWorld for TestReplayWorld {
+impl TraceWorld for TestReplayWorld {
     type Harness = TestHarness;
     type Key = usize;
     type Step = ReplayStep;
     type Effect = StepOutcome;
-    type Observable = &'static str;
 
     fn name(&self) -> &'static str {
         "test-replay-world"
@@ -1525,10 +1525,6 @@ impl ReplayWorld for TestReplayWorld {
 
     fn key(harness: &Self::Harness) -> Self::Key {
         harness.step
-    }
-
-    fn observable(harness: &Self::Harness) -> Self::Observable {
-        if harness.step >= 2 { "done" } else { "init" }
     }
 
     fn apply(harness: &mut Self::Harness, step: &Self::Step) -> Result<Self::Effect, Inconclusive> {
@@ -1599,6 +1595,14 @@ impl ReplayWorld for TestReplayWorld {
                 EdgeKind::System
             }
         }
+    }
+}
+
+impl ReplayWorld for TestReplayWorld {
+    type Observable = &'static str;
+
+    fn observable(harness: &Self::Harness) -> Self::Observable {
+        if harness.step >= 2 { "done" } else { "init" }
     }
 
     fn mutated_server(effect: &Self::Effect) -> bool {
@@ -1849,12 +1853,11 @@ struct CollidingReplayHarness {
 
 struct CollidingReplayWorld;
 
-impl ReplayWorld for CollidingReplayWorld {
+impl TraceWorld for CollidingReplayWorld {
     type Harness = CollidingReplayHarness;
     type Key = bool;
     type Step = CollidingStep;
     type Effect = StepOutcome;
-    type Observable = &'static str;
 
     fn name(&self) -> &'static str {
         "colliding-replay-world"
@@ -1873,10 +1876,6 @@ impl ReplayWorld for CollidingReplayWorld {
 
     fn key(harness: &Self::Harness) -> Self::Key {
         harness.done
-    }
-
-    fn observable(_harness: &Self::Harness) -> Self::Observable {
-        "ok"
     }
 
     fn apply(harness: &mut Self::Harness, step: &Self::Step) -> Result<Self::Effect, Inconclusive> {
@@ -1899,6 +1898,14 @@ impl ReplayWorld for CollidingReplayWorld {
 
     fn edge_kind(_step: &Self::Step) -> EdgeKind {
         EdgeKind::User
+    }
+}
+
+impl ReplayWorld for CollidingReplayWorld {
+    type Observable = &'static str;
+
+    fn observable(_harness: &Self::Harness) -> Self::Observable {
+        "ok"
     }
 
     fn mutated_server(effect: &Self::Effect) -> bool {
@@ -2084,12 +2091,11 @@ fn typed_eq_observable_detects_unstable_resting_place_and_graph_divergence() {
 #[test]
 fn replay_world_typed_eq_observable_detects_oracle_divergence() {
     struct ObReplayWorld;
-    impl ReplayWorld for ObReplayWorld {
+    impl TraceWorld for ObReplayWorld {
         type Harness = ();
         type Key = ();
         type Step = ();
         type Effect = StepOutcome;
-        type Observable = Ob;
 
         fn name(&self) -> &'static str {
             "ob-replay"
@@ -2101,9 +2107,6 @@ fn replay_world_typed_eq_observable_detects_oracle_divergence() {
             Ok(())
         }
         fn key(_harness: &()) {}
-        fn observable(_harness: &()) -> Ob {
-            Ob(1, 0)
-        }
         fn apply(_harness: &mut (), _step: &()) -> Result<StepOutcome, Inconclusive> {
             Ok(StepOutcome::no_op())
         }
@@ -2112,6 +2115,14 @@ fn replay_world_typed_eq_observable_detects_oracle_divergence() {
         }
         fn edge_kind(_step: &()) -> EdgeKind {
             EdgeKind::System
+        }
+    }
+
+    impl ReplayWorld for ObReplayWorld {
+        type Observable = Ob;
+
+        fn observable(_harness: &()) -> Ob {
+            Ob(1, 0)
         }
         fn mutated_server(effect: &StepOutcome) -> bool {
             effect.mutated_server
@@ -2195,12 +2206,11 @@ fn merged_key_clean_start_mismatch_panics_under_bisimulation() {
 #[should_panic(expected = "observables differ")]
 fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
     struct BadObsReplay;
-    impl ReplayWorld for BadObsReplay {
+    impl TraceWorld for BadObsReplay {
         type Harness = (bool, bool);
         type Key = bool;
         type Step = CollidingStep;
         type Effect = StepOutcome;
-        type Observable = &'static str;
 
         fn name(&self) -> &'static str {
             "bad-obs-replay"
@@ -2214,9 +2224,6 @@ fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
         fn key(h: &(bool, bool)) -> bool {
             h.0
         }
-        fn observable(h: &(bool, bool)) -> &'static str {
-            if h.1 { "bad" } else { "good" }
-        }
         fn apply(h: &mut (bool, bool), step: &CollidingStep) -> Result<StepOutcome, Inconclusive> {
             h.0 = true;
             h.1 = matches!(step, CollidingStep::Bad);
@@ -2235,6 +2242,14 @@ fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
         }
         fn edge_kind(_step: &CollidingStep) -> EdgeKind {
             EdgeKind::User
+        }
+    }
+
+    impl ReplayWorld for BadObsReplay {
+        type Observable = &'static str;
+
+        fn observable(h: &(bool, bool)) -> &'static str {
+            if h.1 { "bad" } else { "good" }
         }
         fn mutated_server(effect: &StepOutcome) -> bool {
             effect.mutated_server
@@ -2248,12 +2263,11 @@ fn replay_world_merged_key_observable_mismatch_panics_in_debug() {
 #[should_panic(expected = "resting invariant differs")]
 fn replay_world_merged_key_resting_mismatch_panics_in_debug() {
     struct BadRestingReplay;
-    impl ReplayWorld for BadRestingReplay {
+    impl TraceWorld for BadRestingReplay {
         type Harness = (bool, bool);
         type Key = bool;
         type Step = CollidingStep;
         type Effect = StepOutcome;
-        type Observable = &'static str;
 
         fn name(&self) -> &'static str {
             "bad-resting-replay"
@@ -2266,9 +2280,6 @@ fn replay_world_merged_key_resting_mismatch_panics_in_debug() {
         }
         fn key(h: &(bool, bool)) -> bool {
             h.0
-        }
-        fn observable(_h: &(bool, bool)) -> &'static str {
-            "ok"
         }
         fn apply(h: &mut (bool, bool), step: &CollidingStep) -> Result<StepOutcome, Inconclusive> {
             h.0 = true;
@@ -2288,6 +2299,14 @@ fn replay_world_merged_key_resting_mismatch_panics_in_debug() {
         }
         fn edge_kind(_step: &CollidingStep) -> EdgeKind {
             EdgeKind::User
+        }
+    }
+
+    impl ReplayWorld for BadRestingReplay {
+        type Observable = &'static str;
+
+        fn observable(_h: &(bool, bool)) -> &'static str {
+            "ok"
         }
         fn mutated_server(effect: &StepOutcome) -> bool {
             effect.mutated_server
@@ -2390,12 +2409,11 @@ fn max_states_preserves_prior_safety_violations() {
     ));
 
     struct GrowReplay;
-    impl ReplayWorld for GrowReplay {
+    impl TraceWorld for GrowReplay {
         type Harness = usize;
         type Key = usize;
         type Step = &'static str;
         type Effect = StepOutcome;
-        type Observable = &'static str;
 
         fn name(&self) -> &'static str {
             "grow-replay"
@@ -2408,9 +2426,6 @@ fn max_states_preserves_prior_safety_violations() {
         }
         fn key(h: &usize) -> usize {
             *h
-        }
-        fn observable(_h: &usize) -> &'static str {
-            "ok"
         }
         fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
             *h += 1;
@@ -2425,6 +2440,14 @@ fn max_states_preserves_prior_safety_violations() {
         }
         fn edge_kind(_step: &&'static str) -> EdgeKind {
             EdgeKind::User
+        }
+    }
+
+    impl ReplayWorld for GrowReplay {
+        type Observable = &'static str;
+
+        fn observable(_h: &usize) -> &'static str {
+            "ok"
         }
         fn mutated_server(effect: &StepOutcome) -> bool {
             effect.mutated_server
@@ -2638,12 +2661,11 @@ fn cap_state_safety_violation_is_preserved_at_max_states() {
     ));
 
     struct UnsafeAtCapReplay;
-    impl ReplayWorld for UnsafeAtCapReplay {
+    impl TraceWorld for UnsafeAtCapReplay {
         type Harness = usize;
         type Key = usize;
         type Step = &'static str;
         type Effect = StepOutcome;
-        type Observable = &'static str;
 
         fn name(&self) -> &'static str {
             "unsafe-at-cap-replay"
@@ -2656,9 +2678,6 @@ fn cap_state_safety_violation_is_preserved_at_max_states() {
         }
         fn key(h: &usize) -> usize {
             *h
-        }
-        fn observable(_h: &usize) -> &'static str {
-            "ok"
         }
         fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
             *h += 1;
@@ -2673,6 +2692,14 @@ fn cap_state_safety_violation_is_preserved_at_max_states() {
         }
         fn edge_kind(_step: &&'static str) -> EdgeKind {
             EdgeKind::User
+        }
+    }
+
+    impl ReplayWorld for UnsafeAtCapReplay {
+        type Observable = &'static str;
+
+        fn observable(_h: &usize) -> &'static str {
+            "ok"
         }
         fn mutated_server(effect: &StepOutcome) -> bool {
             effect.mutated_server
@@ -2692,4 +2719,634 @@ fn cap_state_safety_violation_is_preserved_at_max_states() {
                     if trace == &vec!["\"step\"".to_owned()] && detail == "replay unsafe at cap"
             )
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 13. CIP-0002 Phase 1: worker_init, panic/error ordering, divergent replay,
+//     thread-count invariance, and step_label override
+// ---------------------------------------------------------------------------
+
+mod cip0002_phase1_tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    thread_local! {
+        static TEST_FAULT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&'static str>() {
+            (*s).to_owned()
+        } else {
+            "<non-string panic>".to_owned()
+        }
+    }
+
+    #[test]
+    fn worker_init_propagates_tls_fault_on_single_and_multi_thread() {
+        struct FaultWorld {
+            init_calls: Arc<AtomicUsize>,
+        }
+
+        impl TraceWorld for FaultWorld {
+            type Harness = (usize, bool);
+            type Key = usize;
+            type Step = usize;
+            type Effect = StepOutcome;
+
+            fn name(&self) -> &'static str {
+                "fault-world"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<(usize, bool), Inconclusive> {
+                Ok((0, false))
+            }
+            fn key(h: &(usize, bool)) -> usize {
+                h.0
+            }
+            fn apply(h: &mut (usize, bool), step: &usize) -> Result<StepOutcome, Inconclusive> {
+                h.0 = *step;
+                h.1 = TEST_FAULT.with(Cell::get);
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+                Ok(if *key == 0 { vec![1, 2, 3, 4] } else { vec![] })
+            }
+            fn edge_kind(_step: &usize) -> EdgeKind {
+                EdgeKind::User
+            }
+            fn worker_init(&self) -> Box<dyn Fn() + Send + Sync + 'static> {
+                let captured = TEST_FAULT.with(Cell::get);
+                let calls = Arc::clone(&self.init_calls);
+                Box::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    TEST_FAULT.with(|f| f.set(captured));
+                })
+            }
+        }
+
+        impl ReplayWorld for FaultWorld {
+            type Observable = &'static str;
+
+            fn observable(_h: &(usize, bool)) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(effect: &StepOutcome) -> bool {
+                effect.mutated_server
+            }
+            fn check_safety_invariant(h: &(usize, bool)) -> Option<String> {
+                h.1.then(|| "tls fault propagated".to_owned())
+            }
+        }
+
+        for threads in [1usize, 4usize] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            TEST_FAULT.with(|f| f.set(true));
+            let report = explore_replay_world_with_threads(
+                &FaultWorld {
+                    init_calls: Arc::clone(&calls),
+                },
+                threads,
+            );
+            TEST_FAULT.with(|f| f.set(false));
+
+            assert!(
+                calls.load(Ordering::SeqCst) >= 1,
+                "worker_init must run on threads={threads}"
+            );
+            assert!(
+                matches!(
+                    report.outcome,
+                    EsrOutcome::Violations(ref vs)
+                        if vs.iter().any(|v| matches!(
+                            v,
+                            EsrViolation::InvariantViolation { detail, .. }
+                                if detail == "tls fault propagated"
+                        ))
+                ),
+                "expected fault violation on threads={threads}, got {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_init_panic_beats_task_panic_and_err_and_skips_worker_tasks() {
+        struct InitPanicWorld {
+            init_calls: Arc<AtomicUsize>,
+            tasks_run: Arc<AtomicUsize>,
+            panic_first_n: usize,
+        }
+
+        impl TraceWorld for InitPanicWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = usize;
+            type Effect = StepOutcome;
+
+            fn name(&self) -> &'static str {
+                "init-panic-world"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, step: &usize) -> Result<StepOutcome, Inconclusive> {
+                // Only count non-root replays via non-zero steps or step execution.
+                *h = *step;
+                if *step == 1 {
+                    return Err(Inconclusive("task-err".to_owned()));
+                }
+                if *step == 2 {
+                    panic!("task-panic");
+                }
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+                Ok(if *key == 0 { vec![1, 2, 3, 4] } else { vec![] })
+            }
+            fn edge_kind(_step: &usize) -> EdgeKind {
+                EdgeKind::User
+            }
+            fn worker_init(&self) -> Box<dyn Fn() + Send + Sync + 'static> {
+                let calls = Arc::clone(&self.init_calls);
+                let limit = self.panic_first_n;
+                let tasks_run = Arc::clone(&self.tasks_run);
+                Box::new(move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n < limit {
+                        panic!("init-panic");
+                    }
+                    tasks_run.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        impl ReplayWorld for InitPanicWorld {
+            type Observable = &'static str;
+
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(effect: &StepOutcome) -> bool {
+                effect.mutated_server
+            }
+        }
+
+        // Single-threaded: worker_init panic skips all tasks.
+        let single_tasks = Arc::new(AtomicUsize::new(0));
+        let single_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            explore_replay_world_with_threads(
+                &InitPanicWorld {
+                    init_calls: Arc::new(AtomicUsize::new(0)),
+                    tasks_run: Arc::clone(&single_tasks),
+                    panic_first_n: 1,
+                },
+                1,
+            )
+        }));
+        assert_eq!(panic_message(single_res.unwrap_err()), "init-panic");
+        assert_eq!(single_tasks.load(Ordering::SeqCst), 0);
+
+        // Multi-threaded: init panic on first 2 workers beats task panic and Err on other workers.
+        let multi_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            explore_replay_world_with_threads(
+                &InitPanicWorld {
+                    init_calls: Arc::new(AtomicUsize::new(0)),
+                    tasks_run: Arc::new(AtomicUsize::new(0)),
+                    panic_first_n: 2,
+                },
+                4,
+            )
+        }));
+        assert_eq!(panic_message(multi_res.unwrap_err()), "init-panic");
+    }
+
+    #[test]
+    fn multi_panic_resumes_lowest_task_index_and_beats_lower_err() {
+        struct MultiPanicWorld;
+
+        impl TraceWorld for MultiPanicWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = usize;
+            type Effect = StepOutcome;
+
+            fn name(&self) -> &'static str {
+                "multi-panic-world"
+            }
+            fn max_states(&self) -> usize {
+                32
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(_h: &mut usize, step: &usize) -> Result<StepOutcome, Inconclusive> {
+                // Tasks 1..=7 panic in reverse chronological order so task 7
+                // finishes first and task 1 finishes last; task 0 returns Err.
+                if *step == 0 {
+                    return Err(Inconclusive("err-0".to_owned()));
+                }
+                let delay_ms = (8 - *step) as u64 * 5;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                panic!("panic-{step}");
+            }
+            fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+                Ok(if *key == 0 { (0..8).collect() } else { vec![] })
+            }
+            fn edge_kind(_step: &usize) -> EdgeKind {
+                EdgeKind::User
+            }
+        }
+
+        impl ReplayWorld for MultiPanicWorld {
+            type Observable = &'static str;
+
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(effect: &StepOutcome) -> bool {
+                effect.mutated_server
+            }
+        }
+
+        for threads in [1usize, 4usize] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                explore_replay_world_with_threads(&MultiPanicWorld, threads)
+            }));
+            assert_eq!(
+                panic_message(res.unwrap_err()),
+                "panic-1",
+                "lowest panicking task index must win over both higher panics and lower Err on threads={threads}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_visible_divergent_replay_detected_on_internal_terminal_and_oracle_nodes() {
+        // Shared atomic counters (one per sub-case so tests don't interfere).
+        static INTERNAL_ENTER: AtomicUsize = AtomicUsize::new(0);
+        static TERMINAL_ROOT_START: AtomicUsize = AtomicUsize::new(0);
+        static TERMINAL_DEPTH1_ENTER: AtomicUsize = AtomicUsize::new(0);
+        static ORACLE_ENTER: AtomicUsize = AtomicUsize::new(0);
+
+        struct InternalWorld;
+        impl TraceWorld for InternalWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = &'static str;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "internal"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+                match *step {
+                    "enter" => {
+                        let n = INTERNAL_ENTER.fetch_add(1, Ordering::SeqCst);
+                        *h = if n == 0 { 1 } else { 99 };
+                    }
+                    _ => *h = 2,
+                }
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(
+                &self,
+                _prefix: &[&'static str],
+                key: &usize,
+            ) -> Result<Vec<&'static str>, Inconclusive> {
+                Ok(match *key {
+                    0 => vec!["enter"],
+                    1 => vec!["next"],
+                    _ => vec![],
+                })
+            }
+            fn edge_kind(_step: &&'static str) -> EdgeKind {
+                EdgeKind::System
+            }
+        }
+        impl ReplayWorld for InternalWorld {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+        }
+        let r_internal = explore_replay_world(&InternalWorld);
+        assert!(matches!(
+            r_internal.outcome,
+            EsrOutcome::Inconclusive {
+                reason: InconclusiveReason::ModelError(Inconclusive(ref msg)),
+                ..
+            } if msg.starts_with("divergent replay")
+        ));
+
+        // 2a. Terminal root node divergence.
+        struct TerminalRootWorld;
+        impl TraceWorld for TerminalRootWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = &'static str;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "terminal-root"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                let n = TERMINAL_ROOT_START.fetch_add(1, Ordering::SeqCst);
+                Ok(if n == 0 { 0 } else { 99 })
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(_h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(
+                &self,
+                _prefix: &[&'static str],
+                _key: &usize,
+            ) -> Result<Vec<&'static str>, Inconclusive> {
+                Ok(vec![])
+            }
+            fn edge_kind(_step: &&'static str) -> EdgeKind {
+                EdgeKind::System
+            }
+        }
+        impl ReplayWorld for TerminalRootWorld {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+        }
+        let r_root = explore_replay_world(&TerminalRootWorld);
+        assert!(matches!(
+            r_root.outcome,
+            EsrOutcome::Inconclusive {
+                reason: InconclusiveReason::ModelError(Inconclusive(ref msg)),
+                ..
+            } if msg.starts_with("divergent replay")
+        ));
+
+        // 2b. Depth-1 terminal node divergence (no enabled steps after "enter").
+        struct TerminalDepth1World;
+        impl TraceWorld for TerminalDepth1World {
+            type Harness = usize;
+            type Key = usize;
+            type Step = &'static str;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "terminal-depth1"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+                let n = TERMINAL_DEPTH1_ENTER.fetch_add(1, Ordering::SeqCst);
+                *h = if n == 0 { 1 } else { 99 };
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(
+                &self,
+                _prefix: &[&'static str],
+                key: &usize,
+            ) -> Result<Vec<&'static str>, Inconclusive> {
+                Ok(if *key == 0 { vec!["enter"] } else { vec![] })
+            }
+            fn edge_kind(_step: &&'static str) -> EdgeKind {
+                EdgeKind::System
+            }
+        }
+        impl ReplayWorld for TerminalDepth1World {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+        }
+        let r_term = explore_replay_world(&TerminalDepth1World);
+        assert!(matches!(
+            r_term.outcome,
+            EsrOutcome::Inconclusive {
+                reason: InconclusiveReason::ModelError(Inconclusive(ref msg)),
+                ..
+            } if msg.starts_with("divergent replay")
+        ));
+
+        // 3. Clean-start oracle replay divergence (passes discovery & terminal validation).
+        struct OracleReplayDiverge;
+        impl TraceWorld for OracleReplayDiverge {
+            type Harness = usize;
+            type Key = usize;
+            type Step = &'static str;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "oracle-diverge"
+            }
+            fn max_states(&self) -> usize {
+                16
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, _step: &&'static str) -> Result<StepOutcome, Inconclusive> {
+                let n = ORACLE_ENTER.fetch_add(1, Ordering::SeqCst);
+                // 0: discovery of node 1; 1: ValidateNode(1); 2: oracle replay.
+                *h = if n < 2 { 1 } else { 99 };
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(
+                &self,
+                _prefix: &[&'static str],
+                key: &usize,
+            ) -> Result<Vec<&'static str>, Inconclusive> {
+                Ok(if *key == 0 { vec!["enter"] } else { vec![] })
+            }
+            fn edge_kind(_step: &&'static str) -> EdgeKind {
+                EdgeKind::System
+            }
+        }
+        impl ReplayWorld for OracleReplayDiverge {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+            fn clean_start_observable(&self, _h: &usize) -> Option<&'static str> {
+                Some("ok")
+            }
+        }
+        let r_oracle = explore_replay_world(&OracleReplayDiverge);
+        assert!(matches!(
+            r_oracle.outcome,
+            EsrOutcome::Inconclusive {
+                reason: InconclusiveReason::ModelError(Inconclusive(ref msg)),
+                ..
+            } if msg.starts_with("divergent replay")
+        ));
+        assert_eq!(ORACLE_ENTER.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn thread_count_invariance_across_1_2_5_64() {
+        struct WideWorld;
+        impl TraceWorld for WideWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = usize;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "wide-world"
+            }
+            fn max_states(&self) -> usize {
+                100
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, step: &usize) -> Result<StepOutcome, Inconclusive> {
+                *h = *step;
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+                Ok(match *key {
+                    0 => (1..=8).collect(),
+                    k @ 1..=8 => vec![k + 8, k + 16],
+                    _ => vec![],
+                })
+            }
+            fn edge_kind(step: &usize) -> EdgeKind {
+                if *step <= 8 {
+                    EdgeKind::User
+                } else {
+                    EdgeKind::System
+                }
+            }
+        }
+        impl ReplayWorld for WideWorld {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+        }
+
+        let baseline = explore_replay_world_with_threads(&WideWorld, 1);
+        baseline.assert_converges();
+        assert_eq!(baseline.states, 25);
+        for threads in [2usize, 5, 64] {
+            assert_eq!(
+                explore_replay_world_with_threads(&WideWorld, threads),
+                baseline,
+                "mismatch for threads={threads}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_label_override_is_used_in_violation_traces() {
+        struct LabelWorld;
+        impl TraceWorld for LabelWorld {
+            type Harness = usize;
+            type Key = usize;
+            type Step = usize;
+            type Effect = StepOutcome;
+            fn name(&self) -> &'static str {
+                "label-world"
+            }
+            fn max_states(&self) -> usize {
+                8
+            }
+            fn start(&self) -> Result<usize, Inconclusive> {
+                Ok(0)
+            }
+            fn key(h: &usize) -> usize {
+                *h
+            }
+            fn apply(h: &mut usize, step: &usize) -> Result<StepOutcome, Inconclusive> {
+                *h = *step;
+                Ok(StepOutcome::no_op())
+            }
+            fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+                Ok(if *key == 0 { vec![7] } else { vec![] })
+            }
+            fn edge_kind(_step: &usize) -> EdgeKind {
+                EdgeKind::System
+            }
+            fn step_label(step: &usize) -> String {
+                format!("custom:{step}")
+            }
+        }
+        impl ReplayWorld for LabelWorld {
+            type Observable = &'static str;
+            fn observable(_h: &usize) -> &'static str {
+                "ok"
+            }
+            fn mutated_server(e: &StepOutcome) -> bool {
+                e.mutated_server
+            }
+            fn check_safety_invariant(h: &usize) -> Option<String> {
+                (*h == 7).then(|| "boom".to_owned())
+            }
+        }
+
+        let report = explore_replay_world(&LabelWorld);
+        assert!(matches!(
+            report.outcome,
+            EsrOutcome::Violations(ref vs)
+                if matches!(
+                    vs.as_slice(),
+                    [EsrViolation::InvariantViolation { trace, detail }]
+                        if trace == &vec!["custom:7".to_owned()] && detail == "boom"
+                )
+        ));
+    }
 }

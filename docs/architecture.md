@@ -323,7 +323,7 @@ ESR explorer**:
   invalid spec edits, and retargeting recover without leaking sandboxes,
   leaving targets fenced or circuit-broken after deletion/retarget, or losing
   pre-fence replica counts.
-- **ESR Properties Checked (`cupeler-esr` & `esr_model.rs`):**
+- **ESR Properties Checked (`cupeler` & `esr_model.rs`):**
   1. **Termination (no fairness assumption):** Every cycle of system steps lies
      inside a closed strongly connected component (Tarjan SCC) and contains a
      `SystemTimer` step.
@@ -409,7 +409,7 @@ paired with production manifests in `deploy/`:
   `gcr.io/distroless/cc-debian12:nonroot` targeting both `linux/amd64` and
   `linux/arm64` so bundled SQLite (`rusqlite`) and `ring` link cleanly.
 - **Manifest & Runtime-Driven E2E Verification
-  (`crates/cupeler/tests/live_e2e.rs`):** Guards byte-for-byte parity between
+  (`crates/cupeler-cli/tests/live_e2e.rs`):** Guards byte-for-byte parity between
   `deploy/crd.yaml` and `cupeler crd`, validates all `deploy/examples/*.yaml`
   via `cupeler validate`, enforces zero-wildcard RBAC invariants with a
   wildcard- and subresource-aware matcher plus `Deployment`/`Service` checks,
