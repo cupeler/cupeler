@@ -319,6 +319,37 @@ jobs:
               report.assert_converges();
               let _pki = ScratchPki::generate_for_localhost(1_700_000_000).expect("pki");
           }
+
+          #[test]
+          fn external_consumer_runs_trace_replay_and_progress() {
+              use cupeler::{TraceWorld, check_progress, explore_trace};
+
+              struct CounterWorld;
+              impl TraceWorld for CounterWorld {
+                  type Harness = u8;
+                  type Key = u8;
+                  type Step = &'static str;
+                  type Effect = &'static str;
+
+                  fn name(&self) -> &'static str { "smoke-counter" }
+                  fn max_states(&self) -> usize { 8 }
+                  fn start(&self) -> Result<u8, Inconclusive> { Ok(0) }
+                  fn key(h: &u8) -> u8 { *h }
+                  fn apply(h: &mut u8, _step: &&'static str) -> Result<&'static str, Inconclusive> {
+                      *h = (*h).saturating_add(1);
+                      Ok("inc")
+                  }
+                  fn enabled(&self, _prefix: &[&'static str], key: &u8) -> Result<Vec<&'static str>, Inconclusive> {
+                      Ok(if *key < 2 { vec!["step"] } else { vec![] })
+                  }
+                  fn edge_kind(_step: &&'static str) -> EdgeKind { EdgeKind::System }
+              }
+
+              let exp = explore_trace(&CounterWorld).expect("explore_trace");
+              assert_eq!(exp.keys, vec![0, 1, 2]);
+              assert_eq!(exp.edge_count(), 2);
+              check_progress(&exp.graph, |n| n == 2, |_| None, |_| false).expect("progress ok");
+          }
           EOF
           smoke_tree="$(cargo tree --manifest-path "$smoke/consumer/Cargo.toml" -e normal,features --offline)"
           if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$smoke_tree"; then

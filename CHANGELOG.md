@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: minor `0.x.0` releases may introduce breaking API changes).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** Renamed the `cupeler-esr` library crate to `cupeler` (the
+  unpublished binary package moved to `crates/cupeler-cli`, still building
+  `[[bin]] name = "cupeler"`).
+- **Breaking:** Split `ReplayWorld` into `pub trait ReplayWorld: TraceWorld`.
+  Existing `impl ReplayWorld` blocks move core replay items into
+  `impl TraceWorld`, and callers invoking `W::key`, `W::apply`, etc. on a
+  concrete type must import `TraceWorld`.
+- Key-visible prefix-replay verification now checks `W::key(&harness) == expected`
+  across step replay, terminal-node re-validation, and clean-start oracle
+  replay, failing closed with `Inconclusive("divergent replay ...")`.
+- `TraceWorld::worker_init` now runs on the calling thread at the start of
+  exploration as well as on workers, and parallel BFS stops claiming further
+  tasks in a level after a task panic while preserving lowest-index precedence.
+
+### Added
+
+- `cupeler::replay`: `TraceWorld`, `Transition`, `Exploration`, `ExploreError`
+  (with `overflow_step` and `first_unsafe_step`), `EqualFuturesConfig`,
+  `EqualFuturesReport`, `EqualFuturesError`, `replay_trace`, `trace_successors`,
+  `explore_trace`, `explore_trace_with_threads`, `check_equal_futures`, and
+  `assert_equal_futures`.
+- `cupeler::progress`: `ProgressFailure`, `ProgressCounterexample`,
+  `ProgressError`, and `check_progress` for progress-after-inputs-stop verdicts.
+- `cupeler::graph`: `any_sleep_blocked`, `shortest_path_within`, and
+  `forbidden_edge_at_rest`, plus `PartialEq`/`Eq` on `CheckNode`/`CheckGraph`.
+
 ## [0.1.0]
 
 Initial release of `cupeler` and its four reusable verified-controller library crates

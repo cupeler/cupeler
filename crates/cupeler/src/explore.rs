@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::checker::{
-    EsrOutcome, EsrReport, EsrViolation, Inconclusive, InconclusiveReason, format_observable_pair,
+    EsrOutcome, EsrReport, EsrViolation, InconclusiveReason, format_observable_pair,
     sort_violations, verify_check_graph_core,
 };
 use crate::graph::{CheckGraph, EdgeKind, StepOutcome};
@@ -416,14 +416,12 @@ pub(crate) trait BfsObserver<W: TraceWorld> {
     fn on_overflow(&mut self, from_id: usize, step_label: String, obs: Self::Obs);
 }
 
-#[allow(dead_code)] // Fields are consumed by Phase 2's ExploreError::overflow_step.
 pub(crate) struct BfsTransition<W: TraceWorld> {
     pub(crate) step: W::Step,
     pub(crate) effect: W::Effect,
     pub(crate) to: W::Key,
 }
 
-#[allow(dead_code)] // `steps` is consumed by Phase 2's Exploration<W>.
 pub(crate) struct BfsComplete<W: TraceWorld> {
     pub(crate) graph: CheckGraph<W::Effect>,
     pub(crate) keys: Vec<W::Key>,
@@ -431,7 +429,6 @@ pub(crate) struct BfsComplete<W: TraceWorld> {
     pub(crate) steps: Vec<Vec<W::Step>>,
 }
 
-#[allow(dead_code)] // `keys`, `steps`, and `overflow_step` are consumed by Phase 2's ExploreError<W>.
 pub(crate) struct BfsStopped<W: TraceWorld> {
     pub(crate) reason: InconclusiveReason,
     pub(crate) graph: CheckGraph<W::Effect>,
@@ -478,17 +475,7 @@ pub(crate) fn replay_prefix<W: TraceWorld>(
     prefix: &[W::Step],
     expected: &W::Key,
 ) -> Result<W::Harness, InconclusiveReason> {
-    let mut harness = world.start().map_err(InconclusiveReason::ModelError)?;
-    for prev in prefix {
-        W::apply(&mut harness, prev).map_err(InconclusiveReason::ModelError)?;
-    }
-    let observed = W::key(&harness);
-    if observed != *expected {
-        return Err(InconclusiveReason::ModelError(Inconclusive(format!(
-            "divergent replay of {prefix:?}: expected {expected:?}, observed {observed:?}"
-        ))));
-    }
-    Ok(harness)
+    crate::replay::replay_trace(world, prefix, expected).map_err(InconclusiveReason::ModelError)
 }
 
 pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
@@ -505,6 +492,14 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
             steps: Vec::new(),
             overflow_step: None,
         });
+    }
+
+    // Run worker_init once on the calling thread so root start(), enabled(),
+    // and clean-start oracle replays observe the same thread-local setup
+    // regardless of `threads`.
+    let caller_init = world.worker_init();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(&caller_init)) {
+        resume_unwind(payload);
     }
 
     let init_harness = match world.start() {
@@ -627,8 +622,8 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
                 id
             };
 
-            steps[from_id].push(step.clone());
             graph.add_edge(from_id, to_id, step_label, W::edge_kind(&step), out.effect);
+            steps[from_id].push(step);
         }
 
         frontier = next_frontier;
@@ -663,51 +658,52 @@ where
     let mut outcomes: Vec<Option<TaskOutcome<BfsTaskSuccess<W, Obs>>>> =
         (0..task_count).map(|_| None).collect();
 
-    if worker_count == 1 {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(&init)) {
-            init_panics.push(Some(payload));
-        } else {
-            init_panics.push(None);
-            for (idx, task) in tasks.iter().enumerate() {
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    run_bfs_task(world, prefixes, keys, task, &observe)
-                })) {
-                    Ok(Ok(val)) => TaskOutcome::Ok(val),
-                    Ok(Err(reason)) => TaskOutcome::Err(reason),
-                    Err(payload) => TaskOutcome::Panic(payload),
-                };
-                outcomes[idx] = Some(outcome);
+    let next_task = AtomicUsize::new(0);
+    let next_ref = &next_task;
+    let init_ref = &init;
+    let observe_ref = &observe;
+
+    let worker = move || -> WorkerResult<W, Obs> {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(init_ref)) {
+            return (Some(payload), Vec::new());
+        }
+        let mut local = Vec::new();
+        loop {
+            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(task) = tasks.get(idx) else {
+                return (None, local);
+            };
+            let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                run_bfs_task(world, prefixes, keys, task, observe_ref)
+            })) {
+                Ok(Ok(val)) => TaskOutcome::Ok(val),
+                Ok(Err(reason)) => TaskOutcome::Err(reason),
+                Err(payload) => TaskOutcome::Panic(payload),
+            };
+            let panicked = matches!(outcome, TaskOutcome::Panic(_));
+            local.push((idx, outcome));
+            if panicked {
+                // Stop claiming further tasks on panic; lower indices were
+                // already claimed in increasing order so lowest-index panic
+                // precedence still holds.
+                next_ref.store(task_count, Ordering::Relaxed);
+                return (None, local);
             }
         }
-    } else {
-        let next_task = AtomicUsize::new(0);
-        let next_ref = &next_task;
-        let init_ref = &init;
-        let observe_ref = &observe;
+    };
 
-        let worker_results: Vec<WorkerResult<W, Obs>> = std::thread::scope(|scope| {
+    let worker_results: Vec<WorkerResult<W, Obs>> = if worker_count == 1 {
+        vec![worker()]
+    } else {
+        std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                handles.push(scope.spawn(move || {
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(init_ref)) {
-                        return (Some(payload), Vec::new());
-                    }
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(task) = tasks.get(idx) else {
-                            return (None, local);
-                        };
-                        let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                            run_bfs_task(world, prefixes, keys, task, observe_ref)
-                        })) {
-                            Ok(Ok(val)) => TaskOutcome::Ok(val),
-                            Ok(Err(reason)) => TaskOutcome::Err(reason),
-                            Err(payload) => TaskOutcome::Panic(payload),
-                        };
-                        local.push((idx, outcome));
-                    }
-                }));
+            for worker_idx in 0..worker_count {
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("cupeler-bfs-{worker_idx}"))
+                        .spawn_scoped(scope, worker)
+                        .expect("failed to spawn replay worker thread"),
+                );
             }
             handles
                 .into_iter()
@@ -716,13 +712,13 @@ where
                         .expect("replay worker thread panicked outside catch_unwind")
                 })
                 .collect()
-        });
+        })
+    };
 
-        for (init_err, local) in worker_results {
-            init_panics.push(init_err);
-            for (idx, outcome) in local {
-                outcomes[idx] = Some(outcome);
-            }
+    for (init_err, local) in worker_results {
+        init_panics.push(init_err);
+        for (idx, outcome) in local {
+            outcomes[idx] = Some(outcome);
         }
     }
 

@@ -443,7 +443,7 @@ where
             continue;
         }
 
-        let has_sleep_blocked = members.iter().any(|&m| graph.nodes[m].sleep_blocked);
+        let has_sleep_blocked = graph.any_sleep_blocked(members);
 
         if comps.is_cyclic(cid)
             && let Some((cycle_nodes, cycle_edges)) = find_non_timer_cycle(graph, members, &sp)
@@ -467,25 +467,16 @@ where
         ordered_members.sort_by_key(|&m| (sp.distance(m), m));
 
         // Quietness: disallow non-exempt mutating system edges inside a closed resting SCC.
-        let mut found_write_loop = false;
-        'quiet: for &m in &ordered_members {
-            for edge in &graph.nodes[m].edges {
-                if edge.kind.is_system()
-                    && comps.component_of(edge.to) == cid
-                    && is_disallowed_write(&edge.effect)
-                {
-                    violations.push(EsrViolation::WriteLoop {
-                        trace: owned_labels(graph, &sp.path_to(m)),
-                        write_edge: edge.label.clone(),
-                        from_node: m,
-                        to_node: edge.to,
-                    });
-                    found_write_loop = true;
-                    break 'quiet;
-                }
-            }
-        }
-        if found_write_loop {
+        if let Some((from_node, edge_idx)) =
+            graph.forbidden_edge_at_rest(&comps, cid, &sp, &is_disallowed_write)
+        {
+            let edge = graph.edge((from_node, edge_idx));
+            violations.push(EsrViolation::WriteLoop {
+                trace: owned_labels(graph, &sp.path_to(from_node)),
+                write_edge: edge.label.clone(),
+                from_node,
+                to_node: edge.to,
+            });
             continue;
         }
 
