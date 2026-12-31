@@ -350,6 +350,29 @@ jobs:
               assert_eq!(exp.edge_count(), 2);
               check_progress(&exp.graph, |n| n == 2, |_| None, |_| false).expect("progress ok");
           }
+
+          #[test]
+          fn external_consumer_runs_race_primitives() {
+              use cupeler::race::{Progress, Stepped, checkpoint, gate};
+
+              let (g, held) = gate("smoke-gate");
+              let worker = std::thread::spawn(move || {
+                  let guard = g.install();
+                  checkpoint("smoke-gate");
+                  guard.assert_hit();
+              });
+              held.wait();
+              held.release();
+              worker.join().expect("gate worker");
+
+              let mut stepped = Stepped::new(vec!["smoke-stop"], || {
+                  checkpoint("smoke-stop");
+                  7usize
+              });
+              assert_eq!(stepped.step(), Progress::At("smoke-stop"));
+              assert_eq!(stepped.step(), Progress::Done(7));
+              stepped.assert_all_stops();
+          }
           EOF
           smoke_tree="$(cargo tree --manifest-path "$smoke/consumer/Cargo.toml" -e normal,features --offline)"
           if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$smoke_tree"; then

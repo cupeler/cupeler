@@ -767,3 +767,307 @@ fn wrapper_types_do_not_require_world_debug_clone_or_eq() {
     let _report = check_equal_futures(&PlainWorld, EqualFuturesConfig::new(3, 10)).unwrap();
     let _err = check_equal_futures(&PlainWorld, EqualFuturesConfig::new(0, 10)).unwrap_err();
 }
+
+#[test]
+fn check_equal_futures_min_revisits_and_exact_transition_boundary() {
+    // Root 0 has two steps ("a", "b") that both lead to key 1.
+    // Key 1 has one step ("tick") looping back to key 1.
+    // At max_depth = 1:
+    // - prefix [] (key 0): 2 transitions ("a", "b") -> enqueues ["a"]->1, ["b"]->1.
+    // - prefix ["a"] (key 1): 1 transition ("tick") -> records key 1.
+    // - prefix ["b"] (key 1): 1 transition ("tick") -> revisit #1 of key 1.
+    // Total transitions = 4, total revisits = 1.
+    struct RevisitWorld;
+    impl TraceWorld for RevisitWorld {
+        type Harness = u8;
+        type Key = u8;
+        type Step = &'static str;
+        type Effect = u8;
+
+        fn name(&self) -> &'static str {
+            "revisit-boundary"
+        }
+        fn max_states(&self) -> usize {
+            8
+        }
+        fn start(&self) -> Result<u8, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &u8) -> u8 {
+            *h
+        }
+        fn apply(h: &mut u8, _step: &&'static str) -> Result<u8, Inconclusive> {
+            *h = 1;
+            Ok(1)
+        }
+        fn enabled(
+            &self,
+            _prefix: &[&'static str],
+            key: &u8,
+        ) -> Result<Vec<&'static str>, Inconclusive> {
+            Ok(if *key == 0 {
+                vec!["a", "b"]
+            } else {
+                vec!["tick"]
+            })
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::SystemTimer
+        }
+    }
+
+    // min_revisits > 1 fails when only 1 revisit occurs at depth 1.
+    let mut cfg_high = EqualFuturesConfig::new(1, 10);
+    cfg_high.min_revisits = 2;
+    assert_eq!(
+        check_equal_futures(&RevisitWorld, cfg_high).unwrap_err(),
+        EqualFuturesError::InsufficientRevisits {
+            revisits: 1,
+            min_revisits: 2,
+        }
+    );
+
+    // At depth 2, prefixes ["a","tick"] and ["b","tick"] also revisit key 1 (3 revisits total).
+    let mut cfg_exact_revisits = EqualFuturesConfig::new(2, 10);
+    cfg_exact_revisits.min_revisits = 3;
+    let rep = check_equal_futures(&RevisitWorld, cfg_exact_revisits).expect("exact min_revisits");
+    assert_eq!(rep.revisits, 3);
+    assert_eq!(rep.transitions_checked, 6);
+
+    // Exact max_transitions boundary: 4 succeeds, 3 fails.
+    let exact_ok =
+        check_equal_futures(&RevisitWorld, EqualFuturesConfig::new(1, 4)).expect("exact limit");
+    assert_eq!(exact_ok.transitions_checked, 4);
+    assert_eq!(
+        check_equal_futures(&RevisitWorld, EqualFuturesConfig::new(1, 3)).unwrap_err(),
+        EqualFuturesError::TransitionLimitExceeded { max_transitions: 3 }
+    );
+}
+
+#[test]
+fn check_equal_futures_invokes_worker_init() {
+    thread_local! {
+        static EQ_FLAG: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct InitCheckedWorld;
+    impl TraceWorld for InitCheckedWorld {
+        type Harness = bool;
+        type Key = bool;
+        type Step = &'static str;
+        type Effect = bool;
+
+        fn name(&self) -> &'static str {
+            "eq-worker-init"
+        }
+        fn max_states(&self) -> usize {
+            8
+        }
+        fn start(&self) -> Result<bool, Inconclusive> {
+            Ok(EQ_FLAG.get())
+        }
+        fn key(h: &bool) -> bool {
+            *h
+        }
+        fn apply(h: &mut bool, _step: &&'static str) -> Result<bool, Inconclusive> {
+            assert!(EQ_FLAG.get(), "worker_init must run before apply");
+            *h = true;
+            Ok(EQ_FLAG.get())
+        }
+        fn enabled(
+            &self,
+            _prefix: &[&'static str],
+            key: &bool,
+        ) -> Result<Vec<&'static str>, Inconclusive> {
+            assert!(*key, "worker_init must run before start()");
+            Ok(vec!["tick"])
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::SystemTimer
+        }
+        fn worker_init(&self) -> Box<dyn Fn() + Send + Sync + 'static> {
+            Box::new(|| EQ_FLAG.set(true))
+        }
+    }
+
+    EQ_FLAG.set(false);
+    let report =
+        check_equal_futures(&InitCheckedWorld, EqualFuturesConfig::new(1, 10)).expect("pass");
+    assert_eq!(report.revisits, 1);
+    assert!(EQ_FLAG.get());
+}
+
+#[test]
+fn first_unsafe_step_picks_closest_in_graph_edge() {
+    struct TwoUnsafeWorld;
+    impl TraceWorld for TwoUnsafeWorld {
+        type Harness = usize;
+        type Key = usize;
+        type Step = &'static str;
+        type Effect = &'static str;
+
+        fn name(&self) -> &'static str {
+            "two-unsafe"
+        }
+        fn max_states(&self) -> usize {
+            4
+        }
+        fn start(&self) -> Result<usize, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &usize) -> usize {
+            *h
+        }
+        fn apply(h: &mut usize, step: &&'static str) -> Result<&'static str, Inconclusive> {
+            match *step {
+                "a" => {
+                    *h = 1;
+                    Ok("ok")
+                }
+                "b" => {
+                    *h = 2;
+                    Ok("bad-near-b")
+                }
+                "a1" => {
+                    *h = 3;
+                    Ok("bad-far-a1")
+                }
+                _ => {
+                    *h = 4;
+                    Ok("ok-overflow")
+                }
+            }
+        }
+        fn enabled(
+            &self,
+            _prefix: &[&'static str],
+            key: &usize,
+        ) -> Result<Vec<&'static str>, Inconclusive> {
+            Ok(match *key {
+                0 => vec!["a", "b"],
+                1 => vec!["a1", "a2"],
+                _ => vec![],
+            })
+        }
+        fn edge_kind(_step: &&'static str) -> EdgeKind {
+            EdgeKind::System
+        }
+    }
+
+    // Graph has bad-near-b at (distance=1, from=0, idx=1) and bad-far-a1 at
+    // (distance=2, from=1, idx=0). Closest edge must win.
+    let err = explore_trace_with_threads(&TwoUnsafeWorld, 1).unwrap_err();
+    assert!(err.overflow_step.is_some());
+    assert_eq!(
+        err.first_unsafe_step(|&e| e.starts_with("bad-").then(|| e.to_owned())),
+        Some((vec!["b"], "bad-near-b".to_owned()))
+    );
+}
+
+#[test]
+fn task_zero_panic_stops_other_workers_from_claiming_slow_tasks() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct OnlyTaskZeroPanics;
+    impl TraceWorld for OnlyTaskZeroPanics {
+        type Harness = usize;
+        type Key = usize;
+        type Step = usize;
+        type Effect = ();
+
+        fn name(&self) -> &'static str {
+            "only-task-0-panics"
+        }
+        fn max_states(&self) -> usize {
+            200
+        }
+        fn start(&self) -> Result<usize, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &usize) -> usize {
+            *h
+        }
+        fn apply(h: &mut usize, step: &usize) -> Result<(), Inconclusive> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            if *step == 0 {
+                panic!("task-0-boom");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            *h = *step + 1;
+            Ok(())
+        }
+        fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+            Ok(if *key == 0 {
+                (0..100).collect()
+            } else {
+                vec![]
+            })
+        }
+        fn edge_kind(_step: &usize) -> EdgeKind {
+            EdgeKind::User
+        }
+    }
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = explore_trace_with_threads(&OnlyTaskZeroPanics, 4);
+    }));
+    assert_eq!(panic_message(res.unwrap_err()), "task-0-boom");
+    let calls = CALLS.load(Ordering::SeqCst);
+    assert!(
+        (1..=8).contains(&calls),
+        "expected workers to stop claiming after task 0 panicked, got {calls} calls"
+    );
+}
+
+#[test]
+fn check_equal_futures_rejects_wide_node_before_any_apply() {
+    static APPLY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct WideWorld;
+    impl TraceWorld for WideWorld {
+        type Harness = usize;
+        type Key = usize;
+        type Step = usize;
+        type Effect = ();
+
+        fn name(&self) -> &'static str {
+            "wide-world"
+        }
+        fn max_states(&self) -> usize {
+            2000
+        }
+        fn start(&self) -> Result<usize, Inconclusive> {
+            Ok(0)
+        }
+        fn key(h: &usize) -> usize {
+            *h
+        }
+        fn apply(_h: &mut usize, _step: &usize) -> Result<(), Inconclusive> {
+            APPLY_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
+            Ok(if *key == 0 {
+                (0..1000).collect()
+            } else {
+                vec![]
+            })
+        }
+        fn edge_kind(_step: &usize) -> EdgeKind {
+            EdgeKind::User
+        }
+    }
+
+    let err = check_equal_futures(&WideWorld, EqualFuturesConfig::new(2, 10)).unwrap_err();
+    assert_eq!(
+        err,
+        EqualFuturesError::TransitionLimitExceeded {
+            max_transitions: 10
+        }
+    );
+    assert_eq!(
+        APPLY_CALLS.load(Ordering::SeqCst),
+        0,
+        "wide node exceeding max_transitions must perform zero apply calls"
+    );
+}

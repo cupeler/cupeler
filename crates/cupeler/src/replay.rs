@@ -71,6 +71,17 @@ pub trait TraceWorld: Sync {
     /// on both single-thread (`threads == 1`) and multi-thread (`threads > 1`)
     /// worker paths so fault tests behave identically regardless of worker
     /// count.
+    ///
+    /// Requirements and lifecycle notes:
+    /// - The closure must be **idempotent**: it runs once on the calling thread
+    ///   before spawning workers and once per BFS level on each worker (and on
+    ///   the calling thread when `threads == 1`).
+    /// - Side effects on the calling thread **persist** after exploration
+    ///   returns, so implementations should capture and replay existing state
+    ///   rather than hardcoding constants that differ from the caller.
+    /// - Neither [`replay_trace`] nor [`trace_successors`] calls `worker_init`;
+    ///   callers replaying a counterexample on another thread must install
+    ///   any required thread-local state themselves.
     fn worker_init(&self) -> Box<dyn Fn() + Send + Sync + 'static> {
         Box::new(|| {})
     }
@@ -291,21 +302,9 @@ impl<W: TraceWorld> ExploreError<W> {
         let paths = self.partial.graph.shortest_paths();
 
         type UnsafeCandidate = ((usize, usize, usize), Option<usize>, String);
-        let mut best: Option<UnsafeCandidate> = None;
-        for (from, node) in self.partial.graph.nodes.iter().enumerate() {
-            if !paths.is_reachable(from) {
-                continue;
-            }
-            let dist = paths.distance(from);
-            for (idx, edge) in node.edges.iter().enumerate() {
-                if let Some(detail) = edge_violation(&edge.effect) {
-                    let rank = (dist, from, idx);
-                    if best.as_ref().is_none_or(|(b, _, _)| rank < *b) {
-                        best = Some((rank, Some(idx), detail));
-                    }
-                }
-            }
-        }
+        let mut best: Option<UnsafeCandidate> =
+            crate::progress::closest_edge_violation(&self.partial.graph, &paths, &edge_violation)
+                .map(|(from, idx, detail)| ((paths.distance(from), from, idx), Some(idx), detail));
 
         if let Some((from, ref tr)) = self.overflow_step
             && paths.is_reachable(from)
@@ -358,6 +357,48 @@ pub fn replay_trace<W: TraceWorld>(
     Ok(harness)
 }
 
+pub(crate) struct ReplayedStep<W: TraceWorld> {
+    pub(crate) harness: W::Harness,
+    pub(crate) effect: W::Effect,
+    pub(crate) to: W::Key,
+}
+
+/// Replays `prefix` and verifies `expected_key`, then applies `step` and
+/// returns the resulting harness, effect, and successor key.
+pub(crate) fn replay_step<W: TraceWorld>(
+    world: &W,
+    prefix: &[W::Step],
+    expected_key: &W::Key,
+    step: &W::Step,
+) -> Result<ReplayedStep<W>, Inconclusive> {
+    let mut harness = replay_trace(world, prefix, expected_key)?;
+    let effect = W::apply(&mut harness, step)?;
+    let to = W::key(&harness);
+    Ok(ReplayedStep {
+        harness,
+        effect,
+        to,
+    })
+}
+
+fn trace_enabled_successors<W: TraceWorld>(
+    world: &W,
+    prefix: &[W::Step],
+    key: &W::Key,
+    enabled: Vec<W::Step>,
+) -> Result<Vec<Transition<W>>, Inconclusive> {
+    let mut out = Vec::with_capacity(enabled.len());
+    for step in enabled {
+        let replayed = replay_step(world, prefix, key, &step)?;
+        out.push(Transition {
+            step,
+            effect: replayed.effect,
+            to: replayed.to,
+        });
+    }
+    Ok(out)
+}
+
 /// Replays every step enabled at `(prefix, key)` and returns the resulting
 /// transitions in deterministic `enabled` order.
 pub fn trace_successors<W: TraceWorld>(
@@ -366,14 +407,7 @@ pub fn trace_successors<W: TraceWorld>(
     key: &W::Key,
 ) -> Result<Vec<Transition<W>>, Inconclusive> {
     let enabled = world.enabled(prefix, key)?;
-    let mut out = Vec::with_capacity(enabled.len());
-    for step in enabled {
-        let mut harness = replay_trace(world, prefix, key)?;
-        let effect = W::apply(&mut harness, &step)?;
-        let to = W::key(&harness);
-        out.push(Transition { step, effect, to });
-    }
-    Ok(out)
+    trace_enabled_successors(world, prefix, key, enabled)
 }
 
 /// Explores `world` using `std::thread::available_parallelism()` worker threads.
@@ -421,21 +455,8 @@ pub fn explore_trace_with_threads<W: TraceWorld>(
         }),
         BfsOutcome::Stopped(stopped) => Err(ExploreError {
             reason: stopped.reason,
-            partial: Exploration {
-                graph: stopped.graph,
-                keys: stopped.keys,
-                steps: stopped.steps,
-            },
-            overflow_step: stopped.overflow_step.map(|(from, tr)| {
-                (
-                    from,
-                    Transition {
-                        step: tr.step,
-                        effect: tr.effect,
-                        to: tr.to,
-                    },
-                )
-            }),
+            partial: stopped.partial,
+            overflow_step: stopped.overflow_step,
         }),
     }
 }
@@ -676,14 +697,18 @@ pub fn check_equal_futures<W: TraceWorld>(
     let mut transitions_checked = 0usize;
 
     while let Some((prefix, key)) = queue.pop_front() {
-        let successors = trace_successors(world, &prefix, &key)
+        let enabled = world
+            .enabled(&prefix, &key)
             .map_err(|e| EqualFuturesError::Inconclusive(InconclusiveReason::ModelError(e)))?;
-        if successors.len() > config.max_transitions.saturating_sub(transitions_checked) {
+        if enabled.len() > config.max_transitions.saturating_sub(transitions_checked) {
             return Err(EqualFuturesError::TransitionLimitExceeded {
                 max_transitions: config.max_transitions,
             });
         }
-        transitions_checked += successors.len();
+        transitions_checked += enabled.len();
+
+        let successors = trace_enabled_successors(world, &prefix, &key, enabled)
+            .map_err(|e| EqualFuturesError::Inconclusive(InconclusiveReason::ModelError(e)))?;
 
         let observed: Vec<(W::Step, W::Effect, W::Key)> = successors
             .iter()
