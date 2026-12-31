@@ -19,7 +19,7 @@
   - `Held::{wait, wait_timeout, release}` (`Drop` unblocks paused worker immediately, including during unwinding)
   - `Progress<T>` (`At(&'static str)` | `Done(T)`)
   - `Stepped<T>` (`new`, `new_with_patience`, `step`, `remaining_stops`, `assert_all_stops`)
-- Bounded `Stepped::drop`: drops release channel so the worker proceeds, waits on a dedicated completion channel up to `patience` (never an unbounded `join()`), skips waiting if `step()` already timed out, joins cleanly and forwards any draining worker panic payload via `std::panic::resume_unwind` when `!std::thread::panicking()`, or detaches and panics on timeout only when `!std::thread::panicking()`.
+- Bounded `Stepped::drop` and `Stepped::step`: a dedicated reaper thread owns the worker's `JoinHandle` and sends `std::thread::Result<T>` over a result channel only after true OS-thread termination (including thread-local destructors). Neither `step()` nor `Drop` ever calls `JoinHandle::join` directly. `Drop` drops the release channel, waits on the result channel up to `patience`, skips waiting if `step()` already timed out, forwards any draining worker panic payload via `std::panic::resume_unwind` when `!std::thread::panicking()`, or detaches the reaper and panics on timeout/unexpected reaper disconnect only when `!std::thread::panicking()` (PR #27 Astra finding `PRRT_kwDOWTgljc7K5zxW`).
 - Doctests: `compile_fail,E0277` doctest on `GateGuard` proving it cannot be held across `.await` in a `Send` future, paired with a compiling positive-control doctest on `Gate` using the exact same setup.
 
 ### 2. Phase 2 Review Follow-Ups Closed (PR #26, Claude)
@@ -45,7 +45,7 @@
 
 ### 3. Tests Added for `cupeler::race` (§6)
 
-14 unit tests in `crates/cupeler/src/race.rs` covering: one-shot `gate` blocking/release, dropping the second of two same-name gates (`Rc::ptr_eq`), dropping a hit first gate preserving the second, `GateGuard::was_hit`/`assert_hit` (pass and panic + TLS cleanup), dropping an unreleased `Held`, `wait_timeout` on missed checkpoint, `Stepped` multi-stop sequencing and `remaining_stops`/`assert_all_stops` (pass and panic), `step()` panicking after `Done`, early `Stepped::drop` draining (including before first `step()`), worker panic forwarding through `step()`, draining panic forwarding on `Drop` and suppression during unwind, `step()` timeout via `new_with_patience`, bounded `Stepped::drop` timeout with two lock-coupled workers (plus no double-panic during unwind), and calling-thread-only `checkpoint` scoping.
+16 unit tests in `crates/cupeler/src/race.rs` covering: one-shot `gate` blocking/release, dropping the second of two same-name gates (`Rc::ptr_eq`), dropping a hit first gate preserving the second, `GateGuard::was_hit`/`assert_hit` (pass and panic + TLS cleanup), dropping an unreleased `Held`, `wait_timeout` on missed checkpoint, `Stepped` multi-stop sequencing and `remaining_stops`/`assert_all_stops` (pass and panic), `step()` panicking after `Done`, early `Stepped::drop` draining (including before first `step()`), worker panic forwarding through `step()`, draining panic forwarding on `Drop` and suppression during unwind, `step()` timeout via `new_with_patience`, bounded `Stepped::drop` timeout with two lock-coupled workers (plus no double-panic during unwind), calling-thread-only `checkpoint` scoping, and slow TLS destructor timeouts for both `Stepped::drop` and `Stepped::step` (reaper channel).
 
 ### 4. CI Smoke Build (`.github/workflows/ci.yml`)
 
@@ -55,11 +55,11 @@
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: PASS
-- `cargo test --workspace --all-targets --all-features --locked`: PASS (**474 passed, 0 failed, 1 ignored**; `cupeler` lib: 52 passed, `esr_mutations`: 47 passed, `replay_progress`: 14 passed)
+- `cargo test --workspace --all-targets --all-features --locked`: PASS (**476 passed, 0 failed, 1 ignored**; `cupeler` lib: 54 passed, `esr_mutations`: 47 passed, `replay_progress`: 14 passed)
 - `cargo test --workspace --doc --all-features --locked`: PASS (**2 passed, 0 failed, 1 ignored**; both `race::Gate` positive control and `race::GateGuard` `compile_fail,E0277` passed)
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked`: PASS (zero warnings, zero `output filename collision`)
 - `cargo tree -p cupeler -e normal --locked`: PASS (`cupeler v0.1.0` only — zero external dependencies)
 - `sh scripts/ci/extract-changelog.sh 0.1.0 CHANGELOG.md >/dev/null`: PASS
-- `cargo coverage --locked`: PASS (**91.99%** lines, `35,375 / 38,456`; `race.rs`: 97.91% lines / 100.00% functions, `progress.rs`: 87.82% lines, `explore.rs`: 87.94% lines / 100.00% functions, `replay.rs`: 69.34% lines, `graph.rs`: 97.93% lines)
-- `cargo llvm-cov clean --workspace && cargo coverage-verified --locked -- esr_model:: reconciler::tests::`: PASS (**92.05%** lines, `2,871 / 3,119`, `98.22%` functions, 75 passed in 60.10s)
-- External consumer smoke build (offline, `.github/workflows/ci.yml` script): PASS (including `external_consumer_runs_race_primitives` and standalone `cupeler-k8s-model --all-features`, zero feature leaks)
+- `cargo coverage --locked`: PASS (**91.98%** lines, `35,426 / 38,516`; `race.rs`: 96.94% lines / 100.00% functions, `progress.rs`: 87.82% lines, `explore.rs`: 87.94% lines / 100.00% functions, `replay.rs`: 69.34% lines, `graph.rs`: 97.93% lines)
+- `cargo llvm-cov clean --workspace && cargo coverage-verified --locked -- esr_model:: reconciler::tests::`: PASS (**92.05%** lines, `2,871 / 3,119`, `98.22%` functions, 75 passed in 62.21s)
+- External consumer smoke build (offline, `.github/workflows/ci.yml` script): PASS (prior commit `9f5dd30`, unchanged packaging/public API; 3/3 consumer tests incl. `external_consumer_runs_race_primitives` and standalone `cupeler-k8s-model --all-features`, zero feature leaks)
