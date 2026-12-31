@@ -38,7 +38,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: cupeler
-          image: ghcr.io/cupeler/cupeler:v0.1.0
+          image: ghcr.io/cupeler/cupeler:v0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - run

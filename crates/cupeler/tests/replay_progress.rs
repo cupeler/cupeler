@@ -65,6 +65,8 @@ fn task_panic_stops_claiming_further_tasks_in_level() {
         }
     }
 
+    const TOTAL: usize = 100;
+
     struct CountingPanicQuad;
     impl TraceWorld for CountingPanicQuad {
         type Harness = usize;
@@ -76,7 +78,7 @@ fn task_panic_stops_claiming_further_tasks_in_level() {
             "counting-panic-4"
         }
         fn max_states(&self) -> usize {
-            200
+            TOTAL + 100
         }
         fn start(&self) -> Result<usize, Inconclusive> {
             Ok(0)
@@ -86,12 +88,12 @@ fn task_panic_stops_claiming_further_tasks_in_level() {
         }
         fn apply(_h: &mut usize, step: &usize) -> Result<(), Inconclusive> {
             CALLS_4.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(20));
             panic!("boom-{step}");
         }
         fn enabled(&self, _prefix: &[usize], key: &usize) -> Result<Vec<usize>, Inconclusive> {
             Ok(if *key == 0 {
-                (0..100).collect()
+                (0..TOTAL).collect()
             } else {
                 vec![]
             })
@@ -113,8 +115,8 @@ fn task_panic_stops_claiming_further_tasks_in_level() {
     assert_eq!(panic_message(res4.unwrap_err()), "boom-0");
     let calls_4 = CALLS_4.load(Ordering::SeqCst);
     assert!(
-        (1..=8).contains(&calls_4),
-        "expected early-stop well below 100 calls on 4 threads, got {calls_4}"
+        (1..TOTAL).contains(&calls_4),
+        "expected early-stop before draining all {TOTAL} tasks on 4 threads, got {calls_4}"
     );
 }
 

@@ -6,23 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: minor `0.x.0` releases may introduce breaking API changes).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-31
 
 ### Changed
 
 - **Breaking:** Renamed the `cupeler-esr` library crate to `cupeler` (the
   unpublished binary package moved to `crates/cupeler-cli`, still building
-  `[[bin]] name = "cupeler"`).
+  `[[bin]] name = "cupeler"` with `doc = false`). A terminal un-yanked
+  `cupeler-esr 0.2.0` deprecation-pointer crate (re-exporting `cupeler`) is
+  published separately from `packaging/cupeler-esr-deprecated/`; `cupeler-esr
+  0.1.0` remains un-yanked so published `0.1.0` companion crates continue to
+  resolve cleanly.
 - **Breaking:** Split `ReplayWorld` into `pub trait ReplayWorld: TraceWorld`.
   Existing `impl ReplayWorld` blocks move core replay items into
-  `impl TraceWorld`, and callers invoking `W::key`, `W::apply`, etc. on a
-  concrete type must import `TraceWorld`.
-- Key-visible prefix-replay verification now checks `W::key(&harness) == expected`
-  across step replay, terminal-node re-validation, and clean-start oracle
-  replay, failing closed with `Inconclusive("divergent replay ...")`.
+  `impl TraceWorld`; callers invoking `W::key(..)`, `W::apply(..)`,
+  `world.start()`, or `world.enabled()` on a concrete type `W` must also import
+  `TraceWorld` to avoid `E0599` (generic `W: ReplayWorld` bounds still compile).
+- **Breaking (stricter soundness):** Key-visible prefix-replay verification now
+  checks `W::key(&harness) == expected` across step replay, terminal-node
+  re-validation, and clean-start oracle replay, failing closed with
+  `Inconclusive("divergent replay ...")`. This may turn some `0.1.0`
+  `Converged` results with hidden nondeterminism into `Inconclusive`.
 - `TraceWorld::worker_init` now runs on the calling thread at the start of
   exploration as well as on workers, and parallel BFS stops claiming further
   tasks in a level after a task panic while preserving lowest-index precedence.
+- Updated `cupeler` crate metadata (`description`, `keywords`) and bumped all
+  workspace packages, companion crates, and `deploy/deployment.yaml`
+  (`ghcr.io/cupeler/cupeler:v0.2.0`) to `0.2.0`.
 
 ### Added
 
@@ -32,17 +42,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `explore_trace`, `explore_trace_with_threads`, `check_equal_futures`, and
   `assert_equal_futures`.
 - `cupeler::progress`: `ProgressFailure`, `ProgressCounterexample`,
-  `ProgressError`, and `check_progress` for progress-after-inputs-stop verdicts.
+  `ProgressError`, and `check_progress` returning flat `Result<(), ProgressError>`
+  for progress-after-inputs-stop verdicts.
 - `cupeler::graph`: `any_sleep_blocked`, `shortest_path_within`, and
   `forbidden_edge_at_rest`, plus `PartialEq`/`Eq` on `CheckNode`/`CheckGraph`.
 - `cupeler::race`: `DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`,
   `GateGuard` (thread-bound `!Send + !Sync` RAII guard via `Rc<()>`), `Held`,
-  `Progress`, and `Stepped` (with bounded `Drop` wait and stop tracking).
+  `Progress`, and `Stepped` (dedicated reaper thread with per-variant
+  `ReaperCmd::{Return, Discard}`, off-thread `T::drop` disposal, bounded `Drop`
+  wait, immediate return on post-timeout `Drop`, explicit panic on post-timeout
+  `step()`, and TLS-teardown-safe `try_with` in `checkpoint` and
+  `GateGuard::drop`).
+- Standalone `packaging/cupeler-esr-deprecated/` deprecation-pointer crate for
+  the terminal un-yanked `cupeler-esr 0.2.0` upload.
 
 ### Fixed
 
 - `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
   its self-loop fast path, returning `None` when `entry` is excluded.
+- `cupeler::race`: calling `checkpoint` or dropping a TLS-held `GateGuard`
+  during TLS destruction no longer panics/aborts; `Stepped::step()` drops the
+  reaper command sender before panicking on `Disconnected` timeout so `T::drop`
+  runs on the reaper thread; calling `Stepped::step()` after a caught timeout
+  panics explicitly instead of silently losing the pause.
+- `crates/cupeler/tests/replay_progress.rs`: replaced the time-sensitive
+  early-stop assertion in `task_panic_stops_claiming_further_tasks_in_level`
+  with a non-flaky bound under `RUST_BACKTRACE=1`.
 
 ## [0.1.0]
 

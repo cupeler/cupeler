@@ -127,6 +127,14 @@ impl Gate {
     ///
     /// Installing multiple gates with the same checkpoint name pauses on
     /// successive passes in FIFO order.
+    ///
+    /// # Pitfall: do not discard the returned guard
+    ///
+    /// Avoid `let _ = gate.install();` or `.for_each(|gate| { gate.install(); })` —
+    /// both immediately drop the returned [`GateGuard`] and deregister the gate
+    /// before any [`checkpoint`] can hit it. Bind the guard for the full scope
+    /// instead (`let _guard = gate.install();`), or collect multiple guards
+    /// (`let _guards: Vec<_> = gates.into_iter().map(Gate::install).collect();`).
     #[must_use]
     pub fn install(self) -> GateGuard {
         let at = self.at;
@@ -163,8 +171,12 @@ impl GateGuard {
 impl Drop for GateGuard {
     fn drop(&mut self) {
         if !self.hit.get() {
-            GATES.with_borrow_mut(|gates| {
-                gates.retain(|reg| !Rc::ptr_eq(&reg.token, &self.token));
+            // Treat TLS destruction (AccessError) as nothing installed so
+            // dropping a TLS-held GateGuard never aborts on thread exit.
+            let _ = GATES.try_with(|gates| {
+                gates
+                    .borrow_mut()
+                    .retain(|reg| !Rc::ptr_eq(&reg.token, &self.token));
             });
         }
     }
@@ -212,15 +224,12 @@ pub enum Progress<T> {
 
 type PanicPayload = Box<dyn Any + Send>;
 
-enum ReaperCmd {
-    Return,
-    Discard { suppress_panic: bool },
-}
-
-struct ReaperHandle<T> {
-    cmd: Sender<ReaperCmd>,
-    result: Receiver<std::thread::Result<T>>,
-    discard_done: Receiver<Option<PanicPayload>>,
+enum ReaperCmd<T> {
+    Return(Sender<std::thread::Result<T>>),
+    Discard {
+        suppress_panic: bool,
+        done: Sender<Option<PanicPayload>>,
+    },
 }
 
 /// A worker thread driven deterministically from one checkpoint to the next.
@@ -229,12 +238,14 @@ struct ReaperHandle<T> {
 /// OS-thread termination (including thread-local destructors). Neither
 /// [`Stepped::step`] nor `Drop` ever calls `JoinHandle::join` directly, and
 /// `Drop` instructs the reaper to dispose of any unclaimed return value `T`
-/// off-thread before sending a payload-free completion/panic outcome so a
-/// blocking or panicking `T::drop` cannot bypass `patience` or
-/// `std::thread::panicking()` suppression.
+/// off-thread before sending a completion/panic outcome so a blocking or
+/// panicking `T::drop` cannot bypass `patience` or `std::thread::panicking()`
+/// suppression.
 ///
 /// Dropping a `Stepped` worker releases it and waits up to its configured
-/// `patience` on the reaper's disposal channel. If the worker and `T::drop`
+/// `patience` on the reaper's disposal channel. If a previous [`Stepped::step`]
+/// already timed out, `Drop` releases the worker (if still paused) and returns
+/// immediately without waiting again. Otherwise, if the worker and `T::drop`
 /// finish in time, any panic payload is forwarded via
 /// [`std::panic::resume_unwind`] when `!std::thread::panicking()`; if it times
 /// out, the reaper is detached and `Drop` panics only when
@@ -244,7 +255,7 @@ pub struct Stepped<T> {
     patience: Duration,
     reached: Receiver<&'static str>,
     release: Option<Sender<()>>,
-    reaper: Option<ReaperHandle<T>>,
+    reaper: Option<Sender<ReaperCmd<T>>>,
     step_timed_out: bool,
 }
 
@@ -264,9 +275,7 @@ impl<T: Send + 'static> Stepped<T> {
     ) -> Self {
         let (reached_tx, reached_rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
-        let (cmd_tx, cmd_rx) = channel::<ReaperCmd>();
-        let (result_tx, result_rx) = channel();
-        let (discard_done_tx, discard_done_rx) = channel::<Option<PanicPayload>>();
+        let (cmd_tx, cmd_rx) = channel::<ReaperCmd<T>>();
         let worker_stops = stops.clone();
         let worker = std::thread::spawn(move || {
             struct ClearStops;
@@ -296,19 +305,22 @@ impl<T: Send + 'static> Stepped<T> {
         std::thread::spawn(move || {
             let outcome = worker.join();
             match cmd_rx.recv() {
-                Ok(ReaperCmd::Return) => {
+                Ok(ReaperCmd::Return(result_tx)) => {
                     let _ = result_tx.send(outcome);
                 }
-                Ok(ReaperCmd::Discard { suppress_panic }) => {
+                Ok(ReaperCmd::Discard {
+                    suppress_panic,
+                    done,
+                }) => {
                     let err_payload = match outcome {
                         Ok(val) => catch_unwind(AssertUnwindSafe(|| drop(val))).err(),
                         Err(payload) => Some(payload),
                     };
                     if suppress_panic {
                         drop(err_payload);
-                        let _ = discard_done_tx.send(None);
+                        let _ = done.send(None);
                     } else {
-                        let _ = discard_done_tx.send(err_payload);
+                        let _ = done.send(err_payload);
                     }
                 }
                 Err(_) => {
@@ -321,11 +333,7 @@ impl<T: Send + 'static> Stepped<T> {
             patience,
             reached: reached_rx,
             release: Some(release_tx),
-            reaper: Some(ReaperHandle {
-                cmd: cmd_tx,
-                result: result_rx,
-                discard_done: discard_done_rx,
-            }),
+            reaper: Some(cmd_tx),
             step_timed_out: false,
         }
     }
@@ -335,13 +343,21 @@ impl<T: Send + 'static> Stepped<T> {
     /// # Panics
     ///
     /// Panics with an explicit message if called after [`Progress::Done`], if
-    /// the worker blocks past `patience` (including during OS-thread/TLS
-    /// teardown), or forwards the worker's panic payload.
+    /// called after a previous `step()` timed out, if the worker blocks past
+    /// `patience` (including during OS-thread/TLS teardown), or forwards the
+    /// worker's panic payload.
     pub fn step(&mut self) -> Progress<T> {
+        if self.step_timed_out {
+            panic!(
+                "Stepped::step called after a previous step timed out \
+                 (remaining stops: {:?})",
+                self.remaining
+            );
+        }
         let Some(release) = self.release.as_ref() else {
             panic!("Stepped::step called after Progress::Done");
         };
-        // A worker that has panicked is reported via `reaper.result` on Disconnected.
+        // A worker that has panicked is reported via ReaperCmd::Return on Disconnected.
         let _ = release.send(());
         match self.reached.recv_timeout(self.patience) {
             Ok(name) => {
@@ -361,12 +377,15 @@ impl<T: Send + 'static> Stepped<T> {
             Err(RecvTimeoutError::Disconnected) => {
                 self.release = None;
                 let reaper = self.reaper.take().expect("Stepped worker reaped once");
-                let _ = reaper.cmd.send(ReaperCmd::Return);
-                match reaper.result.recv_timeout(self.patience) {
+                let (result_tx, result_rx) = channel();
+                let _ = reaper.send(ReaperCmd::Return(result_tx));
+                match result_rx.recv_timeout(self.patience) {
                     Ok(Ok(val)) => Progress::Done(val),
                     Ok(Err(payload)) => resume_unwind(payload),
                     Err(RecvTimeoutError::Timeout) => {
-                        self.step_timed_out = true;
+                        // Drop the command sender before panicking so the reaper
+                        // disposes of any T off-thread rather than unwinding here.
+                        drop(reaper);
                         panic!(
                             "Stepped worker did not finish exiting within {:?} \
                              (remaining stops: {:?}); detaching thread",
@@ -413,8 +432,12 @@ impl<T> Drop for Stepped<T> {
             return;
         }
         let suppress_panic = std::thread::panicking();
-        let _ = reaper.cmd.send(ReaperCmd::Discard { suppress_panic });
-        match reaper.discard_done.recv_timeout(self.patience) {
+        let (done_tx, done_rx) = channel();
+        let _ = reaper.send(ReaperCmd::Discard {
+            suppress_panic,
+            done: done_tx,
+        });
+        match done_rx.recv_timeout(self.patience) {
             Ok(None) => {}
             Ok(Some(payload)) => {
                 if !suppress_panic {
@@ -452,23 +475,32 @@ impl<T> Drop for Stepped<T> {
 /// thread-local registrations and never intercepts checkpoints on child threads
 /// spawned by the code under test.
 ///
+/// Calling `checkpoint` during thread-local destruction is a safe no-op.
+///
 /// # Precondition
 ///
 /// Callers must not hold any lock that another participating thread needs while
 /// paused at this checkpoint.
 pub fn checkpoint(name: &str) {
-    STOPS.with_borrow_mut(|slot| {
-        let Some(stops) = slot else { return };
+    // Treat TLS destruction (AccessError) as nothing installed so checkpoint
+    // calls from TLS destructors never abort during thread teardown.
+    let _ = STOPS.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(stops) = slot.as_mut() else { return };
         if let Some(pos) = stops.left.iter().position(|stop| *stop == name) {
             let stop = stops.left.remove(pos);
             let _ = stops.reached.send(stop);
             let _ = stops.released.recv();
         }
     });
-    let reg = GATES.with_borrow_mut(|gates| {
-        let pos = gates.iter().position(|reg| reg.gate.at == name)?;
-        Some(gates.remove(pos))
-    });
+    let reg = GATES
+        .try_with(|gates| {
+            let mut gates = gates.borrow_mut();
+            let pos = gates.iter().position(|reg| reg.gate.at == name)?;
+            Some(gates.remove(pos))
+        })
+        .ok()
+        .flatten();
     if let Some(reg) = reg {
         reg.hit.set(true);
         // Either channel closes only when the controller releases or unwinds.
@@ -973,5 +1005,81 @@ mod tests {
             panic!("caller-boom");
         }));
         assert!(panic_message(unwind_err.unwrap_err()).contains("caller-boom"));
+    }
+
+    #[test]
+    fn checkpoint_during_tls_teardown_is_noop() {
+        struct CallCheckpoint(&'static str);
+        impl Drop for CallCheckpoint {
+            fn drop(&mut self) {
+                checkpoint(self.0);
+            }
+        }
+        thread_local! {
+            static ON_EXIT: RefCell<Option<CallCheckpoint>> = const { RefCell::new(None) };
+        }
+
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            // Register ON_EXIT before touching STOPS/GATES so LIFO TLS teardown
+            // destroys STOPS and GATES before CallCheckpoint::drop runs.
+            ON_EXIT.with_borrow_mut(|slot| {
+                *slot = Some(CallCheckpoint("tls-teardown"));
+            });
+            checkpoint("init-tls");
+            let _ = done_tx.send(());
+        })
+        .join()
+        .expect("checkpoint during TLS teardown must not abort or panic");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker ran to completion");
+    }
+
+    #[test]
+    fn gate_guard_dropped_during_tls_teardown_does_not_abort() {
+        thread_local! {
+            static HELD_GUARD: RefCell<Option<GateGuard>> = const { RefCell::new(None) };
+        }
+
+        let (g, held) = gate("tls-guard-drop");
+        std::thread::spawn(move || {
+            // Register HELD_GUARD before GATES so LIFO TLS teardown destroys
+            // GATES before GateGuard::drop runs.
+            HELD_GUARD.with(|slot| assert!(slot.borrow().is_none()));
+            let guard = g.install();
+            HELD_GUARD.with_borrow_mut(|slot| *slot = Some(guard));
+        })
+        .join()
+        .expect("dropping a TLS-held GateGuard during TLS teardown must not abort or panic");
+        drop(held);
+    }
+
+    #[test]
+    fn stepped_step_after_timeout_panics_and_drop_returns_immediately() {
+        let (release_tx, release_rx) = channel::<()>();
+        let mut worker =
+            Stepped::new_with_patience(vec!["after"], Duration::from_millis(50), move || {
+                let _ = release_rx.recv();
+                checkpoint("after");
+            });
+
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            let _ = worker.step();
+        }));
+        assert!(panic_message(first.unwrap_err()).contains("blocked between checkpoints"));
+
+        let second = catch_unwind(AssertUnwindSafe(|| {
+            let _ = worker.step();
+        }));
+        assert!(
+            panic_message(second.unwrap_err()).contains("after a previous step timed out"),
+            "expected explicit post-timeout step panic"
+        );
+
+        // Worker is still blocked on release_rx; post-timeout Drop must return
+        // immediately without waiting another patience window or panicking.
+        drop(worker);
+        drop(release_tx);
     }
 }

@@ -7,8 +7,8 @@ repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
-description = "Zero-dependency std-only verification library: MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier and state-space explorer for finite state machines."
-keywords = ["verification", "model-checking", "esr", "reconciliation", "state-machine"]
+description = "Zero-dependency std-only verification library: bounded state-space, ESR, and trace-replay model checking, progress verdicts, and deterministic checkpoint thread-interleaving."
+keywords = ["verification", "model-checking", "esr", "trace-replay", "concurrency"]
 categories = ["development-tools::testing", "algorithms"]
 
 [lints]
