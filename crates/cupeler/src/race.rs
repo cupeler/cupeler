@@ -11,8 +11,9 @@
 //! Downstream consumers typically keep `cupeler` in `[dev-dependencies]` and
 //! guard production checkpoint calls with `#[cfg(all(test, not(coverage)))]`.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::panic::resume_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
@@ -209,24 +210,41 @@ pub enum Progress<T> {
     Done(T),
 }
 
+type PanicPayload = Box<dyn Any + Send>;
+
+enum ReaperCmd {
+    Return,
+    Discard { suppress_panic: bool },
+}
+
+struct ReaperHandle<T> {
+    cmd: Sender<ReaperCmd>,
+    result: Receiver<std::thread::Result<T>>,
+    discard_done: Receiver<Option<PanicPayload>>,
+}
+
 /// A worker thread driven deterministically from one checkpoint to the next.
 ///
-/// A dedicated reaper thread owns the worker's `JoinHandle` and sends its
-/// `std::thread::Result<T>` only after true OS-thread termination (including
-/// thread-local destructors). Neither [`Stepped::step`] nor `Drop` ever calls
-/// `JoinHandle::join` directly.
+/// A dedicated reaper thread owns the worker's `JoinHandle` and waits for true
+/// OS-thread termination (including thread-local destructors). Neither
+/// [`Stepped::step`] nor `Drop` ever calls `JoinHandle::join` directly, and
+/// `Drop` instructs the reaper to dispose of any unclaimed return value `T`
+/// off-thread before sending a payload-free completion/panic outcome so a
+/// blocking or panicking `T::drop` cannot bypass `patience` or
+/// `std::thread::panicking()` suppression.
 ///
 /// Dropping a `Stepped` worker releases it and waits up to its configured
-/// `patience` on that result channel. If the worker terminates in time, any
-/// worker panic payload is forwarded via [`std::panic::resume_unwind`] when
-/// `!std::thread::panicking()`; if it times out, the reaper is detached and
-/// `Drop` panics only when `!std::thread::panicking()`.
+/// `patience` on the reaper's disposal channel. If the worker and `T::drop`
+/// finish in time, any panic payload is forwarded via
+/// [`std::panic::resume_unwind`] when `!std::thread::panicking()`; if it times
+/// out, the reaper is detached and `Drop` panics only when
+/// `!std::thread::panicking()`.
 pub struct Stepped<T> {
     remaining: Vec<&'static str>,
     patience: Duration,
     reached: Receiver<&'static str>,
     release: Option<Sender<()>>,
-    result: Option<Receiver<std::thread::Result<T>>>,
+    reaper: Option<ReaperHandle<T>>,
     step_timed_out: bool,
 }
 
@@ -246,7 +264,9 @@ impl<T: Send + 'static> Stepped<T> {
     ) -> Self {
         let (reached_tx, reached_rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
+        let (cmd_tx, cmd_rx) = channel::<ReaperCmd>();
         let (result_tx, result_rx) = channel();
+        let (discard_done_tx, discard_done_rx) = channel::<Option<PanicPayload>>();
         let worker_stops = stops.clone();
         let worker = std::thread::spawn(move || {
             struct ClearStops;
@@ -270,17 +290,42 @@ impl<T: Send + 'static> Stepped<T> {
             }
             work()
         });
-        // Wait for true OS-thread termination (including TLS destructors) on a
-        // dedicated reaper so the controller never blocks in JoinHandle::join.
+        // Wait for true OS-thread termination (including TLS destructors) and
+        // dispose of unclaimed return values off-thread so the controller never
+        // blocks in JoinHandle::join or runs an arbitrary T::drop in Drop.
         std::thread::spawn(move || {
-            let _ = result_tx.send(worker.join());
+            let outcome = worker.join();
+            match cmd_rx.recv() {
+                Ok(ReaperCmd::Return) => {
+                    let _ = result_tx.send(outcome);
+                }
+                Ok(ReaperCmd::Discard { suppress_panic }) => {
+                    let err_payload = match outcome {
+                        Ok(val) => catch_unwind(AssertUnwindSafe(|| drop(val))).err(),
+                        Err(payload) => Some(payload),
+                    };
+                    if suppress_panic {
+                        drop(err_payload);
+                        let _ = discard_done_tx.send(None);
+                    } else {
+                        let _ = discard_done_tx.send(err_payload);
+                    }
+                }
+                Err(_) => {
+                    drop(outcome);
+                }
+            }
         });
         Self {
             remaining: stops,
             patience,
             reached: reached_rx,
             release: Some(release_tx),
-            result: Some(result_rx),
+            reaper: Some(ReaperHandle {
+                cmd: cmd_tx,
+                result: result_rx,
+                discard_done: discard_done_rx,
+            }),
             step_timed_out: false,
         }
     }
@@ -296,7 +341,7 @@ impl<T: Send + 'static> Stepped<T> {
         let Some(release) = self.release.as_ref() else {
             panic!("Stepped::step called after Progress::Done");
         };
-        // A worker that has panicked is reported via `result` on Disconnected.
+        // A worker that has panicked is reported via `reaper.result` on Disconnected.
         let _ = release.send(());
         match self.reached.recv_timeout(self.patience) {
             Ok(name) => {
@@ -315,8 +360,9 @@ impl<T: Send + 'static> Stepped<T> {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.release = None;
-                let result_rx = self.result.take().expect("Stepped worker reaped once");
-                match result_rx.recv_timeout(self.patience) {
+                let reaper = self.reaper.take().expect("Stepped worker reaped once");
+                let _ = reaper.cmd.send(ReaperCmd::Return);
+                match reaper.result.recv_timeout(self.patience) {
                     Ok(Ok(val)) => Progress::Done(val),
                     Ok(Err(payload)) => resume_unwind(payload),
                     Err(RecvTimeoutError::Timeout) => {
@@ -360,21 +406,23 @@ impl<T> Drop for Stepped<T> {
     fn drop(&mut self) {
         // Drop the release sender so any paused worker unblocks immediately.
         self.release = None;
-        let Some(result_rx) = self.result.take() else {
+        let Some(reaper) = self.reaper.take() else {
             return;
         };
         if self.step_timed_out {
             return;
         }
-        match result_rx.recv_timeout(self.patience) {
-            Ok(Ok(_)) => {}
-            Ok(Err(payload)) => {
-                if !std::thread::panicking() {
+        let suppress_panic = std::thread::panicking();
+        let _ = reaper.cmd.send(ReaperCmd::Discard { suppress_panic });
+        match reaper.discard_done.recv_timeout(self.patience) {
+            Ok(None) => {}
+            Ok(Some(payload)) => {
+                if !suppress_panic {
                     resume_unwind(payload);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if !std::thread::panicking() {
+                if !suppress_panic {
                     panic!(
                         "Stepped worker did not finish within {:?} on drop \
                          (remaining stops: {:?}); detaching thread",
@@ -383,7 +431,7 @@ impl<T> Drop for Stepped<T> {
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                if !std::thread::panicking() {
+                if !suppress_panic {
                     panic!(
                         "Stepped reaper exited before reporting worker outcome on drop \
                          (remaining stops: {:?})",
@@ -432,7 +480,6 @@ pub fn checkpoint(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -763,7 +810,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some((started_tx, release_rx)) = self.0.take() {
                     let _ = started_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 }
             }
         }
@@ -773,6 +820,7 @@ mod tests {
 
         let (tls_started_tx, tls_started_rx) = channel();
         let (tls_release_tx, tls_release_rx) = channel();
+        let (done_tx, done_rx) = channel();
         let mut worker =
             Stepped::new_with_patience(vec!["before_exit"], Duration::from_millis(50), move || {
                 SLOW_TLS.with_borrow_mut(|slot| {
@@ -782,15 +830,23 @@ mod tests {
             });
 
         assert_eq!(worker.step(), Progress::At("before_exit"));
-        let err = catch_unwind(AssertUnwindSafe(move || drop(worker)));
+        std::thread::spawn(move || {
+            let err = catch_unwind(AssertUnwindSafe(move || drop(worker)));
+            let _ = done_tx.send(err);
+        });
+
+        // Guarantee the worker actually entered its TLS destructor before we
+        // release it after Stepped::drop has timed out.
+        tls_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter TLS destructor");
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stepped::drop must time out instead of waiting for TLS destructor");
         let msg = panic_message(err.unwrap_err());
         assert!(
             msg.contains("did not finish within") && msg.contains("detaching thread"),
             "unexpected panic message: {msg}"
-        );
-        assert!(
-            tls_started_rx.try_recv().is_ok(),
-            "worker closure must have exited into its TLS destructor before timeout"
         );
         drop(tls_release_tx);
     }
@@ -802,7 +858,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some((started_tx, release_rx)) = self.0.take() {
                     let _ = started_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 }
             }
         }
@@ -812,6 +868,7 @@ mod tests {
 
         let (tls_started_tx, tls_started_rx) = channel();
         let (tls_release_tx, tls_release_rx) = channel();
+        let (done_tx, done_rx) = channel();
         let mut worker =
             Stepped::new_with_patience(vec!["before_exit"], Duration::from_millis(50), move || {
                 SLOW_TLS_STEP.with_borrow_mut(|slot| {
@@ -821,16 +878,100 @@ mod tests {
             });
 
         assert_eq!(worker.step(), Progress::At("before_exit"));
-        let err = catch_unwind(AssertUnwindSafe(|| worker.step()));
+        std::thread::spawn(move || {
+            let err = catch_unwind(AssertUnwindSafe(move || {
+                let _ = worker.step();
+            }));
+            let _ = done_tx.send(err);
+        });
+
+        tls_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter TLS destructor");
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stepped::step must time out instead of waiting for TLS destructor");
         let msg = panic_message(err.unwrap_err());
         assert!(
             msg.contains("did not finish exiting within") && msg.contains("detaching thread"),
             "unexpected panic message: {msg}"
         );
-        assert!(
-            tls_started_rx.try_recv().is_ok(),
-            "worker closure must have exited into its TLS destructor before timeout"
-        );
         drop(tls_release_tx);
+    }
+
+    #[test]
+    fn stepped_drop_times_out_on_slow_return_value_destructor() {
+        struct SlowDrop {
+            started: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let (drop_started_tx, drop_started_rx) = channel();
+        let (drop_release_tx, drop_release_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let mut worker =
+            Stepped::new_with_patience(vec!["before_exit"], Duration::from_millis(50), move || {
+                checkpoint("before_exit");
+                SlowDrop {
+                    started: drop_started_tx,
+                    release: drop_release_rx,
+                }
+            });
+
+        assert!(matches!(worker.step(), Progress::At("before_exit")));
+        std::thread::spawn(move || {
+            let err = catch_unwind(AssertUnwindSafe(move || drop(worker)));
+            let _ = done_tx.send(err);
+        });
+
+        // Guarantee T::drop started on the reaper before checking Drop's timeout.
+        drop_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("return value destructor must run on reaper");
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stepped::drop must time out instead of waiting for T::drop");
+        let msg = panic_message(err.unwrap_err());
+        assert!(
+            msg.contains("did not finish within") && msg.contains("detaching thread"),
+            "unexpected panic message: {msg}"
+        );
+        drop(drop_release_tx);
+    }
+
+    #[test]
+    fn stepped_drop_handles_panicking_return_value_destructor() {
+        struct PanicOnDrop(&'static str);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("{}", self.0);
+            }
+        }
+
+        let mut w1 = Stepped::new(vec!["p"], || {
+            checkpoint("p");
+            PanicOnDrop("return-drop-boom")
+        });
+        assert!(matches!(w1.step(), Progress::At("p")));
+        let err = catch_unwind(AssertUnwindSafe(|| drop(w1)));
+        assert!(panic_message(err.unwrap_err()).contains("return-drop-boom"));
+
+        // When the caller is already unwinding, a panicking T::drop on the
+        // reaper must not double-panic or overwrite the caller's panic.
+        let unwind_err = catch_unwind(AssertUnwindSafe(|| {
+            let mut w2 = Stepped::new(vec!["p"], || {
+                checkpoint("p");
+                PanicOnDrop("suppressed-return-drop-boom")
+            });
+            assert!(matches!(w2.step(), Progress::At("p")));
+            panic!("caller-boom");
+        }));
+        assert!(panic_message(unwind_err.unwrap_err()).contains("caller-boom"));
     }
 }
