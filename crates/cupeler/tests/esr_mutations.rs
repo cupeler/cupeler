@@ -2885,11 +2885,25 @@ mod cip0002_phase1_tests {
                 let limit = self.panic_first_n;
                 let tasks_run = Arc::clone(&self.tasks_run);
                 Box::new(move || {
-                    let n = calls.fetch_add(1, Ordering::SeqCst);
-                    if n < limit {
-                        panic!("init-panic");
+                    let name = std::thread::current().name().unwrap_or("").to_owned();
+                    let worker_idx = name
+                        .strip_prefix("cupeler-bfs-")
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if let Some(w) = worker_idx {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if w < limit {
+                            // Make worker 0 finish AFTER worker 1 so .last() fails deterministically.
+                            if w == 0 {
+                                std::thread::sleep(Duration::from_millis(30));
+                            }
+                            panic!("init-panic-{w}");
+                        }
+                        tasks_run.fetch_add(1, Ordering::SeqCst);
+                    } else if limit == 1 {
+                        // Single-threaded path runs on the calling thread.
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("init-panic-caller");
                     }
-                    tasks_run.fetch_add(1, Ordering::SeqCst);
                 })
             }
         }
@@ -2917,10 +2931,11 @@ mod cip0002_phase1_tests {
                 1,
             )
         }));
-        assert_eq!(panic_message(single_res.unwrap_err()), "init-panic");
+        assert_eq!(panic_message(single_res.unwrap_err()), "init-panic-caller");
         assert_eq!(single_tasks.load(Ordering::SeqCst), 0);
 
-        // Multi-threaded: init panic on first 2 workers beats task panic and Err on other workers.
+        // Multi-threaded: worker 0's init panic (even when finishing after worker 1)
+        // beats worker 1's init panic, task panic, and Err on other workers.
         let multi_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             explore_replay_world_with_threads(
                 &InitPanicWorld {
@@ -2931,7 +2946,7 @@ mod cip0002_phase1_tests {
                 4,
             )
         }));
-        assert_eq!(panic_message(multi_res.unwrap_err()), "init-panic");
+        assert_eq!(panic_message(multi_res.unwrap_err()), "init-panic-0");
     }
 
     #[test]

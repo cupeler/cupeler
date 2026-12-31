@@ -27,6 +27,7 @@ pub mod explore;
 pub mod graph;
 pub mod hash;
 pub mod model;
+pub mod progress;
 pub mod projection;
 pub mod replay;
 pub mod scheduler;
@@ -44,6 +45,11 @@ pub use graph::{
 };
 pub use hash::{DeterministicBuildHasher, DeterministicHasher};
 pub use model::{EsrModel, ReplayWorld};
+pub use progress::{ProgressCounterexample, ProgressError, ProgressFailure, check_progress};
 pub use projection::{DeadlineRelation, RankTable, SmallDiffBucket, TimestampRelation};
-pub use replay::TraceWorld;
+pub use replay::{
+    EqualFuturesConfig, EqualFuturesError, EqualFuturesReport, Exploration, ExploreError,
+    TraceWorld, Transition, assert_equal_futures, check_equal_futures, explore_trace,
+    explore_trace_with_threads, replay_trace, trace_successors,
+};
 pub use scheduler::{SchedulerBudgets, WorkqueueScheduler};

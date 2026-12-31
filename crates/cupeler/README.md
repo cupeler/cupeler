@@ -62,11 +62,15 @@ concrete violations already collected are preserved and returned instead).
   observables, safety/resting invariant pass/fail status,
   `prepare_clean_start().state_key()`, and per-step outcomes/successor keys to
   catch unsound `StateKey` projections.
-- **`ReplayWorld`**: For non-`Clone` harnesses explored via deterministic BFS
-  prefix replay (`explore_replay_world` or multi-threaded
-  `explore_replay_world_with_threads`). Results from each BFS layer are merged in
-  deterministic order regardless of thread count, with debug-mode checks on
-  merged-key observables and resting-invariant pass/fail status.
+- **`TraceWorld` / `ReplayWorld`**: For non-`Clone` harnesses explored via
+  deterministic BFS prefix replay. `TraceWorld` requires no `Observable` or
+  `mutated_server` hooks and produces a full `Exploration<W>` via
+  `explore_trace` / `explore_trace_with_threads` (pairing with
+  `progress::check_progress` for non-ESR progress verdicts and
+  `check_equal_futures` / `assert_equal_futures` for bounded key-abstraction
+  checks). `ReplayWorld: TraceWorld` adds ESR hooks for
+  `explore_replay_world` / `explore_replay_world_with_threads`. Results from
+  each BFS layer are merged in deterministic order regardless of thread count.
 
 ## Modules
 
@@ -75,8 +79,15 @@ concrete violations already collected are preserved and returned instead).
 - `checker`: `EsrOutcome`, `EsrReport`, `EsrViolation`, `Inconclusive`,
   `InconclusiveReason`, `PeriodicWriteRule`, `PeriodicWriteCheck`, and
   `verify_check_graph` / `verify_check_graph_with_hooks`.
-- `model`: `EsrModel` and `ReplayWorld`.
-- `explore`: `ExploreConfig` and the `explore_*` entry points.
+- `model`: `EsrModel` and `ReplayWorld` (subtrait of `TraceWorld`).
+- `replay`: `TraceWorld`, `Transition`, `Exploration`, `ExploreError`,
+  `EqualFuturesConfig`, `EqualFuturesReport`, `EqualFuturesError`,
+  `replay_trace`, `trace_successors`, `explore_trace`,
+  `explore_trace_with_threads`, `check_equal_futures`, and
+  `assert_equal_futures`.
+- `progress`: `ProgressFailure`, `ProgressCounterexample`, `ProgressError`, and
+  `check_progress` for progress-after-inputs-stop verdicts over `CheckGraph`.
+- `explore`: `ExploreConfig` and the ESR `explore_*` entry points.
 - `projection`: `RankTable`, `SmallDiffBucket`, `DeadlineRelation`, and
   `TimestampRelation` helpers for sound, finite `StateKey` projections.
 - `scheduler`: `WorkqueueScheduler` and `SchedulerBudgets` enforcing idle-only
