@@ -298,10 +298,13 @@ pub trait TraceWorld: Sync {
     ///
     /// The returned closure is `'static` (it must capture owned values rather
     /// than borrowing `self`). It is captured on the calling thread *before*
-    /// spawning workers and invoked consistently on **both** single-thread
-    /// (`threads == 1`) and multi-thread (`threads > 1`) paths so fault tests
-    /// behave identically regardless of worker count. Called once per BFS level
-    /// (negligible cost relative to prefix replay).
+    /// spawning workers and invoked consistently on the calling thread (for
+    /// root `start()`, `enabled()`, and clean-start oracle replays) as well as
+    /// on both single-thread (`threads == 1`) and multi-thread (`threads > 1`)
+    /// paths so fault tests behave identically regardless of worker count.
+    /// Called once on the caller before spawning plus once per BFS level (must
+    /// be idempotent; side effects on the calling thread persist after return;
+    /// `replay_trace` and `trace_successors` do not invoke it).
     fn worker_init(&self) -> Box<dyn Fn() + Send + Sync + 'static> {
         Box::new(|| {})
     }

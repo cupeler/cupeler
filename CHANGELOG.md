@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ProgressError`, and `check_progress` for progress-after-inputs-stop verdicts.
 - `cupeler::graph`: `any_sleep_blocked`, `shortest_path_within`, and
   `forbidden_edge_at_rest`, plus `PartialEq`/`Eq` on `CheckNode`/`CheckGraph`.
+- `cupeler::race`: `DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`,
+  `GateGuard` (thread-bound `!Send + !Sync` RAII guard via `Rc<()>`), `Held`,
+  `Progress`, and `Stepped` (with bounded `Drop` wait and stop tracking).
+
+### Fixed
+
+- `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
+  its self-loop fast path, returning `None` when `entry` is excluded.
 
 ## [0.1.0]
 

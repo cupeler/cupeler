@@ -27,7 +27,7 @@ use crate::checker::{
 use crate::graph::{CheckGraph, EdgeKind, StepOutcome};
 use crate::hash::DeterministicBuildHasher;
 use crate::model::{EsrModel, ReplayWorld};
-use crate::replay::TraceWorld;
+use crate::replay::{Exploration, TraceWorld, Transition};
 
 /// Configuration controlling bounded ESR exploration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,9 +375,11 @@ pub fn explore_replay_world<W: ReplayWorld>(world: &W) -> EsrReport {
 pub fn explore_replay_world_with_threads<W: ReplayWorld>(world: &W, threads: usize) -> EsrReport {
     let mut observer = ReplayObserver::<W>::new();
     match explore_bfs(world, threads, &mut observer) {
-        BfsOutcome::Stopped(stopped) => {
-            finalize_early_inconclusive(&stopped.graph, stopped.reason, observer.safety_violations)
-        }
+        BfsOutcome::Stopped(stopped) => finalize_early_inconclusive(
+            &stopped.partial.graph,
+            stopped.reason,
+            observer.safety_violations,
+        ),
         BfsOutcome::Complete(done) => {
             let report = verify_check_graph_core(
                 &done.graph,
@@ -416,12 +418,6 @@ pub(crate) trait BfsObserver<W: TraceWorld> {
     fn on_overflow(&mut self, from_id: usize, step_label: String, obs: Self::Obs);
 }
 
-pub(crate) struct BfsTransition<W: TraceWorld> {
-    pub(crate) step: W::Step,
-    pub(crate) effect: W::Effect,
-    pub(crate) to: W::Key,
-}
-
 pub(crate) struct BfsComplete<W: TraceWorld> {
     pub(crate) graph: CheckGraph<W::Effect>,
     pub(crate) keys: Vec<W::Key>,
@@ -431,10 +427,8 @@ pub(crate) struct BfsComplete<W: TraceWorld> {
 
 pub(crate) struct BfsStopped<W: TraceWorld> {
     pub(crate) reason: InconclusiveReason,
-    pub(crate) graph: CheckGraph<W::Effect>,
-    pub(crate) keys: Vec<W::Key>,
-    pub(crate) steps: Vec<Vec<W::Step>>,
-    pub(crate) overflow_step: Option<(usize, BfsTransition<W>)>,
+    pub(crate) partial: Exploration<W>,
+    pub(crate) overflow_step: Option<(usize, Transition<W>)>,
 }
 
 pub(crate) enum BfsOutcome<W: TraceWorld> {
@@ -487,9 +481,11 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
     if max_states == 0 {
         return BfsOutcome::Stopped(BfsStopped {
             reason: InconclusiveReason::MaxStatesExceeded { max_states: 0 },
-            graph: CheckGraph::new(0),
-            keys: Vec::new(),
-            steps: Vec::new(),
+            partial: Exploration {
+                graph: CheckGraph::new(0),
+                keys: Vec::new(),
+                steps: Vec::new(),
+            },
             overflow_step: None,
         });
     }
@@ -498,18 +494,18 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
     // and clean-start oracle replays observe the same thread-local setup
     // regardless of `threads`.
     let caller_init = world.worker_init();
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(&caller_init)) {
-        resume_unwind(payload);
-    }
+    caller_init();
 
     let init_harness = match world.start() {
         Ok(h) => h,
         Err(err) => {
             return BfsOutcome::Stopped(BfsStopped {
                 reason: InconclusiveReason::ModelError(err),
-                graph: CheckGraph::new(0),
-                keys: Vec::new(),
-                steps: Vec::new(),
+                partial: Exploration {
+                    graph: CheckGraph::new(0),
+                    keys: Vec::new(),
+                    steps: Vec::new(),
+                },
                 overflow_step: None,
             });
         }
@@ -541,9 +537,7 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
                 Err(err) => {
                     return BfsOutcome::Stopped(BfsStopped {
                         reason: InconclusiveReason::ModelError(err),
-                        graph,
-                        keys,
-                        steps,
+                        partial: Exploration { graph, keys, steps },
                         overflow_step: None,
                     });
                 }
@@ -572,9 +566,7 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
                 Err(reason) => {
                     return BfsOutcome::Stopped(BfsStopped {
                         reason,
-                        graph,
-                        keys,
-                        steps,
+                        partial: Exploration { graph, keys, steps },
                         overflow_step: None,
                     });
                 }
@@ -597,12 +589,10 @@ pub(crate) fn explore_bfs<W: TraceWorld, O: BfsObserver<W>>(
                     observer.on_overflow(from_id, step_label, out.obs);
                     return BfsOutcome::Stopped(BfsStopped {
                         reason: InconclusiveReason::MaxStatesExceeded { max_states },
-                        graph,
-                        keys,
-                        steps,
+                        partial: Exploration { graph, keys, steps },
                         overflow_step: Some((
                             from_id,
-                            BfsTransition {
+                            Transition {
                                 step,
                                 effect: out.effect,
                                 to: out.key,
@@ -757,12 +747,13 @@ where
             Ok(BfsTaskSuccess::Validated)
         }
         BfsTask::Step { from_id, step } => {
-            let mut harness = replay_prefix(world, &prefixes[*from_id], &keys[*from_id])?;
-            let effect = W::apply(&mut harness, step).map_err(InconclusiveReason::ModelError)?;
+            let replayed =
+                crate::replay::replay_step(world, &prefixes[*from_id], &keys[*from_id], step)
+                    .map_err(InconclusiveReason::ModelError)?;
             Ok(BfsTaskSuccess::Step(BfsStepResult {
-                effect,
-                key: W::key(&harness),
-                obs: observe(&harness),
+                effect: replayed.effect,
+                key: replayed.to,
+                obs: observe(&replayed.harness),
             }))
         }
     }

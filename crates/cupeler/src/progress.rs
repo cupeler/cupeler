@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::checker::Inconclusive;
-use crate::graph::{CheckEdge, CheckGraph, EdgeRef};
+use crate::graph::{CheckEdge, CheckGraph, EdgeRef, ShortestPaths};
 
 /// Kind of progress violation detected by [`check_progress`].
 #[non_exhaustive]
@@ -123,22 +123,7 @@ pub fn check_progress<E>(
         .collect();
 
     // 1. Eager UnsafeStep on any reachable edge (checked before sleep_blocked).
-    let edge_violation = &edge_violation;
-    let first_unsafe = reachable
-        .iter()
-        .copied()
-        .flat_map(|from| {
-            graph.nodes[from]
-                .edges
-                .iter()
-                .enumerate()
-                .filter_map(move |(idx, edge)| {
-                    edge_violation(&edge.effect).map(|detail| (from, idx, detail))
-                })
-        })
-        .min_by_key(|&(from, idx, _)| (paths.distance(from), from, idx));
-
-    if let Some((from, idx, detail)) = first_unsafe {
+    if let Some((from, idx, detail)) = closest_edge_violation(graph, &paths, edge_violation) {
         let mut path = paths.path_to(from);
         path.push((from, idx));
         return Err(ProgressError::Violation(ProgressCounterexample {
@@ -217,6 +202,31 @@ pub fn check_progress<E>(
     }
 
     Ok(())
+}
+
+/// Returns the reachable edge `(from, edge_index, detail)` satisfying
+/// `edge_violation`, breaking ties deterministically by
+/// `(paths.distance(from), from, edge_index)`.
+pub(crate) fn closest_edge_violation<E>(
+    graph: &CheckGraph<E>,
+    paths: &ShortestPaths,
+    edge_violation: impl Fn(&E) -> Option<String>,
+) -> Option<(usize, usize, String)> {
+    let edge_violation = &edge_violation;
+    graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(from, _)| paths.is_reachable(from))
+        .flat_map(|(from, node)| {
+            node.edges
+                .iter()
+                .enumerate()
+                .filter_map(move |(idx, edge)| {
+                    edge_violation(&edge.effect).map(|detail| (from, idx, detail))
+                })
+        })
+        .min_by_key(|&(from, idx, _)| (paths.distance(from), from, idx))
 }
 
 #[cfg(test)]
@@ -382,5 +392,94 @@ mod tests {
     fn progress_error_implements_std_error() {
         fn assert_error<T: Error + fmt::Display + fmt::Debug + Clone + PartialEq + Eq>() {}
         assert_error::<ProgressError>();
+    }
+
+    #[test]
+    fn precedence_prefers_bad_cycle_then_bad_terminal_then_resting_effect() {
+        // Node 0 reaches:
+        // - node 1 (distance 1): RestingEffect (good self-loop with forbidden effect)
+        // - node 2 (distance 1): BadTerminal (!good, no outgoing system edge)
+        // - node 3 (distance 2): BadCycle (!good self-loop)
+        let mut g = CheckGraph::new(4);
+        g.add_edge(0, 1, "to-rest", EdgeKind::User, false);
+        g.add_edge(1, 1, "rest-loop", EdgeKind::System, true);
+        let to_term = g.add_edge(0, 2, "to-term", EdgeKind::User, false);
+        g.add_edge(2, 3, "to-bad-cycle", EdgeKind::User, false);
+        let bad_cycle_edge = g.add_edge(3, 3, "bad-loop", EdgeKind::System, false);
+
+        let is_good = |n| n == 0 || n == 1;
+        let err = check_progress(&g, is_good, |_| None, |&forbid| forbid).unwrap_err();
+        assert_eq!(
+            err,
+            ProgressError::Violation(ProgressCounterexample {
+                failure: ProgressFailure::BadCycle,
+                path: vec![to_term, (2, 0)],
+                cycle: vec![bad_cycle_edge],
+            })
+        );
+
+        // Removing the BadCycle exposes BadTerminal ahead of the closer/tied RestingEffect.
+        let mut g2 = CheckGraph::new(3);
+        g2.add_edge(0, 1, "to-rest", EdgeKind::User, false);
+        g2.add_edge(1, 1, "rest-loop", EdgeKind::System, true);
+        let to_term2 = g2.add_edge(0, 2, "to-term", EdgeKind::User, false);
+
+        let err2 =
+            check_progress(&g2, |n| n == 0 || n == 1, |_| None, |&forbid| forbid).unwrap_err();
+        assert_eq!(
+            err2,
+            ProgressError::Violation(ProgressCounterexample {
+                failure: ProgressFailure::BadTerminal,
+                path: vec![to_term2],
+                cycle: Vec::new(),
+            })
+        );
+
+        // Marking the terminal good exposes RestingEffect.
+        let err3 = check_progress(&g2, |_| true, |_| None, |&forbid| forbid).unwrap_err();
+        assert_eq!(
+            err3,
+            ProgressError::Violation(ProgressCounterexample {
+                failure: ProgressFailure::RestingEffect,
+                path: vec![(0, 0)],
+                cycle: vec![(1, 0)],
+            })
+        );
+    }
+
+    #[test]
+    fn selects_closest_bad_terminal_and_resting_effect() {
+        // Two bad terminals: node 2 at distance 1 vs node 3 at distance 2.
+        let mut gt = CheckGraph::new(4);
+        gt.add_edge(0, 1, "to-good", EdgeKind::User, ());
+        let short_term = gt.add_edge(0, 2, "short-term", EdgeKind::User, ());
+        gt.add_edge(1, 3, "far-term", EdgeKind::User, ());
+        let err_t = check_progress(&gt, |n| n == 0 || n == 1, |_| None, |_| false).unwrap_err();
+        assert_eq!(
+            err_t,
+            ProgressError::Violation(ProgressCounterexample {
+                failure: ProgressFailure::BadTerminal,
+                path: vec![short_term],
+                cycle: Vec::new(),
+            })
+        );
+
+        // Two RestingEffect SCCs: node 3 at distance 1 vs node 2 at distance 2.
+        let mut gr = CheckGraph::new(4);
+        gr.add_edge(0, 1, "step-1", EdgeKind::User, false);
+        gr.add_edge(1, 2, "step-2", EdgeKind::User, false);
+        gr.add_edge(2, 2, "far-forbid", EdgeKind::System, true);
+        let to_near = gr.add_edge(0, 3, "near", EdgeKind::User, false);
+        let near_loop = gr.add_edge(3, 3, "near-forbid", EdgeKind::System, true);
+
+        let err_r = check_progress(&gr, |_| true, |_| None, |&forbid| forbid).unwrap_err();
+        assert_eq!(
+            err_r,
+            ProgressError::Violation(ProgressCounterexample {
+                failure: ProgressFailure::RestingEffect,
+                path: vec![to_near],
+                cycle: vec![near_loop],
+            })
+        );
     }
 }

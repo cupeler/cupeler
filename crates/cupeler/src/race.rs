@@ -1,0 +1,733 @@
+//! Deterministic OS-thread interleaving at named checkpoints.
+//!
+//! Unlike `loom` or `shuttle`, `cupeler::race` drives unmodified production
+//! code built on real `std::sync` primitives by pausing participating threads
+//! at explicit [`checkpoint`] calls.
+//!
+//! This module uses only `std`, inherits `#![forbid(unsafe_code)]`, and avoids
+//! 64-bit atomics by keying thread-local [`Gate`] registrations with an
+//! `Rc<()>` token (which also makes [`GateGuard`] `!Send + !Sync`).
+//!
+//! Downstream consumers typically keep `cupeler` in `[dev-dependencies]` and
+//! guard production checkpoint calls with `#[cfg(all(test, not(coverage)))]`.
+
+use std::cell::{Cell, RefCell};
+use std::panic::resume_unwind;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Default timeout waiting for a thread to reach or leave a checkpoint.
+pub const DEFAULT_PATIENCE: Duration = Duration::from_secs(10);
+
+struct RegisteredGate {
+    token: Rc<()>,
+    hit: Rc<Cell<bool>>,
+    gate: Gate,
+}
+
+struct Stops {
+    left: Vec<&'static str>,
+    reached: Sender<&'static str>,
+    released: Receiver<()>,
+}
+
+thread_local! {
+    static GATES: RefCell<Vec<RegisteredGate>> = const { RefCell::new(Vec::new()) };
+    static STOPS: RefCell<Option<Stops>> = const { RefCell::new(None) };
+}
+
+/// The worker's side of a one-shot checkpoint gate.
+///
+/// `Gate` is `Send` so it can be moved into a worker thread (or held across an
+/// `.await` point in a `Send` future) before calling [`Gate::install`].
+///
+/// ```
+/// use std::future::Future;
+/// use cupeler::race::{Gate, gate};
+///
+/// fn assert_send<F: Future + Send>(_: F) {}
+///
+/// let (g, _held) = gate("tick");
+/// assert_send(async move {
+///     let held_gate: Gate = g;
+///     std::future::ready(()).await;
+///     drop(held_gate);
+/// });
+/// ```
+pub struct Gate {
+    at: &'static str,
+    reached: Sender<()>,
+    released: Receiver<()>,
+}
+
+/// Thread-bound (`!Send + !Sync`) RAII guard returned by [`Gate::install`].
+///
+/// Dropping an unhit `GateGuard` removes only that exact registration from the
+/// calling thread's gate list (matched via `Rc::ptr_eq`), preventing leaked
+/// gates on reused worker threads. Because it holds an `Rc` token, holding a
+/// `GateGuard` across `.await` in a `Send` future fails to compile:
+///
+/// ```compile_fail,E0277
+/// use std::future::Future;
+/// use cupeler::race::{GateGuard, gate};
+///
+/// fn assert_send<F: Future + Send>(_: F) {}
+///
+/// let (g, _held) = gate("tick");
+/// assert_send(async move {
+///     let guard: GateGuard = g.install();
+///     std::future::ready(()).await;
+///     drop(guard);
+/// });
+/// ```
+pub struct GateGuard {
+    at: &'static str,
+    token: Rc<()>,
+    hit: Rc<Cell<bool>>,
+}
+
+/// The test controller's side of a one-shot checkpoint gate.
+///
+/// Dropping an unreleased `Held` immediately unblocks the paused worker,
+/// including while unwinding after an assertion failure.
+pub struct Held {
+    at: &'static str,
+    reached: Receiver<()>,
+    _release: Sender<()>,
+}
+
+/// Creates a one-shot gate at `at` and the controlling [`Held`] handle.
+///
+/// [`Gate`] is `Send` so it can be moved into a worker thread before
+/// installation.
+#[must_use]
+pub fn gate(at: &'static str) -> (Gate, Held) {
+    let (reached_tx, reached_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    (
+        Gate {
+            at,
+            reached: reached_tx,
+            released: release_rx,
+        },
+        Held {
+            at,
+            reached: reached_rx,
+            _release: release_tx,
+        },
+    )
+}
+
+impl Gate {
+    /// Installs this gate on the current thread and returns a thread-bound
+    /// (`!Send + !Sync`) RAII guard that removes the registration on drop if it
+    /// was never hit.
+    ///
+    /// Installing multiple gates with the same checkpoint name pauses on
+    /// successive passes in FIFO order.
+    #[must_use]
+    pub fn install(self) -> GateGuard {
+        let at = self.at;
+        let token = Rc::new(());
+        let hit = Rc::new(Cell::new(false));
+        let reg = RegisteredGate {
+            token: Rc::clone(&token),
+            hit: Rc::clone(&hit),
+            gate: self,
+        };
+        GATES.with_borrow_mut(|gates| gates.push(reg));
+        GateGuard { at, token, hit }
+    }
+}
+
+impl GateGuard {
+    /// Returns `true` if [`checkpoint`] consumed this gate on the current
+    /// thread.
+    #[must_use]
+    pub fn was_hit(&self) -> bool {
+        self.hit.get()
+    }
+
+    /// Panics if this gate was dropped without ever being hit.
+    pub fn assert_hit(self) {
+        assert!(
+            self.was_hit(),
+            "gate at checkpoint '{}' was dropped without ever being hit",
+            self.at
+        );
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        if !self.hit.get() {
+            GATES.with_borrow_mut(|gates| {
+                gates.retain(|reg| !Rc::ptr_eq(&reg.token, &self.token));
+            });
+        }
+    }
+}
+
+impl Held {
+    /// Waits up to [`DEFAULT_PATIENCE`] for the worker to pause at this gate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker drops the gate without hitting it or does not
+    /// reach the checkpoint before [`DEFAULT_PATIENCE`] elapses.
+    pub fn wait(&self) {
+        self.wait_timeout(DEFAULT_PATIENCE);
+    }
+
+    /// Waits up to `timeout` for the worker to pause at this gate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker drops the gate without hitting it or does not
+    /// reach the checkpoint before `timeout` elapses.
+    pub fn wait_timeout(&self, timeout: Duration) {
+        if let Err(err) = self.reached.recv_timeout(timeout) {
+            panic!(
+                "no worker stopped at checkpoint '{}' within {timeout:?}: {err}",
+                self.at
+            );
+        }
+    }
+
+    /// Releases the paused worker. Dropping an unreleased [`Held`] also
+    /// releases the worker immediately, including during unwinding.
+    pub fn release(self) {}
+}
+
+/// Where a single [`Stepped::step`] call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<T> {
+    /// The worker paused at the named checkpoint.
+    At(&'static str),
+    /// The worker finished and returned `T`.
+    Done(T),
+}
+
+/// A worker thread driven deterministically from one checkpoint to the next.
+///
+/// Dropping a `Stepped` worker releases it and waits up to its configured
+/// `patience` on a completion channel (**never** an unbounded `join()`). If it
+/// completes in time, any worker panic payload is forwarded via
+/// [`std::panic::resume_unwind`] when `!std::thread::panicking()`; if it times
+/// out, the thread is detached and `Drop` panics only when
+/// `!std::thread::panicking()`.
+pub struct Stepped<T> {
+    remaining: Vec<&'static str>,
+    patience: Duration,
+    reached: Receiver<&'static str>,
+    done: Receiver<()>,
+    release: Option<Sender<()>>,
+    thread: Option<JoinHandle<T>>,
+    step_timed_out: bool,
+}
+
+impl<T: Send + 'static> Stepped<T> {
+    /// Spawns a worker using [`DEFAULT_PATIENCE`]. Each entry of `stops`
+    /// pauses the worker once at the matching checkpoint.
+    pub fn new(stops: Vec<&'static str>, work: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self::new_with_patience(stops, DEFAULT_PATIENCE, work)
+    }
+
+    /// Spawns a worker with an explicit `patience` timeout for checkpoint
+    /// waits and bounded drop draining.
+    pub fn new_with_patience(
+        stops: Vec<&'static str>,
+        patience: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        let (reached_tx, reached_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel::<()>();
+        let worker_stops = stops.clone();
+        let thread = std::thread::spawn(move || {
+            struct FinishGuard(Option<Sender<()>>);
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    STOPS.with_borrow_mut(|slot| *slot = None);
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            let _finish = FinishGuard(Some(done_tx));
+            // Wait for the first step() before installing stops. If dropped
+            // before step(), release_rx disconnects and work() runs unimpeded.
+            if release_rx.recv().is_ok() {
+                STOPS.with_borrow_mut(|slot| {
+                    *slot = Some(Stops {
+                        left: worker_stops,
+                        reached: reached_tx,
+                        released: release_rx,
+                    });
+                });
+            }
+            work()
+        });
+        Self {
+            remaining: stops,
+            patience,
+            reached: reached_rx,
+            done: done_rx,
+            release: Some(release_tx),
+            thread: Some(thread),
+            step_timed_out: false,
+        }
+    }
+
+    /// Advances the worker to its next checkpoint or completion.
+    ///
+    /// # Panics
+    ///
+    /// Panics with an explicit message if called after [`Progress::Done`], if
+    /// the worker blocks past `patience`, or forwards the worker's panic
+    /// payload.
+    pub fn step(&mut self) -> Progress<T> {
+        let Some(release) = self.release.as_ref() else {
+            panic!("Stepped::step called after Progress::Done");
+        };
+        // A worker that has panicked is reported via join() on Disconnected.
+        let _ = release.send(());
+        match self.reached.recv_timeout(self.patience) {
+            Ok(name) => {
+                if let Some(pos) = self.remaining.iter().position(|&stop| stop == name) {
+                    self.remaining.remove(pos);
+                }
+                Progress::At(name)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.step_timed_out = true;
+                panic!(
+                    "Stepped worker blocked between checkpoints for more than {:?} \
+                     (remaining stops: {:?})",
+                    self.patience, self.remaining
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.release = None;
+                let thread = self.thread.take().expect("Stepped worker joined once");
+                Progress::Done(
+                    thread
+                        .join()
+                        .unwrap_or_else(|payload| resume_unwind(payload)),
+                )
+            }
+        }
+    }
+
+    /// Stop names that have not yet been reached (detects misspelled,
+    /// compiled-out, or wrong-thread checkpoints).
+    #[must_use]
+    pub fn remaining_stops(&self) -> &[&'static str] {
+        &self.remaining
+    }
+
+    /// Panics if any declared stop name remains unhit.
+    pub fn assert_all_stops(&self) {
+        assert!(
+            self.remaining.is_empty(),
+            "Stepped worker did not reach declared stop(s): {:?}",
+            self.remaining
+        );
+    }
+}
+
+impl<T> Drop for Stepped<T> {
+    fn drop(&mut self) {
+        // Drop the release sender so any paused worker unblocks immediately.
+        self.release = None;
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if self.step_timed_out {
+            return;
+        }
+        match self.done.recv_timeout(self.patience) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Err(payload) = thread.join()
+                    && !std::thread::panicking()
+                {
+                    resume_unwind(payload);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !std::thread::panicking() {
+                    panic!(
+                        "Stepped worker did not finish within {:?} on drop \
+                         (remaining stops: {:?}); detaching thread",
+                        self.patience, self.remaining
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Stops the calling thread if a [`Gate`] or [`Stepped`] stop list installed on
+/// **this thread** names `name`.
+///
+/// Explores interleavings at **named checkpoint granularity only** — it does
+/// not model arbitrary schedules between checkpoints or weak-memory
+/// reorderings. Calling `checkpoint` inspects only the calling thread's
+/// thread-local registrations and never intercepts checkpoints on child threads
+/// spawned by the code under test.
+///
+/// # Precondition
+///
+/// Callers must not hold any lock that another participating thread needs while
+/// paused at this checkpoint.
+pub fn checkpoint(name: &str) {
+    STOPS.with_borrow_mut(|slot| {
+        let Some(stops) = slot else { return };
+        if let Some(pos) = stops.left.iter().position(|stop| *stop == name) {
+            let stop = stops.left.remove(pos);
+            let _ = stops.reached.send(stop);
+            let _ = stops.released.recv();
+        }
+    });
+    let reg = GATES.with_borrow_mut(|gates| {
+        let pos = gates.iter().position(|reg| reg.gate.at == name)?;
+        Some(gates.remove(pos))
+    });
+    if let Some(reg) = reg {
+        reg.hit.set(true);
+        // Either channel closes only when the controller releases or unwinds.
+        let _ = reg.gate.reached.send(());
+        let _ = reg.gate.released.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic>".to_owned()
+        }
+    }
+
+    #[test]
+    fn gate_blocks_once_and_releases_cleanly() {
+        let steps = AtomicUsize::new(0);
+        let work = || {
+            for name in ["other", "read", "read"] {
+                checkpoint(name);
+                steps.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let (g, held) = gate("read");
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let guard = g.install();
+                assert!(!guard.was_hit());
+                work();
+                assert!(guard.was_hit());
+                guard.assert_hit();
+            });
+            held.wait();
+            assert_eq!(steps.load(Ordering::SeqCst), 1, "stopped before update");
+            // A thread without a gate passes the same checkpoint immediately.
+            work();
+            assert_eq!(steps.load(Ordering::SeqCst), 4);
+            held.release();
+            worker.join().unwrap();
+        });
+        assert_eq!(steps.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn dropping_second_of_two_same_name_gates_preserves_first() {
+        let (g1, h1) = gate("dup");
+        let (g2, h2) = gate("dup");
+
+        let guard1 = g1.install();
+        let guard2 = g2.install();
+        drop(guard2);
+
+        let hit = std::thread::spawn(move || {
+            h1.wait_timeout(Duration::from_secs(2));
+            h1.release();
+        });
+
+        checkpoint("dup");
+        hit.join().unwrap();
+        assert!(guard1.was_hit());
+        guard1.assert_hit();
+
+        // g2 was removed when guard2 dropped, so h2 sees Disconnected immediately.
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            h2.wait_timeout(Duration::from_millis(50));
+        }));
+        assert!(panic_message(err.unwrap_err()).contains("no worker stopped at checkpoint 'dup'"));
+    }
+
+    #[test]
+    fn dropping_hit_first_gate_preserves_second_same_name_gate() {
+        let (g1, h1) = gate("dup-hit");
+        let (g2, h2) = gate("dup-hit");
+
+        let guard1 = g1.install();
+        let guard2 = g2.install();
+
+        let controller = std::thread::spawn(move || {
+            h1.wait_timeout(Duration::from_secs(2));
+            h1.release();
+            h2.wait_timeout(Duration::from_secs(2));
+            h2.release();
+        });
+
+        checkpoint("dup-hit");
+        assert!(guard1.was_hit());
+        drop(guard1);
+
+        assert!(!guard2.was_hit());
+        checkpoint("dup-hit");
+        assert!(guard2.was_hit());
+        guard2.assert_hit();
+
+        controller.join().unwrap();
+    }
+
+    #[test]
+    fn gate_guard_assert_hit_panics_when_unhit_and_cleans_up_tls() {
+        let (g, _h) = gate("never");
+        let guard = g.install();
+        assert!(!guard.was_hit());
+        let err = catch_unwind(AssertUnwindSafe(|| guard.assert_hit()));
+        assert!(
+            panic_message(err.unwrap_err())
+                .contains("gate at checkpoint 'never' was dropped without ever being hit")
+        );
+
+        // TLS must be clean after assert_hit dropped the unhit registration.
+        checkpoint("never");
+    }
+
+    #[test]
+    fn dropping_unreleased_held_unblocks_worker_immediately() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let (g, held) = gate("pause");
+        let worker = std::thread::spawn(move || {
+            let guard = g.install();
+            checkpoint("pause");
+            assert!(guard.was_hit());
+            finished_bg.store(true, Ordering::SeqCst);
+        });
+        held.wait_timeout(Duration::from_secs(2));
+        assert!(!finished.load(Ordering::SeqCst));
+        drop(held);
+        worker.join().unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn held_wait_timeout_panics_on_missed_checkpoint() {
+        let (g, held) = gate("missing");
+        let worker = std::thread::spawn(move || {
+            let _guard = g.install();
+            checkpoint("other");
+        });
+        worker.join().unwrap();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            held.wait_timeout(Duration::from_millis(50));
+        }));
+        assert!(
+            panic_message(err.unwrap_err()).contains("no worker stopped at checkpoint 'missing'")
+        );
+    }
+
+    #[test]
+    fn stepped_sequences_stops_and_tracks_remaining() {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&passes);
+        let mut worker = Stepped::new(vec!["read", "retry", "read"], move || {
+            for name in ["read", "other", "read", "read"] {
+                checkpoint(name);
+                passes.fetch_add(1, Ordering::SeqCst);
+            }
+            "done"
+        });
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "waits for first step");
+        assert_eq!(worker.remaining_stops(), &["read", "retry", "read"]);
+
+        assert_eq!(worker.step(), Progress::At("read"));
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.remaining_stops(), &["retry", "read"]);
+
+        assert_eq!(worker.step(), Progress::At("read"));
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.remaining_stops(), &["retry"]);
+
+        assert_eq!(worker.step(), Progress::Done("done"));
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
+        assert_eq!(worker.remaining_stops(), &["retry"]);
+
+        let err = catch_unwind(AssertUnwindSafe(|| worker.assert_all_stops()));
+        assert!(
+            panic_message(err.unwrap_err()).contains("did not reach declared stop(s): [\"retry\"]")
+        );
+    }
+
+    #[test]
+    fn stepped_assert_all_stops_passes_and_step_after_done_panics() {
+        let mut worker = Stepped::new(vec!["a", "b"], || {
+            checkpoint("a");
+            checkpoint("b");
+            42
+        });
+        assert_eq!(worker.step(), Progress::At("a"));
+        assert_eq!(worker.step(), Progress::At("b"));
+        assert_eq!(worker.step(), Progress::Done(42));
+        worker.assert_all_stops();
+
+        let err = catch_unwind(AssertUnwindSafe(|| worker.step()));
+        assert!(panic_message(err.unwrap_err()).contains("called after Progress::Done"));
+    }
+
+    #[test]
+    fn stepped_drop_drains_healthy_worker_including_before_first_step() {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&passes);
+        let mut worker = Stepped::new(vec!["read", "read"], move || {
+            for _ in 0..2 {
+                checkpoint("read");
+                passes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(worker.step(), Progress::At("read"));
+        drop(worker);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = Arc::clone(&ran);
+        let unstarted = Stepped::new(vec!["never"], move || {
+            checkpoint("never");
+            ran_bg.store(true, Ordering::SeqCst);
+        });
+        drop(unstarted);
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stepped_forwards_worker_panic_through_step() {
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            Stepped::new(Vec::new(), || panic!("the worker failed")).step()
+        }));
+        assert!(panic_message(err.unwrap_err()).contains("the worker failed"));
+    }
+
+    #[test]
+    fn stepped_drop_forwards_draining_panic_and_suppresses_during_unwind() {
+        let mut w1 = Stepped::new(vec!["p"], || {
+            checkpoint("p");
+            panic!("drain-boom");
+        });
+        assert_eq!(w1.step(), Progress::At("p"));
+        let err = catch_unwind(AssertUnwindSafe(|| drop(w1)));
+        assert!(panic_message(err.unwrap_err()).contains("drain-boom"));
+
+        // When the caller is already unwinding, Drop must not double-panic.
+        let unwind_err = catch_unwind(AssertUnwindSafe(|| {
+            let mut w2 = Stepped::new(vec!["p"], || {
+                checkpoint("p");
+                panic!("suppressed-drain-boom");
+            });
+            assert_eq!(w2.step(), Progress::At("p"));
+            panic!("caller-boom");
+        }));
+        assert!(panic_message(unwind_err.unwrap_err()).contains("caller-boom"));
+    }
+
+    #[test]
+    fn stepped_step_times_out_when_worker_blocks() {
+        let (release_tx, release_rx) = channel::<()>();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            let mut worker =
+                Stepped::new_with_patience(vec!["after"], Duration::from_millis(50), move || {
+                    let _ = release_rx.recv();
+                    checkpoint("after");
+                });
+            let _ = worker.step();
+        }));
+        drop(release_tx);
+        assert!(panic_message(err.unwrap_err()).contains("blocked between checkpoints"));
+    }
+
+    #[test]
+    fn stepped_drop_times_out_with_lock_coupled_workers() {
+        let l1 = Arc::new(Mutex::new(()));
+        let l2 = Arc::new(Mutex::new(()));
+
+        let l1_a = Arc::clone(&l1);
+        let l2_a = Arc::clone(&l2);
+        let mut worker_a =
+            Stepped::new_with_patience(vec!["after_l1"], Duration::from_millis(60), move || {
+                let _g1 = l1_a.lock().unwrap();
+                checkpoint("after_l1");
+                let _g2 = l2_a.lock().unwrap();
+            });
+
+        let l1_b = Arc::clone(&l1);
+        let l2_b = Arc::clone(&l2);
+        let mut worker_b =
+            Stepped::new_with_patience(vec!["after_l2"], Duration::from_millis(60), move || {
+                let _g2 = l2_b.lock().unwrap();
+                checkpoint("after_l2");
+                let _g1 = l1_b.lock().unwrap();
+            });
+
+        assert_eq!(worker_a.step(), Progress::At("after_l1"));
+        assert_eq!(worker_b.step(), Progress::At("after_l2"));
+
+        // Dropping worker_a unblocks it into l2 (held by worker_b), so its Drop
+        // times out, detaches, and panics. During unwinding, worker_b's Drop
+        // unblocks into l1 (held by worker_a), times out, detaches, and does
+        // NOT double-panic abort.
+        let err = catch_unwind(AssertUnwindSafe(move || {
+            drop(worker_a);
+            drop(worker_b);
+        }));
+        let msg = panic_message(err.unwrap_err());
+        assert!(
+            msg.contains("did not finish within") && msg.contains("detaching thread"),
+            "unexpected panic message: {msg}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_only_affects_calling_thread() {
+        let child_done = Arc::new(AtomicBool::new(false));
+        let child_done_bg = Arc::clone(&child_done);
+        let (g, held) = gate("scoped");
+        let guard = g.install();
+
+        // A child thread spawned by code under test must not hit the parent's gate.
+        std::thread::spawn(move || {
+            checkpoint("scoped");
+            child_done_bg.store(true, Ordering::SeqCst);
+        })
+        .join()
+        .unwrap();
+
+        assert!(child_done.load(Ordering::SeqCst));
+        assert!(!guard.was_hit());
+        drop(guard);
+        drop(held);
+    }
+}

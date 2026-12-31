@@ -69,8 +69,10 @@ concrete violations already collected are preserved and returned instead).
   `progress::check_progress` for non-ESR progress verdicts and
   `check_equal_futures` / `assert_equal_futures` for bounded key-abstraction
   checks). `ReplayWorld: TraceWorld` adds ESR hooks for
-  `explore_replay_world` / `explore_replay_world_with_threads`. Results from
-  each BFS layer are merged in deterministic order regardless of thread count.
+  `explore_replay_world` / `explore_replay_world_with_threads`, while keeping
+  merged-key `observable` and resting-invariant checks on every key merge.
+  Results from each BFS layer are merged in deterministic order regardless of
+  thread count.
 
 ## Modules
 
@@ -87,6 +89,9 @@ concrete violations already collected are preserved and returned instead).
   `assert_equal_futures`.
 - `progress`: `ProgressFailure`, `ProgressCounterexample`, `ProgressError`, and
   `check_progress` for progress-after-inputs-stop verdicts over `CheckGraph`.
+- `race`: `DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`, `GateGuard`,
+  `Held`, `Progress`, and `Stepped` for deterministic OS-thread interleaving at
+  named checkpoints.
 - `explore`: `ExploreConfig` and the ESR `explore_*` entry points.
 - `projection`: `RankTable`, `SmallDiffBucket`, `DeadlineRelation`, and
   `TimestampRelation` helpers for sound, finite `StateKey` projections.

@@ -29,6 +29,7 @@ pub mod hash;
 pub mod model;
 pub mod progress;
 pub mod projection;
+pub mod race;
 pub mod replay;
 pub mod scheduler;
 
