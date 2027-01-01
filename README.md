@@ -340,6 +340,12 @@ The `cargo coverage` and `cargo coverage-verified` aliases are defined in
 see [`AGENTS.md`](https://github.com/cupeler/cupeler/blob/main/AGENTS.md) for
 formal verification and coverage gate details.
 
+## Releasing
+
+Releases are cut via a mobile-friendly Release PR workflow (merge to `main` to
+build, publish crates via OIDC, tag, and create the GitHub Release). See
+[`docs/releasing.md`](https://github.com/cupeler/cupeler/blob/main/docs/releasing.md).
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See

@@ -1,4 +1,20 @@
-# Tag-triggered and manually dispatchable release pipeline for cupeler.
+# Release PR, tag-triggered, and manually dispatchable release pipeline for cupeler.
+#
+# Triggers:
+#   1. Release PR merge (push to `main`): when `[workspace.package].version` in
+#      `Cargo.toml` bumps to a strictly newer SemVer version whose `vX.Y.Z` tag
+#      does not exist yet, this workflow verifies, builds binaries and
+#      multi-arch images, publishes the four reusable library crates via
+#      crates.io Trusted Publishing (OIDC), creates the annotated git tag on the
+#      merged `main` commit, and publishes the GitHub Release. Non-bump pushes
+#      to `main` exit cleanly in the read-only `detect` job.
+#   2. Manual dispatch (`workflow_dispatch`): works from GitHub Mobile / PWA
+#      without a local git client. Leave `tag` blank on `main` (with
+#      `create_tag: true`) to cut the current workspace version, or specify an
+#      existing tag to re-run/repair a release. For the one-time `v0.2.0`
+#      migration, `publish_deprecated_cupeler_esr: true` optionally publishes
+#      the terminal un-yanked `cupeler-esr 0.2.0` pointer via OIDC.
+#   3. Manual tag push (`push.tags: vX.Y.Z` or `vX.Y.Z-prerelease`).
 #
 # Recovery guidance:
 #   For partial release failures, prefer GitHub Actions "Re-run failed jobs"
@@ -11,7 +27,7 @@
 #   crate already exists on crates.io, but the *initial* publish of any new
 #   crate requires an API token (`publish-new` scope). Provide a one-time
 #   `CARGO_REGISTRY_TOKEN` repository secret for the first release (or publish
-#   0.1.0 manually once), then configure Trusted Publishing on crates.io and
+#   manually once), then configure Trusted Publishing on crates.io and
 #   revoke/delete the secret token. `environment:` is intentionally omitted so
 #   Trusted Publishing can leave the Environment field blank unless configured
 #   on both GitHub and crates.io.
@@ -19,88 +35,101 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing git tag to release (for example v0.1.0)
-        required: true
+        description: Release tag (leave blank on main to use Cargo.toml version)
+        required: false
+        default: ''
         type: string
+      create_tag:
+        description: Create annotated git tag on main if it does not exist yet
+        required: false
+        default: false
+        type: boolean
       publish_crates:
         description: Publish the four reusable library crates to crates.io
         required: false
         default: true
         type: boolean
+      publish_deprecated_cupeler_esr:
+        description: One-time v0.2.0 only - publish terminal cupeler-esr 0.2.0 pointer
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.ref_name) || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    name: Verify release tag and workspace
+  detect:
+    name: Detect release trigger
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
-      tag: ${{ steps.ref.outputs.tag }}
-      version: ${{ steps.ref.outputs.version }}
-      commit: ${{ steps.meta.outputs.commit }}
-      prerelease: ${{ steps.ref.outputs.prerelease }}
-      is_latest: ${{ steps.meta.outputs.is_latest }}
-      image_repo: ${{ steps.ref.outputs.image_repo }}
-      publish_crates: ${{ steps.ref.outputs.publish_crates }}
+      should_release: ${{ steps.detect.outputs.should_release }}
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      target_ref: ${{ steps.detect.outputs.target_ref }}
+      create_tag: ${{ steps.detect.outputs.create_tag }}
+      prerelease: ${{ steps.detect.outputs.prerelease }}
+      image_repo: ${{ steps.detect.outputs.image_repo }}
+      publish_crates: ${{ steps.detect.outputs.publish_crates }}
+      publish_deprecated_cupeler_esr: ${{ steps.detect.outputs.publish_deprecated_cupeler_esr }}
     steps:
-      - name: Validate release tag and inputs
-        id: ref
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Evaluate release trigger and inputs
+        id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUBLISH_CRATES: ${{ inputs.publish_crates }}
+          FULL_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
           REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-            publish_crates="$INPUT_PUBLISH_CRATES"
-          else
-            tag="$REF_NAME"
-            publish_crates="true"
-          fi
-          if [ "$publish_crates" != "true" ] && [ "$publish_crates" != "false" ]; then
-            echo "ERROR: invalid publish_crates value '$publish_crates'; expected true or false" >&2
-            exit 1
-          fi
-          if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
-            echo "ERROR: invalid release tag '$tag'; expected vX.Y.Z or vX.Y.Z-prerelease" >&2
-            exit 1
-          fi
-          version="${BASH_REMATCH[1]}"
-          if [[ "$version" == *-* ]]; then
-            prerelease="true"
-          else
-            prerelease="false"
-          fi
-          image_repo="$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "prerelease=$prerelease"
-            echo "image_repo=$image_repo"
-            echo "publish_crates=$publish_crates"
-          } >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CREATE_TAG: ${{ inputs.create_tag }}
+          INPUT_PUBLISH_CRATES: ${{ inputs.publish_crates }}
+          INPUT_PUBLISH_DEPRECATED_CUPELER_ESR: ${{ inputs.publish_deprecated_cupeler_esr }}
+        run: python3 scripts/ci/detect-release.py --mode detect
 
+  verify:
+    name: Verify release tag and workspace
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ needs.detect.outputs.tag }}
+      version: ${{ needs.detect.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      prerelease: ${{ needs.detect.outputs.prerelease }}
+      is_latest: ${{ steps.meta.outputs.is_latest }}
+      image_repo: ${{ needs.detect.outputs.image_repo }}
+      publish_crates: ${{ needs.detect.outputs.publish_crates }}
+    steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ steps.ref.outputs.tag }}
+          ref: ${{ needs.detect.outputs.target_ref }}
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
@@ -115,11 +144,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          TAG: ${{ steps.ref.outputs.tag }}
-          VERSION: ${{ steps.ref.outputs.version }}
-          PRERELEASE: ${{ steps.ref.outputs.prerelease }}
-          IMAGE_REPO: ${{ steps.ref.outputs.image_repo }}
-          PUBLISH_CRATES: ${{ steps.ref.outputs.publish_crates }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          PRERELEASE: ${{ needs.detect.outputs.prerelease }}
+          IMAGE_REPO: ${{ needs.detect.outputs.image_repo }}
+          PUBLISH_CRATES: ${{ needs.detect.outputs.publish_crates }}
           HAS_CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
           set -euo pipefail
@@ -128,24 +157,11 @@ jobs:
 
           compare_status="$(gh api "repos/${REPOSITORY}/compare/${commit}...main" --jq .status)"
           if [ "$compare_status" != "identical" ] && [ "$compare_status" != "ahead" ]; then
-            echo "ERROR: tag $TAG ($commit) is not an ancestor of main (compare status: $compare_status)" >&2
+            echo "ERROR: release target $TAG ($commit) is not an ancestor of main (compare status: $compare_status)" >&2
             exit 1
           fi
 
-          sh scripts/ci/extract-changelog.sh "$VERSION" CHANGELOG.md >/dev/null
-
-          python3 - "$IMAGE_REPO" "$TAG" "$PRERELEASE" <<'PY'
-          import pathlib, re, sys
-          image_repo, tag, prerelease = sys.argv[1], sys.argv[2], sys.argv[3]
-          text = pathlib.Path("deploy/deployment.yaml").read_text()
-          matches = re.findall(r'^\s*image:\s*(ghcr\.io/[^\s]+)\s*$', text, flags=re.MULTILINE)
-          if len(matches) != 1:
-              raise SystemExit(f"ERROR: expected exactly 1 ghcr.io image line in deploy/deployment.yaml, matched {len(matches)}")
-          if prerelease == "false":
-              expected = f"ghcr.io/{image_repo}:{tag}"
-              if matches[0] != expected:
-                  raise SystemExit(f"ERROR: deploy/deployment.yaml image '{matches[0]}' != expected '{expected}'")
-          PY
+          python3 scripts/ci/detect-release.py --mode verify-tree --version "$VERSION" --image-repo "$IMAGE_REPO"
 
           if [ "$PRERELEASE" = "true" ]; then
             is_latest="false"
@@ -168,13 +184,6 @@ jobs:
             trap - EXIT
           fi
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
-
-          for crate in cupeler cupeler-k8s-model cupeler-kube-runtime cupeler-kine-harness; do
-            if ! cmp -s LICENSE "crates/${crate}/LICENSE"; then
-              echo "ERROR: crates/${crate}/LICENSE is missing or differs from workspace LICENSE" >&2
-              exit 1
-            fi
-          done
 
           cargo metadata --no-deps --format-version 1 --offline --locked | jq -e --arg v "$VERSION" '
             [.packages[] | {name, version, publish}] |
@@ -244,7 +253,7 @@ jobs:
 
       - name: Verify packaged library crates
         env:
-          VERSION: ${{ steps.ref.outputs.version }}
+          VERSION: ${{ needs.detect.outputs.version }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -477,8 +486,8 @@ jobs:
 
   publish-crates:
     name: Publish library crates to crates.io
-    needs: [verify, build-binaries, merge-image]
-    if: needs.verify.outputs.publish_crates == 'true'
+    needs: [detect, verify, build-binaries, merge-image]
+    if: needs.detect.outputs.publish_crates == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -563,17 +572,237 @@ jobs:
             fi
           done
 
-  github-release:
-    name: Publish GitHub Release
-    needs: [verify, build-binaries, merge-image, publish-crates]
+  verify-deprecated-cupeler-esr:
+    name: Verify deprecated cupeler-esr 0.2.0 pointer
+    needs: [detect, verify, build-binaries, merge-image, publish-crates]
     if: >-
       !cancelled() &&
+      needs.detect.outputs.should_release == 'true' &&
+      needs.detect.outputs.publish_deprecated_cupeler_esr == 'true' &&
       needs.verify.result == 'success' &&
       needs.build-binaries.result == 'success' &&
       needs.merge-image.result == 'success' &&
       (
-        (needs.verify.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
-        (needs.verify.outputs.publish_crates == 'false' && needs.publish-crates.result == 'skipped')
+        (needs.detect.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
+        (needs.detect.outputs.publish_crates == 'false' && needs.publish-crates.result == 'skipped')
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+
+      - name: Verify pointer crate, deprecation warning, and 0.1.0 resolution
+        run: |
+          set -euo pipefail
+          ua="cupeler-release-pointer/0.2.0 (https://github.com/cupeler/cupeler)"
+          manifest="packaging/cupeler-esr-deprecated/Cargo.toml"
+
+          python3 - "$manifest" <<'PY'
+          import pathlib, sys, tomllib
+          data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          pkg = data.get("package", {})
+          deps = data.get("dependencies", {})
+          assert pkg.get("name") == "cupeler-esr", f"unexpected name: {pkg.get('name')}"
+          assert pkg.get("version") == "0.2.0", f"unexpected version: {pkg.get('version')}"
+          assert deps.get("cupeler") == "0.2.0", f"unexpected cupeler dep: {deps.get('cupeler')}"
+          PY
+          if ! cmp -s LICENSE packaging/cupeler-esr-deprecated/LICENSE; then
+            echo "ERROR: packaging/cupeler-esr-deprecated/LICENSE differs from root LICENSE" >&2
+            exit 1
+          fi
+
+          curl -fsSL -A "$ua" "https://index.crates.io/cu/pe/cupeler" | jq -e 'select(.vers == "0.2.0")' >/dev/null
+          curl -fsSL -A "$ua" "https://index.crates.io/cu/pe/cupeler-esr" | jq -e 'select(.vers == "0.1.0" and .yanked == false)' >/dev/null
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cargo publish --dry-run --manifest-path "$manifest" --target-dir "$tmp/dry-run"
+
+          mkdir -p "$tmp/consumer/src"
+          cat > "$tmp/consumer/Cargo.toml" <<EOF
+          [workspace]
+
+          [package]
+          name = "cupeler-esr-pointer-smoke"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          cupeler-esr = { path = "${PWD}/packaging/cupeler-esr-deprecated" }
+          EOF
+          cat > "$tmp/consumer/src/lib.rs" <<'EOF'
+          extern crate cupeler_esr;
+          pub use cupeler_esr::replay::TraceWorld;
+          EOF
+          check_out="$(cargo check --manifest-path "$tmp/consumer/Cargo.toml" --target-dir "$tmp/consumer-target" 2>&1)"
+          printf '%s\n' "$check_out"
+          if ! grep -q "deprecated" <<< "$check_out"; then
+            echo "ERROR: expected deprecation warning when consuming cupeler-esr 0.2.0 pointer" >&2
+            exit 1
+          fi
+
+          mkdir -p "$tmp/compat-010/src"
+          cat > "$tmp/compat-010/Cargo.toml" <<'EOF'
+          [workspace]
+
+          [package]
+          name = "compat-010-check"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          cupeler-k8s-model = "=0.1.0"
+          EOF
+          printf 'pub fn marker() {}\n' > "$tmp/compat-010/src/lib.rs"
+          cargo metadata --format-version 1 --manifest-path "$tmp/compat-010/Cargo.toml" | jq -e '
+            .packages | any(.name == "cupeler-esr" and .version == "0.1.0")
+          ' >/dev/null
+          echo "OK: verified cupeler-esr 0.2.0 pointer and cupeler-k8s-model 0.1.0 compatibility"
+
+  publish-deprecated-cupeler-esr:
+    name: Publish deprecated cupeler-esr 0.2.0 pointer
+    needs: [detect, verify, verify-deprecated-cupeler-esr]
+    if: >-
+      needs.detect.outputs.should_release == 'true' &&
+      needs.detect.outputs.publish_deprecated_cupeler_esr == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check whether cupeler-esr 0.2.0 is already published
+        id: check_existing
+        run: |
+          set -euo pipefail
+          ua="cupeler-release-pointer/0.2.0 (https://github.com/cupeler/cupeler)"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/cupeler-esr/0.2.0")"
+          if [ "$code" = "200" ]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping upload: cupeler-esr 0.2.0 is already published on crates.io."
+          elif [ "$code" = "404" ]; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: unexpected HTTP ${code} checking crates.io for cupeler-esr 0.2.0" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        if: steps.check_existing.outputs.already_published == 'false'
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+
+      - name: Select crates.io authentication mode
+        id: auth_mode
+        if: steps.check_existing.outputs.already_published == 'false'
+        env:
+          HAS_SECRET_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_SECRET_TOKEN" = "true" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate via crates.io Trusted Publishing
+        id: crates_auth
+        if: steps.check_existing.outputs.already_published == 'false' && steps.auth_mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish terminal cupeler-esr 0.2.0 pointer
+        if: steps.check_existing.outputs.already_published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth_mode.outputs.use_oidc == 'true' && steps.crates_auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN is empty; configure Trusted Publishing on cupeler-esr (cupeler/cupeler, release.yml, blank environment) or pass a temporary token" >&2
+            exit 1
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cargo publish --no-verify --manifest-path packaging/cupeler-esr-deprecated/Cargo.toml --target-dir "$tmp/target"
+
+      - name: Verify sparse index and 0.1.0 compatibility
+        run: |
+          set -euo pipefail
+          ua="cupeler-release-pointer/0.2.0 (https://github.com/cupeler/cupeler)"
+          index_url="https://index.crates.io/cu/pe/cupeler-esr"
+          visible="false"
+          for _ in $(seq 1 36); do
+            if curl -fsSL -A "$ua" "$index_url" 2>/dev/null | jq -e 'select(.vers == "0.2.0" and .yanked == false)' >/dev/null 2>&1; then
+              visible="true"
+              break
+            fi
+            sleep 5
+          done
+          if [ "$visible" != "true" ]; then
+            echo "ERROR: cupeler-esr 0.2.0 did not appear un-yanked in sparse index within 180s" >&2
+            exit 1
+          fi
+          curl -fsSL -A "$ua" "$index_url" | jq -e 'select(.vers == "0.1.0" and .yanked == false)' >/dev/null
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/compat-010/src"
+          cat > "$tmp/compat-010/Cargo.toml" <<'EOF'
+          [workspace]
+
+          [package]
+          name = "compat-010-post-publish"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          cupeler-k8s-model = "=0.1.0"
+          EOF
+          printf 'pub fn marker() {}\n' > "$tmp/compat-010/src/lib.rs"
+          cargo metadata --format-version 1 --manifest-path "$tmp/compat-010/Cargo.toml" | jq -e '
+            .packages | any(.name == "cupeler-esr" and .version == "0.1.0")
+          ' >/dev/null
+
+          {
+            echo "### Deprecated Pointer Crate"
+            echo ""
+            echo "- \`cupeler-esr\` \`0.2.0\` is live and un-yanked."
+            echo "- \`cupeler-esr\` \`0.1.0\` remains un-yanked and resolves cleanly for \`cupeler-k8s-model = \"=0.1.0\"\`."
+            echo ""
+            echo "> **Action required on crates.io:** Remove the \`release.yml\` Trusted Publisher entry from \`cupeler-esr\` settings so it cannot be published again. Do **not** yank \`cupeler-esr 0.1.0\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [detect, verify, build-binaries, merge-image, publish-crates, publish-deprecated-cupeler-esr]
+    if: >-
+      !cancelled() &&
+      needs.detect.outputs.should_release == 'true' &&
+      needs.verify.result == 'success' &&
+      needs.build-binaries.result == 'success' &&
+      needs.merge-image.result == 'success' &&
+      (
+        (needs.detect.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
+        (needs.detect.outputs.publish_crates == 'false' && needs.publish-crates.result == 'skipped')
+      ) &&
+      (
+        (needs.detect.outputs.publish_deprecated_cupeler_esr == 'true' && needs.publish-deprecated-cupeler-esr.result == 'success') ||
+        (needs.detect.outputs.publish_deprecated_cupeler_esr == 'false' && needs.publish-deprecated-cupeler-esr.result == 'skipped')
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -652,6 +881,16 @@ jobs:
               echo "- \`cupeler-kine-harness\` \`${VERSION}\`"
             fi
           } >> release-notes.md
+
+      - name: Ensure annotated release tag exists
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          CREATE_TAG: ${{ needs.detect.outputs.create_tag }}
+        run: python3 scripts/ci/detect-release.py --mode ensure-tag
 
       - name: Create or update GitHub Release
         env:

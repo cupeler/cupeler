@@ -1,0 +1,154 @@
+# Mobile-friendly workflow to prepare a lockstep Release PR on `chore/release-vX.Y.Z`.
+#
+# Note: branch name intentionally uses `chore/release-v*` (not `release-*`,
+# which is protected by the `release-branches` repository ruleset).
+#
+# Optional repository setup:
+#   - Enable Settings -> Actions -> General -> Workflow permissions ->
+#     "Allow GitHub Actions to create and approve pull requests" so this
+#     workflow can open PRs directly with `GITHUB_TOKEN`. If disabled, the
+#     branch is still pushed and the job summary prints a 1-tap compare URL.
+#   - Optionally add a fine-grained `RELEASE_PR_TOKEN` secret (contents + PR
+#     write) so bot-opened PRs trigger CI automatically; with `GITHUB_TOKEN`,
+#     close and reopen the PR once (or push an edit to CHANGELOG.md) to run CI.
+name: Prepare Release PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (patch, minor, major) or explicit SemVer (e.g. 0.2.1, 0.3.0-rc.1)
+        required: true
+        default: patch
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release PR
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Require dispatch from main
+        env:
+          FULL_REF: ${{ github.ref }}
+        run: |
+          if [ "$FULL_REF" != "refs/heads/main" ]; then
+            echo "ERROR: Prepare Release PR must be dispatched from main (got '$FULL_REF')" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+
+      - name: Bump versions and update changelog/docs
+        id: bump
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/prepare-release.py --version "$INPUT_BUMP" --github-output "$GITHUB_OUTPUT"
+
+      - name: Verify target tag does not exist and refresh Cargo.lock
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "ERROR: tag '${TAG}' already exists" >&2
+            exit 1
+          fi
+          cargo update --workspace --offline
+          cargo metadata --no-deps --format-version 1 --offline --locked >/dev/null
+          python3 scripts/ci/detect-release.py --mode verify-tree --version "$VERSION"
+
+      - name: Push release branch and open or update PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+          USING_PAT: ${{ secrets.RELEASE_PR_TOKEN != '' }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.bump.outputs.tag }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="chore/release-${TAG}"
+          title="chore(release): prepare ${TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add -A
+          git commit -m "$title"
+
+          auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          echo "::add-mask::${auth_b64}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            push --force origin "HEAD:refs/heads/${branch}"
+
+          notes_file="$(mktemp)"
+          body_file="$(mktemp)"
+          pr_err="$(mktemp)"
+          trap 'rm -f "$notes_file" "$body_file" "$pr_err"' EXIT
+          sh scripts/ci/extract-changelog.sh "$VERSION" CHANGELOG.md > "$notes_file"
+
+          {
+            echo "Prepares lockstep release **${TAG}** (\`${VERSION}\`) for merge from GitHub Mobile / PWA."
+            echo ""
+            echo "### Release notes preview"
+            echo ""
+            cat "$notes_file"
+            echo ""
+            echo "### How to release"
+            echo ""
+            echo "1. Review/edit \`CHANGELOG.md\` if desired (edits can be made directly in the GitHub web/mobile UI)."
+            echo "2. Wait for \`CI passed\` to turn green (note: version-bump PRs also run 4-crate \`cargo publish --dry-run --locked\`)."
+            if [ "$USING_PAT" != "true" ]; then
+              echo "   - Opened with \`GITHUB_TOKEN\`: close and reopen this PR once (or commit an edit) if CI did not start automatically."
+            fi
+            echo "3. Tap **Merge** — merging to \`main\` automatically triggers \`Release\`, publishes the crates via OIDC, creates annotated tag \`${TAG}\`, and publishes the GitHub Release."
+          } > "$body_file"
+
+          existing_url="$(gh pr list --repo "$REPOSITORY" --head "$branch" --base main --state open --json url --jq '.[0].url // empty')"
+          if [ -n "$existing_url" ]; then
+            gh pr edit "$existing_url" --title "$title" --body-file "$body_file"
+            echo "Updated existing Release PR: ${existing_url}"
+            echo "Updated Release PR: ${existing_url}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          rc=0
+          created_url="$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" --title "$title" --body-file "$body_file" 2>"$pr_err")" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "Opened Release PR: ${created_url}"
+            echo "Opened Release PR: ${created_url}" >> "$GITHUB_STEP_SUMMARY"
+          elif grep -Eqi 'not permitted to create or approve pull requests' "$pr_err"; then
+            compare_url="https://github.com/${REPOSITORY}/compare/main...${branch}?expand=1"
+            {
+              echo "### Release branch pushed (1-tap PR needed)"
+              echo ""
+              echo "Branch \`${branch}\` was pushed, but GitHub Actions does not have permission to create pull requests."
+              echo ""
+              echo "- [Open Release PR (${title})](${compare_url})"
+              echo "- Optional: enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** so future runs open the PR automatically."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Branch pushed; open PR manually at ${compare_url}"
+          else
+            cat "$pr_err" >&2
+            exit "$rc"
+          fi
