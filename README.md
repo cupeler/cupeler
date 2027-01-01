@@ -24,7 +24,7 @@ and self-verification details.
 
 | Crate | Purpose |
 | --- | --- |
-| [`cupeler`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md) | Generic `std`-only MIP-0003 bounded Eventually Stable Reconciliation (ESR) verifier, state-space explorer, and projection helpers. |
+| [`cupeler`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md) | Generic `std`-only verification library: bounded state-space, MIP-0003 ESR, and trace-replay model checking, progress verdicts, and deterministic checkpoint thread-interleaving (`race`). |
 | [`cupeler-k8s-model`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-k8s-model/README.md) | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
 | [`cupeler-kube-runtime`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kube-runtime/README.md) | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
 | [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md) | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
@@ -37,14 +37,14 @@ and self-verification details.
 ## Writing a `kube-rs` Operator
 
 The four reusable library crates (`cupeler-kube-runtime`, `cupeler-k8s-model`,
-`cupeler-esr`, and `cupeler-kine-harness`) are published on crates.io and can be
+`cupeler`, and `cupeler-kine-harness`) are published on crates.io and can be
 used directly to build, operate, and verify `kube-rs` operators. Keep test and
 verification crates strictly in `[dev-dependencies]`:
 
 ```toml
 [dependencies]
-cupeler-k8s-model = "0.1.0" # default features only
-cupeler-kube-runtime = "0.1.0"
+cupeler-k8s-model = "0.2.0" # default features only
+cupeler-kube-runtime = "0.2.0"
 k8s-openapi = { version = "0.29", features = ["latest", "schemars"] }
 kube = { version = "5", default-features = false, features = ["derive", "client", "runtime", "rustls-tls", "ring"] }
 schemars = "1"
@@ -52,9 +52,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-cupeler-esr = "0.1.0"
-cupeler-k8s-model = { version = "0.1.0", features = ["paused-time"] }
-cupeler-kine-harness = "0.1.0"
+cupeler = "0.2.0"
+cupeler-k8s-model = { version = "0.2.0", features = ["paused-time"] }
+cupeler-kine-harness = "0.2.0"
 ```
 
 ```rust,ignore
@@ -205,7 +205,7 @@ mod tests {
 ```
 
 For exhaustive bounded ESR exploration, wrap `reconcile_widget` in a
-`cupeler_esr::EsrModel` and pass it to `explore_model_with_context`. For
+`cupeler::EsrModel` and pass it to `explore_model_with_context`. For
 opt-in live `kine` + `kube-apiserver` parity tests, see
 [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md).
 See [the adoption guide](https://github.com/cupeler/cupeler/blob/main/docs/minkgw-adoption-guide.md)
@@ -293,7 +293,7 @@ using the root
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t ghcr.io/cupeler/cupeler:v0.1.0 --push .
+  -t ghcr.io/cupeler/cupeler:v0.2.0 --push .
 ```
 
 ## Example `Cupel` Resource

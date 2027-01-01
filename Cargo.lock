@@ -200,11 +200,11 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cupeler"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "cupeler-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cupeler-controller",
  "cupeler-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "cupeler",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cupeler-k8s-model",
  "cupeler-types",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-k8s-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cupeler",
  "http",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-kine-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "cupeler",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-kube-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "cupeler",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "cupeler-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "k8s-openapi",
  "kube",

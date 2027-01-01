@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "cupeler-esr"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+repository = "https://github.com/cupeler/cupeler"
+homepage = "https://cupeler.org"
+readme = "README.md"
+description = "Deprecated: renamed to `cupeler`. Please depend on `cupeler` instead."
+
+[badges]
+maintenance = { status = "deprecated" }
+
+[dependencies]
+cupeler = "0.2.0"

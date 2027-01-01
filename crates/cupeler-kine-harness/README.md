@@ -58,7 +58,7 @@ empty-list vs. empty-object ownership when dropping `spec`, built-in
 
 ## Versioning & MSRV
 
-- Pre-1.0 SemVer (`0.1.0`): minor bumps (`0.x.0`) may introduce breaking API
-  changes; patch bumps (`0.1.x`) are backwards-compatible.
+- Pre-1.0 SemVer (`0.2.0`): minor bumps (`0.x.0`) may introduce breaking API
+  changes; patch bumps (`0.2.x`) are backwards-compatible.
 - Minimum Supported Rust Version (MSRV): **1.100.1** (Edition 2024).
 - `#![forbid(unsafe_code)]`.

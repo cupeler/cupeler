@@ -1,6 +1,6 @@
 # Multi-arch build example:
 #   docker buildx build --platform linux/amd64,linux/arm64 \
-#     -t ghcr.io/cupeler/cupeler:v0.1.0 --push .
+#     -t ghcr.io/cupeler/cupeler:v0.2.0 --push .
 #
 # Notes:
 # - Uses Debian bookworm builder + distroless cc-debian12:nonroot runtime so
