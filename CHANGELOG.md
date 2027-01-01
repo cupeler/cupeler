@@ -52,8 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cupeler::race`: `DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`,
   `GateGuard` (thread-bound `!Send + !Sync` RAII guard via `Rc<()>`), `Held`,
   `Progress`, and `Stepped` (dedicated reaper thread with per-variant
-  `ReaperCmd::{Return, Discard}`, off-thread `T::drop` disposal including
-  `drop(result_rx)` on `step()` `Disconnected` timeout, bounded `Drop` wait,
+  `ReaperCmd::{Return, Discard}` over zero-capacity `sync_channel(0)`
+  rendezvous replies for guaranteed off-thread `T::drop` and panic-payload
+  disposal on both `step()` and `Drop` timeouts, bounded `Drop` wait,
   immediate return on post-timeout `Drop`, explicit panic on post-timeout
   `step()`, and TLS-teardown-safe `try_with` in `checkpoint` and
   `GateGuard::drop`).

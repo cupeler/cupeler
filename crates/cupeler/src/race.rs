@@ -15,7 +15,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
 /// Default timeout waiting for a thread to reach or leave a checkpoint.
@@ -225,11 +225,93 @@ pub enum Progress<T> {
 type PanicPayload = Box<dyn Any + Send>;
 
 enum ReaperCmd<T> {
-    Return(Sender<std::thread::Result<T>>),
+    Return(SyncSender<std::thread::Result<T>>),
     Discard {
         suppress_panic: bool,
-        done: Sender<Option<PanicPayload>>,
+        done: SyncSender<Option<PanicPayload>>,
     },
+}
+
+#[cfg(test)]
+type HookFn = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+struct ReaperSendHooks {
+    before_reply_send: Option<HookFn>,
+    after_reply_send: Option<HookFn>,
+}
+
+#[cfg(test)]
+impl ReaperSendHooks {
+    const fn none() -> Self {
+        Self {
+            before_reply_send: None,
+            after_reply_send: None,
+        }
+    }
+
+    fn on_before_reply_send(&mut self) {
+        if let Some(f) = self.before_reply_send.take() {
+            f();
+        }
+    }
+
+    fn on_after_reply_send(&mut self) {
+        if let Some(f) = self.after_reply_send.take() {
+            f();
+        }
+    }
+}
+
+#[cfg(not(test))]
+struct ReaperSendHooks;
+
+#[cfg(not(test))]
+impl ReaperSendHooks {
+    #[inline]
+    const fn none() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn on_before_reply_send(&mut self) {}
+
+    #[inline]
+    fn on_after_reply_send(&mut self) {}
+}
+
+#[cfg(test)]
+struct CtrlTimeoutHook {
+    after_recv_timeout: Option<HookFn>,
+}
+
+#[cfg(test)]
+impl CtrlTimeoutHook {
+    const fn none() -> Self {
+        Self {
+            after_recv_timeout: None,
+        }
+    }
+
+    fn on_after_recv_timeout(&mut self) {
+        if let Some(f) = self.after_recv_timeout.take() {
+            f();
+        }
+    }
+}
+
+#[cfg(not(test))]
+struct CtrlTimeoutHook;
+
+#[cfg(not(test))]
+impl CtrlTimeoutHook {
+    #[inline]
+    const fn none() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn on_after_recv_timeout(&mut self) {}
 }
 
 /// A worker thread driven deterministically from one checkpoint to the next.
@@ -237,10 +319,12 @@ enum ReaperCmd<T> {
 /// A dedicated reaper thread owns the worker's `JoinHandle` and waits for true
 /// OS-thread termination (including thread-local destructors). Neither
 /// [`Stepped::step`] nor `Drop` ever calls `JoinHandle::join` directly, and
-/// `Drop` instructs the reaper to dispose of any unclaimed return value `T`
-/// off-thread before sending a completion/panic outcome so a blocking or
-/// panicking `T::drop` cannot bypass `patience` or `std::thread::panicking()`
-/// suppression.
+/// both reply paths use zero-capacity rendezvous channels (`sync_channel(0)`)
+/// so no return value `T` or panic payload can buffer between `recv_timeout`
+/// returning `Timeout` and dropping the receiver. `Drop` instructs the reaper
+/// to dispose of any unclaimed return value `T` off-thread before sending a
+/// completion/panic outcome so a blocking or panicking `T::drop` cannot bypass
+/// `patience` or `std::thread::panicking()` suppression.
 ///
 /// Dropping a `Stepped` worker releases it and waits up to its configured
 /// `patience` on the reaper's disposal channel. If a previous [`Stepped::step`]
@@ -248,7 +332,8 @@ enum ReaperCmd<T> {
 /// immediately without waiting again. Otherwise, if the worker and `T::drop`
 /// finish in time, any panic payload is forwarded via
 /// [`std::panic::resume_unwind`] when `!std::thread::panicking()`; if it times
-/// out, the reaper is detached and `Drop` panics only when
+/// out, the receiver is dropped before detaching the reaper so any in-flight
+/// panic payload is disposed of off-thread, and `Drop` panics only when
 /// `!std::thread::panicking()`.
 pub struct Stepped<T> {
     remaining: Vec<&'static str>,
@@ -257,6 +342,7 @@ pub struct Stepped<T> {
     release: Option<Sender<()>>,
     reaper: Option<Sender<ReaperCmd<T>>>,
     step_timed_out: bool,
+    ctrl_hooks: CtrlTimeoutHook,
 }
 
 impl<T: Send + 'static> Stepped<T> {
@@ -272,6 +358,33 @@ impl<T: Send + 'static> Stepped<T> {
         stops: Vec<&'static str>,
         patience: Duration,
         work: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_hooks(
+            stops,
+            patience,
+            work,
+            ReaperSendHooks::none(),
+            CtrlTimeoutHook::none(),
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_patience_and_hooks(
+        stops: Vec<&'static str>,
+        patience: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+        reaper_hooks: ReaperSendHooks,
+        ctrl_hooks: CtrlTimeoutHook,
+    ) -> Self {
+        Self::spawn_with_hooks(stops, patience, work, reaper_hooks, ctrl_hooks)
+    }
+
+    fn spawn_with_hooks(
+        stops: Vec<&'static str>,
+        patience: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+        mut reaper_hooks: ReaperSendHooks,
+        ctrl_hooks: CtrlTimeoutHook,
     ) -> Self {
         let (reached_tx, reached_rx) = channel();
         let (release_tx, release_rx) = channel::<()>();
@@ -300,13 +413,18 @@ impl<T: Send + 'static> Stepped<T> {
             work()
         });
         // Wait for true OS-thread termination (including TLS destructors) and
-        // dispose of unclaimed return values off-thread so the controller never
-        // blocks in JoinHandle::join or runs an arbitrary T::drop in Drop.
+        // dispose of unclaimed return values and panic payloads off-thread so
+        // the controller never blocks in JoinHandle::join or runs an arbitrary
+        // destructor in Drop or on timeout.
         std::thread::spawn(move || {
             let outcome = worker.join();
             match cmd_rx.recv() {
                 Ok(ReaperCmd::Return(result_tx)) => {
-                    let _ = result_tx.send(outcome);
+                    reaper_hooks.on_before_reply_send();
+                    if let Err(err) = result_tx.send(outcome) {
+                        let _ = catch_unwind(AssertUnwindSafe(|| drop(err.0)));
+                    }
+                    reaper_hooks.on_after_reply_send();
                 }
                 Ok(ReaperCmd::Discard {
                     suppress_panic,
@@ -317,14 +435,20 @@ impl<T: Send + 'static> Stepped<T> {
                         Err(payload) => Some(payload),
                     };
                     if suppress_panic {
-                        drop(err_payload);
+                        let _ = catch_unwind(AssertUnwindSafe(|| drop(err_payload)));
+                        reaper_hooks.on_before_reply_send();
                         let _ = done.send(None);
+                        reaper_hooks.on_after_reply_send();
                     } else {
-                        let _ = done.send(err_payload);
+                        reaper_hooks.on_before_reply_send();
+                        if let Err(err) = done.send(err_payload) {
+                            let _ = catch_unwind(AssertUnwindSafe(|| drop(err.0)));
+                        }
+                        reaper_hooks.on_after_reply_send();
                     }
                 }
                 Err(_) => {
-                    drop(outcome);
+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(outcome)));
                 }
             }
         });
@@ -335,6 +459,7 @@ impl<T: Send + 'static> Stepped<T> {
             release: Some(release_tx),
             reaper: Some(cmd_tx),
             step_timed_out: false,
+            ctrl_hooks,
         }
     }
 
@@ -377,15 +502,19 @@ impl<T: Send + 'static> Stepped<T> {
             Err(RecvTimeoutError::Disconnected) => {
                 self.release = None;
                 let reaper = self.reaper.take().expect("Stepped worker reaped once");
-                let (result_tx, result_rx) = channel();
+                let (result_tx, result_rx) = sync_channel(0);
                 let _ = reaper.send(ReaperCmd::Return(result_tx));
                 match result_rx.recv_timeout(self.patience) {
                     Ok(Ok(val)) => Progress::Done(val),
                     Ok(Err(payload)) => resume_unwind(payload),
                     Err(RecvTimeoutError::Timeout) => {
-                        // Drop the reply receiver before panicking so the reaper's
-                        // send fails and disposes of any T off-thread rather than
-                        // delivering T to this thread while unwinding.
+                        self.step_timed_out = true;
+                        self.ctrl_hooks.on_after_recv_timeout();
+                        // Zero-capacity `sync_channel(0)` guarantees no value can buffer in
+                        // `result_rx` between `Timeout` and drop: dropping `result_rx` before
+                        // panicking disconnects the rendezvous so any in-flight or later
+                        // `result_tx.send(outcome)` fails with `SendError` and disposes of `T`
+                        // (or panic payload) on the reaper thread.
                         drop(result_rx);
                         drop(reaper);
                         panic!(
@@ -434,7 +563,7 @@ impl<T> Drop for Stepped<T> {
             return;
         }
         let suppress_panic = std::thread::panicking();
-        let (done_tx, done_rx) = channel();
+        let (done_tx, done_rx) = sync_channel(0);
         let _ = reaper.send(ReaperCmd::Discard {
             suppress_panic,
             done: done_tx,
@@ -447,6 +576,13 @@ impl<T> Drop for Stepped<T> {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                self.ctrl_hooks.on_after_recv_timeout();
+                // Zero-capacity `sync_channel(0)` ensures no panic payload can buffer
+                // in `done_rx` between `Timeout` and drop: dropping `done_rx` forces
+                // any in-flight or later `done.send(...)` to fail with `SendError` so
+                // the reaper disposes of any `PanicPayload` off-thread.
+                drop(done_rx);
+                drop(reaper);
                 if !suppress_panic {
                     panic!(
                         "Stepped worker did not finish within {:?} on drop \
@@ -1086,12 +1222,11 @@ mod tests {
     }
 
     #[test]
-    fn stepped_step_timeout_drops_return_value_on_reaper_without_abort() {
-        struct SlowTls(Option<(Sender<()>, Receiver<()>)>);
+    fn stepped_step_timeout_rendezvous_drops_return_value_on_reaper() {
+        struct SlowTls(Option<Receiver<()>>);
         impl Drop for SlowTls {
             fn drop(&mut self) {
-                if let Some((started_tx, release_rx)) = self.0.take() {
-                    let _ = started_tx.send(());
+                if let Some(release_rx) = self.0.take() {
                     let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 }
             }
@@ -1103,51 +1238,157 @@ mod tests {
             }
         }
         thread_local! {
-            static SLOW_TLS_DROP_TRACKER: RefCell<Option<SlowTls>> = const { RefCell::new(None) };
+            static SLOW_TLS_RENDEZVOUS: RefCell<Option<SlowTls>> = const { RefCell::new(None) };
         }
 
-        let (tls_started_tx, tls_started_rx) = channel();
-        let (tls_release_tx, tls_release_rx) = channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_reaper = Arc::clone(&barrier);
+        let barrier_ctrl = Arc::clone(&barrier);
+        let (tls_release_tx, tls_release_rx) = channel::<()>();
+        let (reaper_id_tx, reaper_id_rx) = channel();
+        let (send_returned_tx, send_returned_rx) = channel();
+        let (send_after_tx, send_after_rx) = channel();
         let (drop_thread_tx, drop_thread_rx) = channel();
-        let (done_tx, done_rx) = channel();
-        let mut worker =
-            Stepped::new_with_patience(vec!["before_exit"], Duration::from_millis(50), move || {
-                SLOW_TLS_DROP_TRACKER.with_borrow_mut(|slot| {
-                    *slot = Some(SlowTls(Some((tls_started_tx, tls_release_rx))));
+
+        let reaper_hooks = ReaperSendHooks {
+            before_reply_send: Some(Box::new(move || {
+                let _ = reaper_id_tx.send(std::thread::current().id());
+                barrier_reaper.wait();
+            })),
+            after_reply_send: Some(Box::new(move || {
+                let _ = send_returned_tx.send(());
+                let _ = send_after_tx.send(());
+            })),
+        };
+        let ctrl_hooks = CtrlTimeoutHook {
+            after_recv_timeout: Some(Box::new(move || {
+                drop(tls_release_tx);
+                barrier_ctrl.wait();
+                // Zero-capacity rendezvous must block instead of buffering into result_rx.
+                assert!(matches!(
+                    send_returned_rx.recv_timeout(Duration::from_millis(50)),
+                    Err(RecvTimeoutError::Timeout)
+                ));
+            })),
+        };
+
+        let mut worker = Stepped::new_with_patience_and_hooks(
+            vec!["before_exit"],
+            Duration::from_millis(50),
+            move || {
+                SLOW_TLS_RENDEZVOUS.with_borrow_mut(|slot| {
+                    *slot = Some(SlowTls(Some(tls_release_rx)));
                 });
                 checkpoint("before_exit");
                 DropTracker(drop_thread_tx)
-            });
+            },
+            reaper_hooks,
+            ctrl_hooks,
+        );
 
         assert!(matches!(worker.step(), Progress::At("before_exit")));
-        let ctrl = std::thread::spawn(move || {
-            let ctrl_id = std::thread::current().id();
-            let err = catch_unwind(AssertUnwindSafe(move || {
-                let _ = worker.step();
-            }));
-            let _ = done_tx.send((ctrl_id, err));
-        });
-
-        tls_started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("worker must enter TLS destructor");
-        let (ctrl_id, err) = done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Stepped::step must time out instead of waiting for TLS destructor");
+        let ctrl_id = std::thread::current().id();
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            let _ = worker.step();
+        }));
         let msg = panic_message(err.unwrap_err());
         assert!(
             msg.contains("did not finish exiting within") && msg.contains("detaching thread"),
             "unexpected panic message: {msg}"
         );
-        // Release the TLS destructor only after step() dropped result_rx and panicked.
-        drop(tls_release_tx);
-        ctrl.join().unwrap();
+
+        let second = catch_unwind(AssertUnwindSafe(|| {
+            let _ = worker.step();
+        }));
+        assert!(
+            panic_message(second.unwrap_err()).contains("after a previous step timed out"),
+            "expected explicit post-timeout step panic"
+        );
+
+        let reaper_id = reaper_id_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reaper thread id");
+        send_after_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reaper send must finish after result_rx drops");
         let dropped_on = drop_thread_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("return value must be dropped");
-        assert_ne!(
-            dropped_on, ctrl_id,
-            "return value must be dropped on the reaper thread, not the controller thread"
+        assert_eq!(dropped_on, reaper_id);
+        assert_ne!(dropped_on, ctrl_id);
+    }
+
+    #[test]
+    fn stepped_drop_timeout_rendezvous_drops_panic_payload_on_reaper() {
+        struct PanicPayloadTracker(Sender<std::thread::ThreadId>);
+        impl Drop for PanicPayloadTracker {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_reaper = Arc::clone(&barrier);
+        let barrier_ctrl = Arc::clone(&barrier);
+        let (work_release_tx, work_release_rx) = channel::<()>();
+        let (reaper_id_tx, reaper_id_rx) = channel();
+        let (send_returned_tx, send_returned_rx) = channel();
+        let (send_after_tx, send_after_rx) = channel();
+        let (drop_thread_tx, drop_thread_rx) = channel();
+
+        let reaper_hooks = ReaperSendHooks {
+            before_reply_send: Some(Box::new(move || {
+                let _ = reaper_id_tx.send(std::thread::current().id());
+                barrier_reaper.wait();
+            })),
+            after_reply_send: Some(Box::new(move || {
+                let _ = send_returned_tx.send(());
+                let _ = send_after_tx.send(());
+            })),
+        };
+        let ctrl_hooks = CtrlTimeoutHook {
+            after_recv_timeout: Some(Box::new(move || {
+                drop(work_release_tx);
+                barrier_ctrl.wait();
+                // Zero-capacity rendezvous must block instead of buffering PanicPayload into done_rx.
+                assert!(matches!(
+                    send_returned_rx.recv_timeout(Duration::from_millis(50)),
+                    Err(RecvTimeoutError::Timeout)
+                ));
+            })),
+        };
+
+        let mut worker = Stepped::new_with_patience_and_hooks(
+            vec!["ready"],
+            Duration::from_millis(50),
+            move || {
+                checkpoint("ready");
+                let _ = work_release_rx.recv_timeout(Duration::from_secs(5));
+                std::panic::panic_any(PanicPayloadTracker(drop_thread_tx));
+            },
+            reaper_hooks,
+            ctrl_hooks,
         );
+
+        assert!(matches!(worker.step(), Progress::At("ready")));
+        let ctrl_id = std::thread::current().id();
+        let err = catch_unwind(AssertUnwindSafe(move || drop(worker)));
+        let msg = panic_message(err.unwrap_err());
+        assert!(
+            msg.contains("did not finish within") && msg.contains("on drop"),
+            "unexpected panic message: {msg}"
+        );
+
+        let reaper_id = reaper_id_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reaper thread id");
+        send_after_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reaper send must finish after done_rx drops");
+        let dropped_on = drop_thread_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panic payload must be dropped");
+        assert_eq!(dropped_on, reaper_id);
+        assert_ne!(dropped_on, ctrl_id);
     }
 }
