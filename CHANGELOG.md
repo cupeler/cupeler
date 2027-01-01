@@ -27,19 +27,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-validation, and clean-start oracle replay, failing closed with
   `Inconclusive("divergent replay ...")`. This may turn some `0.1.0`
   `Converged` results with hidden nondeterminism into `Inconclusive`.
-- `TraceWorld::worker_init` now runs on the calling thread at the start of
-  exploration as well as on workers, and parallel BFS stops claiming further
-  tasks in a level after a task panic while preserving lowest-index precedence.
-- Updated `cupeler` crate metadata (`description`, `keywords`) and bumped all
-  workspace packages, companion crates, and `deploy/deployment.yaml`
+- Parallel BFS now uses `AtomicUsize` work-stealing with index-ordered merging,
+  lowest-index panic/`Err` precedence, and early-stop claiming after a task
+  panic.
+- Updated `cupeler` crate metadata (`description`, `keywords`), crate-level
+  docs, and bumped all workspace packages, companion crates, `Dockerfile`
+  header example, and `deploy/deployment.yaml`
   (`ghcr.io/cupeler/cupeler:v0.2.0`) to `0.2.0`.
 
 ### Added
 
-- `cupeler::replay`: `TraceWorld`, `Transition`, `Exploration`, `ExploreError`
-  (with `overflow_step` and `first_unsafe_step`), `EqualFuturesConfig`,
-  `EqualFuturesReport`, `EqualFuturesError`, `replay_trace`, `trace_successors`,
-  `explore_trace`, `explore_trace_with_threads`, `check_equal_futures`, and
+- `cupeler::replay`: `TraceWorld` (including `worker_init`, run on the calling
+  thread at exploration start and on every worker), `Transition`,
+  `Exploration`, `ExploreError` (with `overflow_step` and `first_unsafe_step`),
+  `EqualFuturesConfig`, `EqualFuturesReport`, `EqualFuturesError`,
+  `replay_trace`, `trace_successors`, `explore_trace`,
+  `explore_trace_with_threads`, `check_equal_futures`, and
   `assert_equal_futures`.
 - `cupeler::progress`: `ProgressFailure`, `ProgressCounterexample`,
   `ProgressError`, and `check_progress` returning flat `Result<(), ProgressError>`
@@ -49,8 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cupeler::race`: `DEFAULT_PATIENCE`, `checkpoint`, `gate`, `Gate`,
   `GateGuard` (thread-bound `!Send + !Sync` RAII guard via `Rc<()>`), `Held`,
   `Progress`, and `Stepped` (dedicated reaper thread with per-variant
-  `ReaperCmd::{Return, Discard}`, off-thread `T::drop` disposal, bounded `Drop`
-  wait, immediate return on post-timeout `Drop`, explicit panic on post-timeout
+  `ReaperCmd::{Return, Discard}`, off-thread `T::drop` disposal including
+  `drop(result_rx)` on `step()` `Disconnected` timeout, bounded `Drop` wait,
+  immediate return on post-timeout `Drop`, explicit panic on post-timeout
   `step()`, and TLS-teardown-safe `try_with` in `checkpoint` and
   `GateGuard::drop`).
 - Standalone `packaging/cupeler-esr-deprecated/` deprecation-pointer crate for
@@ -60,14 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
   its self-loop fast path, returning `None` when `entry` is excluded.
-- `cupeler::race`: calling `checkpoint` or dropping a TLS-held `GateGuard`
-  during TLS destruction no longer panics/aborts; `Stepped::step()` drops the
-  reaper command sender before panicking on `Disconnected` timeout so `T::drop`
-  runs on the reaper thread; calling `Stepped::step()` after a caught timeout
-  panics explicitly instead of silently losing the pause.
-- `crates/cupeler/tests/replay_progress.rs`: replaced the time-sensitive
-  early-stop assertion in `task_panic_stops_claiming_further_tasks_in_level`
-  with a non-flaky bound under `RUST_BACKTRACE=1`.
 
 ## [0.1.0]
 

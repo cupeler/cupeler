@@ -383,8 +383,10 @@ impl<T: Send + 'static> Stepped<T> {
                     Ok(Ok(val)) => Progress::Done(val),
                     Ok(Err(payload)) => resume_unwind(payload),
                     Err(RecvTimeoutError::Timeout) => {
-                        // Drop the command sender before panicking so the reaper
-                        // disposes of any T off-thread rather than unwinding here.
+                        // Drop the reply receiver before panicking so the reaper's
+                        // send fails and disposes of any T off-thread rather than
+                        // delivering T to this thread while unwinding.
+                        drop(result_rx);
                         drop(reaper);
                         panic!(
                             "Stepped worker did not finish exiting within {:?} \
@@ -1081,5 +1083,71 @@ mod tests {
         // immediately without waiting another patience window or panicking.
         drop(worker);
         drop(release_tx);
+    }
+
+    #[test]
+    fn stepped_step_timeout_drops_return_value_on_reaper_without_abort() {
+        struct SlowTls(Option<(Sender<()>, Receiver<()>)>);
+        impl Drop for SlowTls {
+            fn drop(&mut self) {
+                if let Some((started_tx, release_rx)) = self.0.take() {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }
+        struct DropTracker(Sender<std::thread::ThreadId>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        thread_local! {
+            static SLOW_TLS_DROP_TRACKER: RefCell<Option<SlowTls>> = const { RefCell::new(None) };
+        }
+
+        let (tls_started_tx, tls_started_rx) = channel();
+        let (tls_release_tx, tls_release_rx) = channel();
+        let (drop_thread_tx, drop_thread_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let mut worker =
+            Stepped::new_with_patience(vec!["before_exit"], Duration::from_millis(50), move || {
+                SLOW_TLS_DROP_TRACKER.with_borrow_mut(|slot| {
+                    *slot = Some(SlowTls(Some((tls_started_tx, tls_release_rx))));
+                });
+                checkpoint("before_exit");
+                DropTracker(drop_thread_tx)
+            });
+
+        assert!(matches!(worker.step(), Progress::At("before_exit")));
+        let ctrl = std::thread::spawn(move || {
+            let ctrl_id = std::thread::current().id();
+            let err = catch_unwind(AssertUnwindSafe(move || {
+                let _ = worker.step();
+            }));
+            let _ = done_tx.send((ctrl_id, err));
+        });
+
+        tls_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter TLS destructor");
+        let (ctrl_id, err) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Stepped::step must time out instead of waiting for TLS destructor");
+        let msg = panic_message(err.unwrap_err());
+        assert!(
+            msg.contains("did not finish exiting within") && msg.contains("detaching thread"),
+            "unexpected panic message: {msg}"
+        );
+        // Release the TLS destructor only after step() dropped result_rx and panicked.
+        drop(tls_release_tx);
+        ctrl.join().unwrap();
+        let dropped_on = drop_thread_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("return value must be dropped");
+        assert_ne!(
+            dropped_on, ctrl_id,
+            "return value must be dropped on the reaper thread, not the controller thread"
+        );
     }
 }

@@ -1,9 +1,28 @@
-//! Generic, zero-dependency (`std`-only) MIP-0003 bounded Eventually Stable
-//! Reconciliation (ESR) verifier and state-space explorer.
+//! Generic, zero-dependency (`std`-only) bounded state-space verification
+//! library.
 //!
-//! `cupeler` verifies four core ESR properties plus optional invariants
-//! across any finite transition graph produced by an [`EsrModel`] or a
-//! non-`Clone` [`ReplayWorld`]:
+//! `cupeler` provides four cohesive verification tools with zero external
+//! dependencies and `#![forbid(unsafe_code)]`:
+//!
+//! - **MIP-0003 ESR verification** ([`model`], [`explore`], [`checker`],
+//!   [`projection`], [`scheduler`]): checks termination, quietness, stability,
+//!   clean-start convergence, and optional safety/resting invariants across any
+//!   finite transition graph produced by an [`EsrModel`] or a non-`Clone`
+//!   [`ReplayWorld`].
+//! - **Generic trace-replay exploration** ([`replay`]): explores non-`Clone`
+//!   harnesses via [`TraceWorld`] and deterministic prefix replay, returning
+//!   the full [`Exploration`] graph (or partial [`ExploreError`] preserving
+//!   `overflow_step`), plus bounded key-abstraction soundness checks
+//!   ([`check_equal_futures`], [`assert_equal_futures`]).
+//! - **Progress-after-inputs-stop verdicts** ([`progress`]): checks domain
+//!   `is_good`, `edge_violation`, and `forbidden_at_rest` policies over a
+//!   [`CheckGraph`] with flat `Result<(), ProgressError>`.
+//! - **Deterministic OS-thread interleaving** ([`race`]): drives unmodified
+//!   production code built on real `std::sync` primitives at named
+//!   [`race::checkpoint`] points via thread-bound [`race::Gate`] /
+//!   [`race::GateGuard`] and reaper-backed [`race::Stepped`] workers.
+//!
+//! # ESR Properties Verified
 //!
 //! 1. **Termination (no fairness assumption):** Every cycle of system edges
 //!    lies inside a closed resting strongly connected component and includes at

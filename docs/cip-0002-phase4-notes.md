@@ -2,7 +2,7 @@
 
 - **Branch:** `antigravity/cip-0002-phase4-release-v0.2.0`
 - **Base Commit:** `main` (`8d812e0e93b89b85217d7bfa862f280c8bc2f801`)
-- **Phase 0 Rename Commit (`<PHASE0_MAIN_SHA>`):** `9f0b6614c2a0c9447e534bc386d304c00bfb9809`
+- **Phase 0 Rename Commit:** `9f0b6614c2a0c9447e534bc386d304c00bfb9809`
 - **Design Doc:** [`docs/cip-0002-trace-replay.md`](cip-0002-trace-replay.md) (§2.4, §3.3, §4, §6, §7 Phase 4)
 - **Previous Phase Notes:** [`docs/cip-0002-phase3-notes.md`](cip-0002-phase3-notes.md)
 
@@ -21,24 +21,24 @@
     - `worker_init` returns `Box<dyn Fn() + Send + Sync + 'static>` (owned captures, idempotent).
     - Add wildcard arms for `#[non_exhaustive]` result/error/config types.
 
-## 2. PR #27 Non-Blocking Review Follow-Ups Closed
+## 2. PR #27 & PR #28 Review Follow-Ups Closed
 
-All 5 non-blocking review findings from Claude's PR #27 review plus the CIP-0002 §3.3 & §4 updates and `Gate::install` rustdoc warning are included in `v0.2.0`:
+All 5 non-blocking review findings from Claude's PR #27 review, the PR #28 follow-ups, the CIP-0002 §3.3 & §4 updates, and the `Gate::install` / `lib.rs` rustdoc updates are included in `v0.2.0`:
 
-- **`PRRT_kwDOWTgljc7K-fxj` (`crates/cupeler/tests/replay_progress.rs`):** Replaced the time-sensitive `(1..=8)` assertion in `task_panic_stops_claiming_further_tasks_in_level` with `(1..TOTAL)` (`TOTAL = 100`, 20ms per-task sleep) so `RUST_BACKTRACE=1` printing cannot flake while removing `next_ref.store(...)` still fails (`calls == TOTAL`). Verified with `RUST_BACKTRACE=1`.
+- **`PRRT_kwDOWTgljc7K-fxj` / `PRRT_kwDOWTgljc7LBB54` (`crates/cupeler/tests/replay_progress.rs`):** Updated `task_zero_panic_stops_other_workers_from_claiming_slow_tasks` to use `TOTAL = 1_000`, `max_states: 2_000`, and `(1..TOTAL).contains(&calls)` so `RUST_BACKTRACE=1` cannot flake while removing `next_ref.store(...)` still fails (`calls == TOTAL`). Restored `task_panic_stops_claiming_further_tasks_in_level` to its original `(1..=8)` setup. Verified with `RUST_BACKTRACE=1`.
 - **`PRRT_kwDOWTgljc7K-fxm` (`crates/cupeler/src/race.rs`):** Switched `STOPS` and `GATES` lookups in `checkpoint` and `GATES` cleanup in `GateGuard::drop` to `try_with`, treating `AccessError` as nothing installed so TLS teardown cannot abort. Added regression tests `checkpoint_during_tls_teardown_is_noop` and `gate_guard_dropped_during_tls_teardown_does_not_abort`.
-- **`PRRT_kwDOWTgljc7K-fxr` (`crates/cupeler/src/race.rs`):** On `Disconnected` timeout in `Stepped::step()`, dropped `reaper` before calling `panic!` so `T::drop` runs on the reaper thread rather than unwinding on the controller, and removed the dead `self.step_timed_out = true` store on that already-taken-reaper branch.
+- **`PRRT_kwDOWTgljc7K-fxr` / `PRRT_kwDOWTgljc7LBB5x` (`crates/cupeler/src/race.rs`):** On `Disconnected` timeout in `Stepped::step()`, dropped **both** `result_rx` and `reaper` before calling `panic!` so the reaper's `send(outcome)` fails and `T::drop` runs on the reaper thread rather than unwinding on the controller, and removed the dead `self.step_timed_out = true` store on that already-taken-reaper branch. Added regression test `stepped_step_timeout_drops_return_value_on_reaper_without_abort`.
 - **`PRRT_kwDOWTgljc7K-fxs` (`crates/cupeler/src/race.rs`):** Panicked explicitly at the start of `Stepped::step()` when `self.step_timed_out` is set instead of silently sending another release, updated `Stepped` docs to document immediate return on post-timeout `Drop`, and added `stepped_step_after_timeout_panics_and_drop_returns_immediately`.
 - **`PRRT_kwDOWTgljc7K-fxw` (`crates/cupeler/src/race.rs`):** Refactored `ReaperCmd<T>` so each variant carries its own reply sender (`Return(Sender<std::thread::Result<T>>)` and `Discard { suppress_panic: bool, done: Sender<Option<PanicPayload>> }`), collapsing `ReaperHandle<T>` to `Sender<ReaperCmd<T>>` with no unused channels.
-- **`Gate::install` rustdoc (`crates/cupeler/src/race.rs`):** Added a `# Pitfall: do not discard the returned guard` section warning against `let _ = gate.install();` and `.for_each(|gate| { gate.install(); })`.
+- **`Gate::install` & `lib.rs` rustdoc (`crates/cupeler/src/{race,lib}.rs`):** Added `# Pitfall: do not discard the returned guard` on `Gate::install` and expanded `lib.rs` crate-level docs (the `0.2.0` docs.rs front page) to introduce `replay`, `progress`, and `race` alongside ESR.
 - **CIP-0002 §3.3 & §4 (`docs/cip-0002-trace-replay.md`):** Updated §3.3 to describe the dedicated reaper thread, `ReaperCmd::{Return, Discard}`, off-thread `T::drop` disposal, and post-timeout `step()`/`Drop` behavior; updated §4 with the Phase 4a `minkgw` files.
 
 ## 3. Release Metadata & Documentation Updates (`0.2.0`)
 
 - `Cargo.toml`: bumped `[workspace.package].version` and all 8 internal `[workspace.dependencies]` entries from `0.1.0` to `0.2.0`.
 - `crates/cupeler/Cargo.toml`: updated `description` and `keywords` (`["verification", "model-checking", "esr", "trace-replay", "concurrency"]`).
-- `deploy/deployment.yaml`: updated container image tag to `ghcr.io/cupeler/cupeler:v0.2.0`.
-- `CHANGELOG.md`: converted `## [Unreleased]` to `## [0.2.0] - 2026-12-31` documenting the `cupeler-esr` → `cupeler` rename, `ReplayWorld: TraceWorld` split (`E0599` note), key-visible divergent-replay `Inconclusive` check, `shortest_cycle` fix, new `graph`/`replay`/`progress`/`race` APIs, PR #27 follow-ups, and terminal `cupeler-esr 0.2.0` deprecation pointer.
+- `deploy/deployment.yaml` and `Dockerfile` header comment: updated container image tag to `ghcr.io/cupeler/cupeler:v0.2.0`.
+- `CHANGELOG.md`: converted `## [Unreleased]` to `## [0.2.0] - 2026-12-31` documenting the `cupeler-esr` → `cupeler` rename, `ReplayWorld: TraceWorld` split (`E0599` note), key-visible divergent-replay `Inconclusive` check, `shortest_cycle` fix (the sole `0.1.0`-visible entry under `### Fixed`), new `graph`/`replay`/`progress`/`race` APIs, and terminal `cupeler-esr 0.2.0` deprecation pointer.
 - `README.md`, `crates/cupeler/README.md`, `crates/cupeler-{k8s-model,kube-runtime,kine-harness}/README.md`, and `docs/minkgw-adoption-guide.md`: updated to `0.2.0` / `cupeler`, removed the temporary `0.1.0` companion-crate incompatibility caveat, and added Phase 4a migration tips.
 
 ## 4. `packaging/cupeler-esr-deprecated/` Verification
@@ -53,30 +53,29 @@ All 5 non-blocking review findings from Claude's PR #27 review plus the CIP-0002
 
 ## 5. Verification Results
 
-- `cargo check --workspace --all-targets --all-features`: PASS (12.89s)
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: PASS
-- `RUST_BACKTRACE=1 cargo test -p cupeler --test replay_progress task_panic_stops_claiming_further_tasks_in_level --locked`: PASS (1 passed in 0.18s)
-- `cargo test --workspace --all-targets --all-features --locked`: PASS (**481 passed, 0 failed, 1 ignored**; `cupeler` lib: 59 passed, `esr_mutations`: 47 passed, `replay_progress`: 14 passed)
+- `RUST_BACKTRACE=1 cargo test -p cupeler --test replay_progress task_zero_panic_stops_other_workers_from_claiming_slow_tasks --locked`: PASS (1 passed in 0.14s)
+- `cargo test --workspace --all-targets --all-features --locked`: PASS (**482 passed, 0 failed, 1 ignored**; `cupeler` lib: 60 passed, `esr_mutations`: 47 passed, `replay_progress`: 14 passed)
 - `cargo test --workspace --doc --all-features --locked`: PASS (**2 passed, 0 failed, 1 ignored**)
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked`: PASS (zero warnings, zero `output filename collision`)
-- `cargo coverage --locked`: PASS (**92.01%** lines, `35,580 / 38,671`; `race.rs`: 97.05% lines / 100.00% functions, `progress.rs`: 87.82% lines, `explore.rs`: 87.94% lines / 100.00% functions, `replay.rs`: 69.34% lines, `graph.rs`: 97.93% lines)
-- `cargo llvm-cov clean --workspace && cargo coverage-verified --locked -- esr_model:: reconciler::tests::`: PASS (**92.05%** lines, `2,871 / 3,119`, `98.22%` functions, 75 passed in 56.78s)
-- `cargo build --release --locked --bin cupeler && ./target/release/cupeler version`: PASS (`cupeler 0.2.0`)
-- `cargo tree -p cupeler -e normal --locked`: PASS (`cupeler v0.2.0` only — zero external dependencies)
-- `sh scripts/ci/extract-changelog.sh 0.2.0 CHANGELOG.md >/dev/null`: PASS (and `0.1.0` PASS)
+- `cargo coverage --locked`: PASS (**92.03%** lines, `35,637 / 38,722`; `race.rs`: 97.13% lines / 100.00% functions, `progress.rs`: 87.82% lines, `explore.rs`: 87.94% lines / 100.00% functions, `replay.rs`: 69.34% lines, `graph.rs`: 97.93% lines)
+- `cargo llvm-cov clean --workspace && cargo coverage-verified --locked -- esr_model:: reconciler::tests::`: PASS (**92.05%** lines, `2,871 / 3,119`, `98.22%` functions, 75 passed in 58.02s)
 - `cargo publish --dry-run --locked -p cupeler -p cupeler-k8s-model -p cupeler-kube-runtime -p cupeler-kine-harness`: PASS (all 4 crates packaged and dry-run verified)
-- Offline external consumer smoke build (`.github/workflows/ci.yml` script): PASS (3/3 consumer tests, standalone `cupeler-k8s-model --all-features`: 18/18 unit + 30/30 integration, zero feature leaks, identical `LICENSE`)
+- `sh scripts/ci/extract-changelog.sh 0.2.0 CHANGELOG.md >/dev/null`: PASS (and `0.1.0` PASS)
 
 ## 6. Post-Merge `v0.2.0` Release & Deprecation-Pointer Checklist
 
 1. Merge this PR to `main` and wait for green `main` CI.
-2. Push tag `v0.2.0` on the merged `main` commit. Verify `release.yml` succeeds across `verify`, `build-binaries`, `merge-image`, and OIDC `publish-crates` for all 4 crates in topological order (`cupeler` → `cupeler-k8s-model` → `cupeler-kube-runtime` → `cupeler-kine-harness`).
-3. Verify `cupeler 0.2.0` is live on crates.io and `ghcr.io/cupeler/cupeler:v0.2.0` is live on GHCR.
-4. From the clean `v0.2.0` commit, run:
+2. **Pre-tag checks (`PRRT_kwDOWTgljc7LBB5_`):**
+   - Confirm the **`CARGO_REGISTRY_TOKEN`** repository secret is deleted (`release.yml` prefers it over OIDC whenever set, so a stale/revoked token would fail `publish-crates` after the image is already public).
+   - Confirm **Trusted Publishing** (`cupeler/cupeler`, `release.yml`, blank environment) is configured on **all four** crates: `cupeler`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness`.
+3. Push tag `v0.2.0` on the merged `main` commit (tag promptly after merge since `deploy/deployment.yaml` names `v0.2.0`). Verify `release.yml` succeeds across `verify`, `build-binaries`, `build-image`, `merge-image`, `github-release`, and OIDC `publish-crates` for all 4 crates in topological order (`cupeler` → `cupeler-k8s-model` → `cupeler-kube-runtime` → `cupeler-kine-harness`).
+4. Verify `cupeler 0.2.0` is live on crates.io and `ghcr.io/cupeler/cupeler:v0.2.0` is live on GHCR.
+5. From the clean `v0.2.0` commit, run:
    - `cargo publish --dry-run --manifest-path packaging/cupeler-esr-deprecated/Cargo.toml`
    - External consumer fixture check against `packaging/cupeler-esr-deprecated/`.
-5. Publish terminal un-yanked `cupeler-esr 0.2.0` using a separate short-lived `publish-update` token scoped strictly to `cupeler-esr` (temporarily allowing token publishing if Trusted-Publishing-only is enabled, then re-locking afterward).
-6. **Do NOT yank `cupeler-esr 0.1.0`** (published `cupeler-k8s-model 0.1.0` and `cupeler-kine-harness 0.1.0` depend on `cupeler-esr ^0.1.0`).
-7. Revoke the `publish-update` token and **remove the `release.yml` Trusted Publisher entry from `cupeler-esr`** on crates.io so `release.yml` cannot publish it again.
-8. Run a fresh consumer resolution check for `cupeler-k8s-model = "=0.1.0"` in a clean temporary crate with no workspace `Cargo.lock` and no `[patch.crates-io]`, confirming it resolves `cupeler-esr 0.1.0` cleanly.
+6. Publish terminal un-yanked `cupeler-esr 0.2.0` using a separate short-lived `publish-update` token scoped strictly to `cupeler-esr` (temporarily allowing token publishing if Trusted-Publishing-only is enabled, then re-locking afterward).
+7. **Do NOT yank `cupeler-esr 0.1.0`** (published `cupeler-k8s-model 0.1.0` and `cupeler-kine-harness 0.1.0` depend on `cupeler-esr ^0.1.0`).
+8. Revoke the `publish-update` token and **remove the `release.yml` Trusted Publisher entry from `cupeler-esr`** on crates.io so `release.yml` cannot publish it again.
+9. Run a fresh consumer resolution check for `cupeler-k8s-model = "=0.1.0"` in a clean temporary crate with no workspace `Cargo.lock` and no `[patch.crates-io]`, confirming it resolves `cupeler-esr 0.1.0` cleanly.
