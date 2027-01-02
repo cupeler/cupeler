@@ -50,7 +50,7 @@ pub enum ChildOwnership {
     None,
     /// Strongly owned child (via selector or controller ownerReference); eligible for stripping and delete remediation.
     Strong,
-    /// Matched solely via explicit `spec.discovery.fieldManagers`; stripped from seed but never auto-deleted from prod.
+    /// Matched via explicit `spec.discovery.fieldManagers`, or owned by an object that is; stripped from seed but never auto-deleted from prod.
     ManagerOnly,
 }
 
@@ -664,12 +664,80 @@ pub fn classify_child_ownership(
     }
 }
 
-/// Classifies all objects in `prod` with transitive `ChildOwnership::Strong`
-/// resolution across multi-hop operator hierarchies (`RootCR -> Child1 -> Child2`)
-/// while unconditionally excluding built-in subcontroller edges, namespaces,
-/// noise resources, and `recovery_evidence` objects.
+/// Child whose ownership depends on objects that are still being classified.
+struct PendingChild<'a> {
+    key: &'a ObjectKey,
+    uid: Option<&'a str>,
+    /// Live owners not yet attributed to the target operator.
+    unattributed_owners: usize,
+    owns_via_deleted_input: bool,
+    is_explicit_manager_only: bool,
+}
+
+/// Transitive ownership resolution over the children that
+/// [`preclassify_object`] could not settle alone.
+#[derive(Default)]
+struct OwnershipResolver<'a> {
+    classifications: BTreeMap<ObjectKey, ChildOwnership>,
+    attributed_uids: BTreeSet<String>,
+    /// Attributed objects whose dependents have not been revisited yet.
+    queue: std::collections::VecDeque<String>,
+    pending: Vec<PendingChild<'a>>,
+    controlled_by: BTreeMap<String, Vec<usize>>,
+    owned_by: BTreeMap<String, Vec<usize>>,
+}
+
+impl OwnershipResolver<'_> {
+    fn attribute(&mut self, key: &ObjectKey, uid: Option<&str>, ownership: ChildOwnership) {
+        self.classifications.insert(key.clone(), ownership);
+        if let Some(uid) = uid
+            && self.attributed_uids.insert(uid.to_string())
+        {
+            self.queue.push_back(uid.to_string());
+        }
+    }
+
+    fn attribute_pending(&mut self, idx: usize, ownership: ChildOwnership) {
+        let PendingChild { key, uid, .. } = self.pending[idx];
+        if !self.classifications.contains_key(key) {
+            self.attribute(key, uid, ownership);
+        }
+    }
+
+    /// Drains the queue, attributing children as `ownership` when their
+    /// controller is attributed, or when all their live owners are and
+    /// `has_evidence` says that the target created them.
+    fn propagate(
+        &mut self,
+        ownership: ChildOwnership,
+        has_evidence: impl Fn(&PendingChild<'_>) -> bool,
+    ) {
+        while let Some(owner_uid) = self.queue.pop_front() {
+            for idx in self.controlled_by.remove(&owner_uid).unwrap_or_default() {
+                self.attribute_pending(idx, ownership);
+            }
+            for idx in self.owned_by.remove(&owner_uid).unwrap_or_default() {
+                let child = &mut self.pending[idx];
+                child.unattributed_owners -= 1;
+                if child.unattributed_owners == 0 && has_evidence(child) {
+                    self.attribute_pending(idx, ownership);
+                }
+            }
+        }
+    }
+}
+
+/// Classifies all objects in `prod` with transitive resolution across multi-hop
+/// operator hierarchies (`RootCR -> Child1 -> Child2`) while unconditionally
+/// excluding built-in subcontroller edges, namespaces, noise resources, and
+/// `recovery_evidence` objects.
 ///
-/// Builds a reverse ownership index in a single pass and propagates strong
+/// Children below a [`ChildOwnership::ManagerOnly`] object are attributed by the
+/// same rules as those below a [`ChildOwnership::Strong`] one, but stay
+/// `ManagerOnly`, so weaker evidence never makes an object eligible for
+/// deletion.
+///
+/// Builds a reverse ownership index in a single pass and propagates attributed
 /// parent UIDs via a FIFO queue (`O(N + E)` even on reverse-sorted chains or
 /// owner-reference cycles).
 #[must_use]
@@ -681,40 +749,23 @@ pub fn classify_all_children(
     extra_selectors: &[ChildSelector],
     recovery_evidence: &[ChildSelector],
 ) -> BTreeMap<ObjectKey, ChildOwnership> {
-    struct Candidate<'a> {
-        key: &'a ObjectKey,
-        obj: &'a StoredObject,
-        uid: Option<&'a str>,
-        has_managed_fields: bool,
-        live_non_root_refs: Vec<String>,
-        blocking_live_refs: usize,
-        is_strong: bool,
-    }
-
-    let mut strong_parent_uids = root_input_uids.clone();
-    let mut classifications: BTreeMap<ObjectKey, ChildOwnership> = BTreeMap::new();
-    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut candidates: Vec<Candidate<'_>> = Vec::new();
-    let mut ctrl_children_by_parent: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut deleted_input_blockers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut resolver = OwnershipResolver {
+        attributed_uids: root_input_uids.clone(),
+        ..OwnershipResolver::default()
+    };
 
     for (key, obj) in &prod.objects {
         match preclassify_object(
             obj,
-            &strong_parent_uids,
+            &resolver.attributed_uids,
             all_live_uids,
             footprint,
             extra_selectors,
             recovery_evidence,
         ) {
-            ObjectOwnershipPrecheck::Excluded => continue,
+            ObjectOwnershipPrecheck::Excluded => {}
             ObjectOwnershipPrecheck::StrongImmediate => {
-                classifications.insert(key.clone(), ChildOwnership::Strong);
-                if let Some(uid) = obj.uid()
-                    && strong_parent_uids.insert(uid.to_string())
-                {
-                    queue.push_back(uid.to_string());
-                }
+                resolver.attribute(key, obj.uid(), ChildOwnership::Strong);
             }
             ObjectOwnershipPrecheck::Pending {
                 has_managed_fields,
@@ -722,91 +773,41 @@ pub fn classify_all_children(
                 live_non_root_refs,
                 owns_via_deleted_input,
             } => {
-                let idx = candidates.len();
-                for parent_uid in live_ctrl_parents {
-                    ctrl_children_by_parent
-                        .entry(parent_uid)
-                        .or_default()
-                        .push(idx);
-                }
-                let blocking_live_refs = if owns_via_deleted_input {
-                    for blocker_uid in &live_non_root_refs {
-                        deleted_input_blockers
-                            .entry(blocker_uid.clone())
-                            .or_default()
-                            .push(idx);
-                    }
-                    live_non_root_refs.len()
-                } else {
-                    0
-                };
-                candidates.push(Candidate {
+                let idx = resolver.pending.len();
+                resolver.pending.push(PendingChild {
                     key,
-                    obj,
                     uid: obj.uid(),
-                    has_managed_fields,
-                    live_non_root_refs,
-                    blocking_live_refs,
-                    is_strong: false,
+                    unattributed_owners: live_non_root_refs.len(),
+                    owns_via_deleted_input,
+                    is_explicit_manager_only: is_explicit_manager_only(
+                        obj,
+                        has_managed_fields,
+                        footprint,
+                    ),
                 });
-            }
-        }
-    }
-
-    while let Some(parent_uid) = queue.pop_front() {
-        if let Some(child_indices) = ctrl_children_by_parent.remove(&parent_uid) {
-            for idx in child_indices {
-                let cand = &mut candidates[idx];
-                if !cand.is_strong {
-                    cand.is_strong = true;
-                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
-                    if let Some(uid) = cand.uid
-                        && strong_parent_uids.insert(uid.to_string())
-                    {
-                        queue.push_back(uid.to_string());
-                    }
+                for uid in live_ctrl_parents {
+                    resolver.controlled_by.entry(uid).or_default().push(idx);
                 }
-            }
-        }
-        if let Some(blocked_indices) = deleted_input_blockers.remove(&parent_uid) {
-            for idx in blocked_indices {
-                let cand = &mut candidates[idx];
-                if cand.is_strong || cand.blocking_live_refs == 0 {
-                    continue;
-                }
-                cand.blocking_live_refs -= 1;
-                if cand.blocking_live_refs == 0 {
-                    cand.is_strong = true;
-                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
-                    if let Some(uid) = cand.uid
-                        && strong_parent_uids.insert(uid.to_string())
-                    {
-                        queue.push_back(uid.to_string());
-                    }
+                for uid in live_non_root_refs {
+                    resolver.owned_by.entry(uid).or_default().push(idx);
                 }
             }
         }
     }
 
-    if !footprint.explicit_field_managers.is_empty() {
-        for cand in &candidates {
-            if cand.is_strong || !cand.has_managed_fields {
-                continue;
-            }
-            if cand
-                .live_non_root_refs
-                .iter()
-                .any(|uid| !strong_parent_uids.contains(uid))
-            {
-                continue;
-            }
-            if is_explicit_manager_only(cand.obj, cand.has_managed_fields, footprint) {
-                classifications.insert(cand.key.clone(), ChildOwnership::ManagerOnly);
-            }
+    // Settle everything strongly owned first, so that weaker evidence only ever
+    // applies to what is left.
+    resolver.propagate(ChildOwnership::Strong, |child| child.owns_via_deleted_input);
+    for idx in 0..resolver.pending.len() {
+        let child = &resolver.pending[idx];
+        if child.unattributed_owners == 0 && child.is_explicit_manager_only {
+            resolver.attribute_pending(idx, ChildOwnership::ManagerOnly);
         }
     }
-
-    classifications
+    resolver.propagate(ChildOwnership::ManagerOnly, |child| {
+        child.owns_via_deleted_input || child.is_explicit_manager_only
+    });
+    resolver.classifications
 }
 
 /// Returns all object keys in `prod` classified as [`ChildOwnership::Strong`]
@@ -1916,5 +1917,70 @@ mod tests {
             owned_shared.contains(&frame_only_cr),
             "RBAC-discovered WholeStatus CR keys remain attributed including frame-only keys"
         );
+    }
+
+    /// Objects recognized only by field manager pass ownership on like any other
+    /// child, but never become eligible for deletion.
+    #[test]
+    fn manager_only_ownership_carries_down_owner_chains() {
+        let cm_gvr = GvrSelector::core("v1", "configmaps");
+        let mut prod = ClusterSnapshot::default();
+        // `(name, field managers, owners as (name, controller))`. Each child sorts
+        // before its parent, so one pass in key order cannot be enough.
+        let mut insert = |name: &str, managers: &[&str], owners: &[(&str, bool)]| {
+            let managers: Vec<_> = managers.iter().map(|m| json!({"manager": m})).collect();
+            let owners: Vec<_> = owners
+                .iter()
+                .map(|(owner, controller)| {
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": owner,
+                        "uid": format!("uid-{owner}"),
+                        "controller": controller,
+                    })
+                })
+                .collect();
+            prod.insert(StoredObject::new(
+                ObjectKey::namespaced(cm_gvr.clone(), "apps", name),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": name,
+                        "namespace": "apps",
+                        "uid": format!("uid-{name}"),
+                        "managedFields": managers,
+                        "ownerReferences": owners,
+                    }
+                }),
+            ));
+        };
+        insert("z-parent", &["op"], &[]);
+        insert("y-child", &["op"], &[("z-parent", true)]);
+        // A controller reference is enough, as it is below a strong child.
+        insert("x-edited-grandchild", &["op", "user"], &[("y-child", true)]);
+        insert("w-linked", &["op"], &[("x-edited-grandchild", false)]);
+
+        insert("external", &["user"], &[]);
+        insert("edited-linked", &["op", "user"], &[("z-parent", false)]);
+        insert("made-by-other", &["user"], &[("z-parent", true)]);
+        let external_and_parent = [("external", true), ("z-parent", false)];
+        insert("held-by-external", &["op"], &external_and_parent);
+        insert("cycle-a", &["op"], &[("cycle-b", true)]);
+        insert("cycle-b", &["op"], &[("cycle-a", true)]);
+
+        let fp = DiscoveredFootprint {
+            output_gvrs: BTreeSet::from([cm_gvr.clone()]),
+            explicit_field_managers: BTreeSet::from(["op".into()]),
+            ..DiscoveredFootprint::default()
+        };
+        let live_uids = crate::sanitize::collect_all_live_uids(&prod);
+        let classified = classify_all_children(&prod, &BTreeSet::new(), &live_uids, &fp, &[], &[]);
+        let expected = ["w-linked", "x-edited-grandchild", "y-child", "z-parent"].map(|name| {
+            let key = ObjectKey::namespaced(cm_gvr.clone(), "apps", name);
+            (key, ChildOwnership::ManagerOnly)
+        });
+        assert_eq!(classified, BTreeMap::from(expected));
     }
 }

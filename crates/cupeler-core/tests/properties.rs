@@ -300,8 +300,7 @@ proptest! {
     #[test]
     fn children_of_stripped_children_are_stripped(setup in setup(), prod in cluster()) {
         let seed = setup.sanitize(&prod);
-        // Objects recognized only by field manager do not pass ownership on.
-        let stripped = seed.stripped_children.difference(&seed.manager_only_stripped);
+        let stripped = seed.stripped_children.iter();
         let uids: BTreeSet<_> = stripped.filter_map(|key| prod.objects[key].uid()).collect();
         for key in seed.objects.keys() {
             let object = &prod.objects[key];
@@ -386,6 +385,7 @@ proptest! {
         for step in &plan.executable_steps {
             if let RemediationStep::ScrubOrphanedObject { key, preconditions } = step {
                 let object = prod.get(key).expect("deletes a live object");
+                prop_assert!(!seed.manager_only_stripped.contains(key), "deletes {key}");
                 prop_assert!(may_delete(&prod, object, prod.objects.len()), "deletes {key}");
                 prop_assert_eq!(preconditions.uid.as_deref(), object.uid());
             }

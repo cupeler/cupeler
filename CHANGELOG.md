@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
   its self-loop fast path, returning `None` when `entry` is excluded.
+- Children of an object recognized only through `spec.discovery.fieldManagers`
+  are now stripped from the clean-start seed like the object itself. They used to
+  stay behind without their fields, so a leftover one was reported as
+  `SpecMismatch`, and `Remediate` mode fenced and restarted the target without
+  being able to fix it. Such leftovers are now reported and never deleted.
 
 ## [0.1.0]
 

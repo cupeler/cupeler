@@ -220,7 +220,11 @@ mod tests {
     use cupeler_types::{DiffPolicy, GvrSelector, TargetRef};
     use serde_json::json;
 
+    use crate::diff::diff_observables;
+    use crate::discovery::DiscoveredFootprint;
+    use crate::sanitize::sanitize_snapshot;
     use crate::snapshot::StoredObject;
+    use std::collections::BTreeSet;
 
     fn spec_with_mode(mode: AssayMode) -> CupelSpec {
         CupelSpec {
@@ -593,5 +597,58 @@ mod tests {
                 "recoveryEvidence divergence {kind:?} must remain report-only"
             );
         }
+    }
+
+    /// Restarting the target cannot remove an object that remediation will not
+    /// delete, so a leftover chain must be reported without an outage.
+    #[test]
+    fn orphaned_manager_only_chain_is_reported_without_an_outage() {
+        let object = |name: &str, owners: serde_json::Value| {
+            StoredObject::new(
+                ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", name),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": name,
+                        "namespace": "apps",
+                        "uid": format!("uid-{name}"),
+                        "managedFields": [{
+                            "manager": "op",
+                            "operation": "Apply",
+                            "apiVersion": "v1",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": {"f:data": {"f:k": {}}}
+                        }],
+                        "ownerReferences": owners,
+                    },
+                    "data": {"k": "v"}
+                }),
+            )
+        };
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(object("parent", json!([])));
+        let parent = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "parent", "uid": "uid-parent", "controller": true});
+        prod.insert(object("child", json!([parent])));
+
+        let mut spec = spec_with_mode(AssayMode::Remediate);
+        spec.discovery.field_managers = vec!["op".into()];
+        let footprint = DiscoveredFootprint {
+            output_gvrs: BTreeSet::from([GvrSelector::core("v1", "configmaps")]),
+            explicit_field_managers: BTreeSet::from(["op".into()]),
+            ..DiscoveredFootprint::default()
+        };
+        let seed = sanitize_snapshot(&prod, &footprint, &spec);
+        // The target no longer creates either object.
+        let shadow = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+
+        let divergences = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
+        let kinds: Vec<_> = divergences.iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, [DivergenceKind::MissingInShadow; 2]);
+        let plan = plan_divergence_remediation(&divergences, &seed, &prod, &spec);
+        assert_eq!(plan.recommended_action, RemediationActionKind::None);
+        assert!(plan.executable_steps.is_empty());
     }
 }
