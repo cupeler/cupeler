@@ -375,6 +375,156 @@ class PrepareReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_release_mod.prepare_release(root, "0.3.0-rc.1", "2027-01-05")
 
+    def test_prepare_major_1_0_0_and_post_1_0_bumps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self._copy_fixture(pathlib.Path(tmpdir))
+            self._init_git(root)
+
+            res1 = prepare_release_mod.prepare_release(root, "major", "2027-01-05")
+            self.assertEqual(res1["version"], "1.0.0")
+            for crate in release_lib.PUBLISHED_CRATES:
+                readme = (root / "crates" / crate / "README.md").read_text(encoding="utf-8")
+                self.assertIn("SemVer (`1.0.0`)", readme)
+                self.assertIn("bumps (`1.x.y`)", readme)
+                self.assertNotIn("Pre-1.0 SemVer", readme)
+
+            res2 = prepare_release_mod.prepare_release(root, "minor", "2027-01-06")
+            self.assertEqual(res2["version"], "1.1.0")
+            self.assertIn(
+                "SemVer (`1.1.0`)", (root / "crates/cupeler/README.md").read_text(encoding="utf-8")
+            )
+
+            res3 = prepare_release_mod.prepare_release(root, "major", "2027-01-07")
+            self.assertEqual(res3["version"], "2.0.0")
+            self.assertIn(
+                "bumps (`2.x.y`)", (root / "crates/cupeler/README.md").read_text(encoding="utf-8")
+            )
+
+    def test_require_current_tagged_rejects_untagged_without_mutating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self._copy_fixture(pathlib.Path(tmpdir))
+            self._init_git(root)
+            subprocess.run(["git", "tag", "-d", "v0.2.0"], cwd=root, check=True)
+            cargo_before = (root / "Cargo.toml").read_text(encoding="utf-8")
+            changelog_before = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "has no tag 'v0.2.0' yet"):
+                prepare_release_mod.prepare_release(
+                    root, "patch", "2027-01-05", require_current_tagged=True
+                )
+            self.assertEqual((root / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
+            self.assertEqual((root / "CHANGELOG.md").read_text(encoding="utf-8"), changelog_before)
+
+            subprocess.run(["git", "tag", "v0.2.0"], cwd=root, check=True)
+            subprocess.run(["git", "tag", "v0.2.1"], cwd=root, check=True)
+            with self.assertRaisesRegex(ValueError, "target tag 'v0.2.1' already exists"):
+                prepare_release_mod.prepare_release(
+                    root, "patch", "2027-01-05", require_current_tagged=True
+                )
+            self.assertEqual((root / "Cargo.toml").read_text(encoding="utf-8"), cargo_before)
+
+    def test_prepare_stable_after_prerelease_drafts_from_last_stable_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self._copy_fixture(pathlib.Path(tmpdir))
+            self._init_git(root)
+            # Clear [Unreleased] so both releases draft from git history.
+            changelog_path = root / "CHANGELOG.md"
+            text = changelog_path.read_text(encoding="utf-8")
+            text = text[text.index("## [0.2.0]") :]
+            changelog_path.write_text("# Changelog\n\n## [Unreleased]\n\n" + text, encoding="utf-8")
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: clear unreleased"], cwd=root, check=True)
+
+            prepare_release_mod.prepare_release(root, "0.3.0-rc.1", "2027-01-04")
+            subprocess.run(["git", "add", "-u"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore(release): prepare v0.3.0-rc.1"], cwd=root, check=True)
+            subprocess.run(["git", "tag", "v0.3.0-rc.1"], cwd=root, check=True)
+
+            res = prepare_release_mod.prepare_release(root, "0.3.0", "2027-01-05")
+            self.assertEqual(res["version"], "0.3.0")
+            updated = changelog_path.read_text(encoding="utf-8")
+            sec_start = updated.index("## [0.3.0]")
+            sec_end = updated.index("## [0.3.0-rc.1]")
+            section = updated[sec_start:sec_end]
+            self.assertIn("feat: sample change", section)
+
+    def test_release_branch_rerun_preserves_manual_edits(self) -> None:
+        # Pure helper behavior.
+        self.assertEqual(
+            release_lib.check_existing_release_branch("chore/release-v0.2.1", "", False),
+            "create",
+        )
+        self.assertEqual(
+            release_lib.check_existing_release_branch("chore/release-v0.2.1", "abc123", True),
+            "overwrite",
+        )
+        with self.assertRaisesRegex(ValueError, "overwrite_existing_branch=true"):
+            release_lib.check_existing_release_branch(
+                "chore/release-v0.2.1",
+                "abc123def456",
+                False,
+                "https://github.com/cupeler/cupeler/pull/99",
+            )
+
+        # Bare-remote check verifying manual commit survives overwrite=False.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            bare = tmp / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            work = self._copy_fixture(tmp)
+            self._init_git(work)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=work, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "chore/release-v0.2.1"], cwd=work, check=True)
+            (work / "CHANGELOG.md").write_text(
+                (work / "CHANGELOG.md").read_text(encoding="utf-8") + "\n<!-- manual edit -->\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-u"], cwd=work, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "docs: manual changelog edit"], cwd=work, check=True)
+            subprocess.run(["git", "push", "-q", "origin", "chore/release-v0.2.1"], cwd=work, check=True)
+            manual_sha = subprocess.check_output(
+                ["git", "rev-parse", "refs/heads/chore/release-v0.2.1"], cwd=bare, text=True
+            ).strip()
+
+            remote_sha = subprocess.check_output(
+                ["git", "ls-remote", "--heads", "origin", "refs/heads/chore/release-v0.2.1"],
+                cwd=work,
+                text=True,
+            ).split()[0]
+            with self.assertRaises(ValueError):
+                release_lib.check_existing_release_branch(
+                    "chore/release-v0.2.1", remote_sha, False
+                )
+            still_sha = subprocess.check_output(
+                ["git", "rev-parse", "refs/heads/chore/release-v0.2.1"], cwd=bare, text=True
+            ).strip()
+            self.assertEqual(still_sha, manual_sha)
+
+            # With overwrite=True, --force-with-lease updates cleanly.
+            self.assertEqual(
+                release_lib.check_existing_release_branch(
+                    "chore/release-v0.2.1", remote_sha, True
+                ),
+                "overwrite",
+            )
+            subprocess.run(["git", "checkout", "-q", "--detach", "HEAD~1"], cwd=work, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "push",
+                    "-q",
+                    f"--force-with-lease=refs/heads/chore/release-v0.2.1:{remote_sha}",
+                    "origin",
+                    "HEAD:refs/heads/chore/release-v0.2.1",
+                ],
+                cwd=work,
+                check=True,
+            )
+            new_sha = subprocess.check_output(
+                ["git", "rev-parse", "refs/heads/chore/release-v0.2.1"], cwd=bare, text=True
+            ).strip()
+            self.assertNotEqual(new_sha, manual_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

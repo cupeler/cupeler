@@ -349,6 +349,31 @@ def crates_io_version_exists(
     )
 
 
+def check_existing_release_branch(
+    branch: str,
+    remote_sha: str | None,
+    overwrite: bool,
+    existing_pr_url: str | None = None,
+) -> str:
+    """Decide whether to create or overwrite a release branch; fail closed by default."""
+    cleaned_sha = (remote_sha or "").strip()
+    if not cleaned_sha:
+        return "create"
+    if overwrite:
+        return "overwrite"
+    location = (
+        f"open PR {existing_pr_url}"
+        if existing_pr_url
+        else f"existing remote branch '{branch}' ({cleaned_sha[:12]})"
+    )
+    raise ValueError(
+        f"release branch '{branch}' already exists on origin ({location}). "
+        "Refusing to overwrite it so manual edits (such as CHANGELOG.md updates) are preserved. "
+        "Edit the existing Release PR directly, delete the branch, or re-run Prepare Release PR "
+        "with overwrite_existing_branch=true to discard manual edits and reset from main."
+    )
+
+
 def _parse_bool_input(name: str, value: str, *, default: bool = False) -> bool:
     cleaned = value.strip().lower()
     if cleaned == "":

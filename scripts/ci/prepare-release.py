@@ -84,11 +84,6 @@ def _update_cargo_toml(repo_root: pathlib.Path, current: str, target: str) -> No
 
 def _update_release_docs(repo_root: pathlib.Path, target: str) -> None:
     major, minor, _, _ = parse_semver(target)
-    if major != 0:
-        raise ValueError(
-            f"automatic README update only supports 0.x.y versions (got '{target}'); "
-            "update the Pre-1.0 SemVer lines manually for 1.0+"
-        )
 
     deploy_path = repo_root / "deploy" / "deployment.yaml"
     deploy_text = deploy_path.read_text(encoding="utf-8")
@@ -131,25 +126,47 @@ def _update_release_docs(repo_root: pathlib.Path, target: str) -> None:
     readme_path.write_text(readme_text, encoding="utf-8")
 
     semver_line_pat = (
-        r"^- Pre-1\.0 SemVer \(`[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?`\): "
+        r"(?:- Pre-1\.0 SemVer \(`[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?`\): "
         r"minor bumps \(`0\.x\.0`\) may introduce breaking API\n"
-        r"  changes; patch bumps \(`0\.[0-9]+\.x`\) are backwards-compatible\.$"
+        r"  changes; patch bumps \(`0\.[0-9]+\.x`\) are backwards-compatible\.|"
+        r"- SemVer \(`[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?`\): "
+        r"breaking API changes require a major bump; minor and patch\n"
+        r"  bumps \(`[0-9]+\.x\.y`\) are backwards-compatible\.)"
     )
-    semver_line_repl = (
-        f"- Pre-1.0 SemVer (`{target}`): minor bumps (`0.x.0`) may introduce breaking API\n"
-        f"  changes; patch bumps (`0.{minor}.x`) are backwards-compatible."
-    )
+    if major == 0:
+        semver_line_repl = (
+            f"- Pre-1.0 SemVer (`{target}`): minor bumps (`0.x.0`) may introduce breaking API\n"
+            f"  changes; patch bumps (`0.{minor}.x`) are backwards-compatible."
+        )
+    else:
+        semver_line_repl = (
+            f"- SemVer (`{target}`): breaking API changes require a major bump; minor and patch\n"
+            f"  bumps (`{major}.x.y`) are backwards-compatible."
+        )
     for crate in PUBLISHED_CRATES:
         crate_readme = repo_root / "crates" / crate / "README.md"
         text = crate_readme.read_text(encoding="utf-8")
         text = _replace_exact(
             text,
-            semver_line_pat,
+            rf"^{semver_line_pat}$",
             semver_line_repl,
             1,
             f"crates/{crate}/README.md SemVer line",
         )
         crate_readme.write_text(text, encoding="utf-8")
+
+
+STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+
+def _tag_exists(repo_root: pathlib.Path, tag: str) -> bool:
+    proc = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+        cwd=repo_root,
+        check=False,
+        capture_output=True,
+    )
+    return proc.returncode == 0
 
 
 def _draft_notes_from_git(repo_root: pathlib.Path, target: str) -> str:
@@ -160,13 +177,17 @@ def _draft_notes_from_git(repo_root: pathlib.Path, target: str) -> str:
         capture_output=True,
         text=True,
     )
+    target_is_pre = is_prerelease(target)
     last_tag = ""
     if tag_proc.returncode == 0:
         for line in tag_proc.stdout.splitlines():
             candidate = line.strip()
-            if candidate:
-                last_tag = candidate
-                break
+            if not candidate:
+                continue
+            if not target_is_pre and not STABLE_TAG_RE.fullmatch(candidate):
+                continue
+            last_tag = candidate
+            break
 
     cmd = ["git", "log", "--no-merges", "--pretty=format:- %s"]
     if last_tag:
@@ -222,12 +243,22 @@ def prepare_release(
     bump: str,
     release_date: str,
     image_repo: str = "cupeler/cupeler",
+    require_current_tagged: bool = False,
 ) -> dict[str, str]:
     """Update workspace version, docs/manifests (stable only), and CHANGELOG.md."""
     current = read_workspace_version((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
     target = bump_semver(current, bump)
     tag = f"v{target}"
     prerelease = is_prerelease(target)
+
+    if require_current_tagged and not _tag_exists(repo_root, f"v{current}"):
+        raise ValueError(
+            f"current workspace version '{current}' has no tag 'v{current}' yet. "
+            f"Release v{current} first (see 'Cutting an Already-Bumped Release' in docs/releasing.md) "
+            f"before preparing '{tag}'."
+        )
+    if _tag_exists(repo_root, tag):
+        raise ValueError(f"target tag '{tag}' already exists")
 
     _update_cargo_toml(repo_root, current, target)
     if not prerelease:
@@ -257,6 +288,7 @@ def main() -> int:
     )
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--image-repo", default="cupeler/cupeler")
+    parser.add_argument("--require-current-tagged", action="store_true")
     parser.add_argument("--github-output", default=None)
     args = parser.parse_args()
 
@@ -267,6 +299,7 @@ def main() -> int:
             args.version,
             args.date,
             image_repo=args.image_repo,
+            require_current_tagged=args.require_current_tagged,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

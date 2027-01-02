@@ -9,11 +9,18 @@ no local git client or laptop is required.
    - Go to **Actions → Prepare Release PR → Run workflow** on `main`.
    - Set `bump` to `patch`, `minor`, `major`, or an explicit SemVer version
      (for example `0.2.1` or `0.3.0-rc.1`).
-   - The workflow runs [`scripts/ci/prepare-release.py`](../scripts/ci/prepare-release.py)
-     and `cargo update --workspace --offline`, pushes branch
-     `chore/release-vX.Y.Z`, and opens (or updates) the Release PR.
+   - The workflow requires the current workspace version to already be tagged
+     (so an untagged version like `v0.2.0` cannot be skipped accidentally).
+   - It runs [`scripts/ci/prepare-release.py`](../scripts/ci/prepare-release.py)
+     and `cargo update --workspace`, pushes branch `chore/release-vX.Y.Z`, and
+     opens the Release PR.
    - *(Branch names use `chore/release-v*` rather than `release-*` because the
      `release-branches` ruleset protects `refs/heads/release-*`.)*
+   - Re-running **Prepare Release PR** when `chore/release-vX.Y.Z` already
+     exists on `origin` fails closed to protect manual `CHANGELOG.md` edits.
+     Edit the open PR directly, delete the branch, or explicitly check
+     `overwrite_existing_branch: true` to discard manual edits and reset from
+     `main`.
    - If you prefer, you can also ask an agent or edit a branch manually; any PR
      that bumps `[workspace.package].version` works the same way.
 2. **Review & adjust release notes (optional):**
@@ -30,18 +37,22 @@ no local git client or laptop is required.
      does not exist yet, then:
      1. Verifies ancestry, metadata, tests, doctests, docs, feature isolation,
         and 4-crate `cargo publish --dry-run --locked`.
-     2. Builds `linux/amd64` + `linux/arm64` release binaries and multi-arch
-        `ghcr.io/cupeler/cupeler:vX.Y.Z` (`+ latest` for the highest stable
-        version).
-     3. Publishes `cupeler`, `cupeler-k8s-model`, `cupeler-kube-runtime`, and
-        `cupeler-kine-harness` in topological order via **crates.io Trusted
-        Publishing (OIDC)** (blank environment).
-     4. Creates the annotated git tag `vX.Y.Z` on the merged `main` commit.
+     2. Builds `linux/amd64` + `linux/arm64` release binaries and untagged
+        multi-arch container image digests.
+     3. Creates the annotated git tag `vX.Y.Z` on the merged `main` commit
+        (pinning the exact source commit before anything irreversible runs).
+     4. Publishes multi-arch `ghcr.io/cupeler/cupeler:vX.Y.Z` (`+ latest` for
+        the highest stable version) and publishes `cupeler`,
+        `cupeler-k8s-model`, `cupeler-kube-runtime`, and `cupeler-kine-harness`
+        in topological order via **crates.io Trusted Publishing (OIDC)** (blank
+        environment).
      5. Publishes the GitHub Release with binaries, manifests, CRD, and
         `SHA256SUMS.txt`.
 
 Normal non-version-bump merges to `main` exit cleanly in the fast read-only
-`detect` job (`should_release=false`).
+`detect` job (`should_release=false`). Each `main` push uses its own
+concurrency group so a queued bump merge is never dropped by a subsequent
+merge, and all publishing jobs serialize per tag (`release-vX.Y.Z`).
 
 ## Cutting an Already-Bumped Release (One-Time `v0.2.0` + `cupeler-esr 0.2.0`)
 
@@ -58,7 +69,9 @@ your phone without creating another PR:
    - If you also want `release.yml` to publish the one-time terminal
      `cupeler-esr 0.2.0` deprecation pointer via OIDC, temporarily configure the
      same Trusted Publisher (`cupeler/cupeler`, `release.yml`, blank
-     environment) on `cupeler-esr` first.
+     environment) on `cupeler-esr` first. *(If it is missing, the pointer job
+     fails after the four crates are live and holds back the GitHub Release
+     until you configure it and tap **Re-run failed jobs**.)*
 2. **Run from GitHub Mobile / PWA:**
    - Go to **Actions → Release → Run workflow** on branch **`main`**.
    - Leave `tag` **blank** (defaults to `v0.2.0` from `Cargo.toml`).
@@ -75,9 +88,12 @@ your phone without creating another PR:
      depend on `^0.1.0`).
 
 If you skipped `publish_deprecated_cupeler_esr` during the first `v0.2.0` run,
-you can re-run **Actions → Release → Run workflow** on `main` with `tag: v0.2.0`,
-`create_tag: false`, `publish_crates: false`, and
-`publish_deprecated_cupeler_esr: true` once `cupeler 0.2.0` is live.
+re-run **Actions → Release → Run workflow** on `main` with `tag: v0.2.0`,
+`create_tag: false`, **`publish_crates: true`** (already-published crates are
+skipped idempotently and published release notes keep their Library Crates
+section), and `publish_deprecated_cupeler_esr: true` once `cupeler 0.2.0` is
+live. (Even with `publish_crates: false`, an already-published GitHub Release's
+notes are left untouched.)
 
 ## Optional One-Time GitHub Settings
 
@@ -96,8 +112,12 @@ you can re-run **Actions → Release → Run workflow** on `main` with `tag: v0.
 
 - Pushing an annotated `vX.Y.Z` or `vX.Y.Z-prerelease` tag directly still
   triggers `release.yml` as before.
-- For partial failures, prefer **Re-run failed jobs** on the original Actions
-  run so the original binaries and container digests are reused. Re-running an
-  already-published tag skips existing crates, preserves pinned GHCR digests
-  and GitHub Release assets, and refuses to move an existing tag to a different
-  commit.
+- For partial failures, always use **Re-run failed jobs** (never **Re-run all
+  jobs** on a merge-triggered `push` run, which would see the already-created
+  tag in `detect` and skip the rest of the pipeline). If a workflow fix lands
+  on `main` after the tag was already pinned, dispatch **Actions → Release →
+  Run workflow** from `main` with `tag: vX.Y.Z` and `create_tag: false` to
+  repair against that pinned tag.
+- Re-running an already-published tag skips existing crates, preserves pinned
+  GHCR digests and GitHub Release assets, and refuses to move an existing tag
+  to a different commit.

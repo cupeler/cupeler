@@ -4,10 +4,11 @@
 #   1. Release PR merge (push to `main`): when `[workspace.package].version` in
 #      `Cargo.toml` bumps to a strictly newer SemVer version whose `vX.Y.Z` tag
 #      does not exist yet, this workflow verifies, builds binaries and
-#      multi-arch images, publishes the four reusable library crates via
-#      crates.io Trusted Publishing (OIDC), creates the annotated git tag on the
-#      merged `main` commit, and publishes the GitHub Release. Non-bump pushes
-#      to `main` exit cleanly in the read-only `detect` job.
+#      untagged image digests, creates the annotated git tag on the merged
+#      `main` commit, publishes multi-arch images and the four reusable library
+#      crates via crates.io Trusted Publishing (OIDC), and publishes the GitHub
+#      Release. Non-bump pushes to `main` exit cleanly in the read-only
+#      `detect` job.
 #   2. Manual dispatch (`workflow_dispatch`): works from GitHub Mobile / PWA
 #      without a local git client. Leave `tag` blank on `main` (with
 #      `create_tag: true`) to cut the current workspace version, or specify an
@@ -66,7 +67,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.ref_name) || github.ref_name }}
+  group: release-run-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || (github.event_name == 'workflow_dispatch' && (inputs.tag || github.sha) || github.ref_name) }}
   cancel-in-progress: false
 
 env:
@@ -398,9 +399,38 @@ jobs:
           path: digests/${{ matrix.platform }}.txt
           if-no-files-found: error
 
+  create-tag:
+    name: Pin annotated release tag
+    needs: [detect, verify, build-binaries, build-image]
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Ensure annotated release tag exists
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          CREATE_TAG: ${{ needs.detect.outputs.create_tag }}
+        run: python3 scripts/ci/detect-release.py --mode ensure-tag
+
   merge-image:
     name: Publish multi-arch container manifest
-    needs: [verify, build-image]
+    needs: [detect, verify, build-image, create-tag]
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -488,8 +518,11 @@ jobs:
 
   publish-crates:
     name: Publish library crates to crates.io
-    needs: [detect, verify, build-binaries, merge-image]
+    needs: [detect, verify, build-binaries, create-tag, merge-image]
     if: needs.detect.outputs.publish_crates == 'true'
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -576,18 +609,22 @@ jobs:
 
   verify-deprecated-cupeler-esr:
     name: Verify deprecated cupeler-esr 0.2.0 pointer
-    needs: [detect, verify, build-binaries, merge-image, publish-crates]
+    needs: [detect, verify, build-binaries, create-tag, merge-image, publish-crates]
     if: >-
       !cancelled() &&
       needs.detect.outputs.should_release == 'true' &&
       needs.detect.outputs.publish_deprecated_cupeler_esr == 'true' &&
       needs.verify.result == 'success' &&
       needs.build-binaries.result == 'success' &&
+      needs.create-tag.result == 'success' &&
       needs.merge-image.result == 'success' &&
       (
         (needs.detect.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
         (needs.detect.outputs.publish_crates == 'false' && needs.publish-crates.result == 'skipped')
       )
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -648,8 +685,8 @@ jobs:
           EOF
           check_out="$(cargo check --manifest-path "$tmp/consumer/Cargo.toml" --target-dir "$tmp/consumer-target" 2>&1)"
           printf '%s\n' "$check_out"
-          if ! grep -q "deprecated" <<< "$check_out"; then
-            echo "ERROR: expected deprecation warning when consuming cupeler-esr 0.2.0 pointer" >&2
+          if ! grep -q "use of deprecated crate" <<< "$check_out"; then
+            echo "ERROR: expected 'use of deprecated crate' warning when consuming cupeler-esr 0.2.0 pointer" >&2
             exit 1
           fi
 
@@ -677,6 +714,9 @@ jobs:
     if: >-
       needs.detect.outputs.should_release == 'true' &&
       needs.detect.outputs.publish_deprecated_cupeler_esr == 'true'
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -791,12 +831,13 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [detect, verify, build-binaries, merge-image, publish-crates, publish-deprecated-cupeler-esr]
+    needs: [detect, verify, build-binaries, create-tag, merge-image, publish-crates, publish-deprecated-cupeler-esr]
     if: >-
       !cancelled() &&
       needs.detect.outputs.should_release == 'true' &&
       needs.verify.result == 'success' &&
       needs.build-binaries.result == 'success' &&
+      needs.create-tag.result == 'success' &&
       needs.merge-image.result == 'success' &&
       (
         (needs.detect.outputs.publish_crates == 'true' && needs.publish-crates.result == 'success') ||
@@ -806,6 +847,9 @@ jobs:
         (needs.detect.outputs.publish_deprecated_cupeler_esr == 'true' && needs.publish-deprecated-cupeler-esr.result == 'success') ||
         (needs.detect.outputs.publish_deprecated_cupeler_esr == 'false' && needs.publish-deprecated-cupeler-esr.result == 'skipped')
       )
+    concurrency:
+      group: release-${{ needs.detect.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -884,22 +928,13 @@ jobs:
             fi
           } >> release-notes.md
 
-      - name: Ensure annotated release tag exists
-        env:
-          REPOSITORY: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_API_URL: ${{ github.api_url }}
-          TAG: ${{ needs.verify.outputs.tag }}
-          COMMIT: ${{ needs.verify.outputs.commit }}
-          CREATE_TAG: ${{ needs.detect.outputs.create_tag }}
-        run: python3 scripts/ci/detect-release.py --mode ensure-tag
-
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.tag }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           IS_LATEST: ${{ needs.verify.outputs.is_latest }}
+          PUBLISH_CRATES: ${{ needs.verify.outputs.publish_crates }}
         run: |
           set -euo pipefail
           if [ "$PRERELEASE" = "true" ]; then
@@ -932,7 +967,12 @@ jobs:
                 fi
               done
               echo "Preserving complete published assets on ${TAG}."
-              gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
+              if [ "$PUBLISH_CRATES" = "true" ]; then
+                gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"
+              else
+                echo "Preserving existing published release notes (publish_crates=false)."
+                gh release edit "$TAG" --title "$TAG" --verify-tag "${flag_args[@]}"
+              fi
             fi
           elif grep -Eqi 'release not found' "$view_err"; then
             gh release create "$TAG" dist/* --title "$TAG" --notes-file release-notes.md --verify-tag "${flag_args[@]}"

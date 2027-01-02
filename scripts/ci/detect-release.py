@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from release_lib import (  # noqa: E402
     ZERO_SHA,
+    check_existing_release_branch,
     compare_semver,
     crates_io_version_exists,
     detect_release,
@@ -173,12 +174,32 @@ def _cmd_check_version_bump(base: str, head: str) -> int:
     return 0
 
 
+def _cmd_check_release_branch() -> int:
+    branch = os.environ["BRANCH"]
+    remote_sha = os.environ.get("REMOTE_SHA", "")
+    overwrite_raw = os.environ.get("OVERWRITE_EXISTING_BRANCH", "false").strip().lower()
+    if overwrite_raw not in ("true", "false"):
+        raise ValueError(f"invalid OVERWRITE_EXISTING_BRANCH '{overwrite_raw}'")
+    existing_pr_url = os.environ.get("EXISTING_PR_URL", "").strip() or None
+    action = check_existing_release_branch(
+        branch, remote_sha, overwrite_raw == "true", existing_pr_url
+    )
+    print(f"OK: release branch '{branch}' action={action}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("detect", "ensure-tag", "verify-tree", "check-version-bump"),
+        choices=(
+            "detect",
+            "ensure-tag",
+            "verify-tree",
+            "check-version-bump",
+            "check-release-branch",
+        ),
     )
     parser.add_argument("--version", default=None)
     parser.add_argument("--image-repo", default="cupeler/cupeler")
@@ -195,6 +216,8 @@ def main() -> int:
             return _cmd_verify_tree(args.version, args.image_repo)
         if args.mode == "check-version-bump":
             return _cmd_check_version_bump(args.base, args.head)
+        if args.mode == "check-release-branch":
+            return _cmd_check_release_branch()
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

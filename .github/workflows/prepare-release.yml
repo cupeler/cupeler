@@ -21,12 +21,20 @@ on:
         required: true
         default: patch
         type: string
+      overwrite_existing_branch:
+        description: Reset existing chore/release-vX.Y.Z branch from main (discards manual edits)
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
 concurrency:
   group: prepare-release
   cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
   prepare:
@@ -62,19 +70,17 @@ jobs:
           INPUT_BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/prepare-release.py --version "$INPUT_BUMP" --github-output "$GITHUB_OUTPUT"
+          python3 scripts/ci/prepare-release.py \
+            --version "$INPUT_BUMP" \
+            --require-current-tagged \
+            --github-output "$GITHUB_OUTPUT"
 
-      - name: Verify target tag does not exist and refresh Cargo.lock
+      - name: Refresh Cargo.lock and verify release metadata
         env:
-          TAG: ${{ steps.bump.outputs.tag }}
           VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "ERROR: tag '${TAG}' already exists" >&2
-            exit 1
-          fi
-          cargo update --workspace --offline
+          cargo update --workspace
           cargo metadata --no-deps --format-version 1 --offline --locked >/dev/null
           python3 scripts/ci/detect-release.py --mode verify-tree --version "$VERSION"
 
@@ -85,26 +91,55 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ steps.bump.outputs.tag }}
           VERSION: ${{ steps.bump.outputs.version }}
+          OVERWRITE_EXISTING_BRANCH: ${{ inputs.overwrite_existing_branch }}
         run: |
           set -euo pipefail
           branch="chore/release-${TAG}"
           title="chore(release): prepare ${TAG}"
 
+          remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}" | awk '{print $1}')"
+          existing_url="$(gh pr list --repo "$REPOSITORY" --head "$branch" --base main --state open --json url --jq '.[0].url // empty')"
+
+          check_err="$(mktemp)"
+          trap 'rm -f "$check_err"' EXIT
+          if ! BRANCH="$branch" \
+               REMOTE_SHA="$remote_sha" \
+               OVERWRITE_EXISTING_BRANCH="$OVERWRITE_EXISTING_BRANCH" \
+               EXISTING_PR_URL="$existing_url" \
+               python3 scripts/ci/detect-release.py --mode check-release-branch 2>"$check_err"; then
+            cat "$check_err" >&2
+            {
+              echo "### Existing release branch preserved"
+              echo ""
+              cat "$check_err"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add -A
+          git add -u
+          if git diff --cached --name-only | grep -qE '__pycache__|\.py[cod]$'; then
+            echo "ERROR: refusing to commit Python bytecode files" >&2
+            exit 1
+          fi
           git commit -m "$title"
 
           auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
           echo "::add-mask::${auth_b64}"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-            push --force origin "HEAD:refs/heads/${branch}"
+          if [ -z "$remote_sha" ]; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              push origin "HEAD:refs/heads/${branch}"
+          else
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              push --force-with-lease="refs/heads/${branch}:${remote_sha}" origin "HEAD:refs/heads/${branch}"
+          fi
 
           notes_file="$(mktemp)"
           body_file="$(mktemp)"
           pr_err="$(mktemp)"
-          trap 'rm -f "$notes_file" "$body_file" "$pr_err"' EXIT
+          trap 'rm -f "$check_err" "$notes_file" "$body_file" "$pr_err"' EXIT
           sh scripts/ci/extract-changelog.sh "$VERSION" CHANGELOG.md > "$notes_file"
 
           {
@@ -124,7 +159,6 @@ jobs:
             echo "3. Tap **Merge** — merging to \`main\` automatically triggers \`Release\`, publishes the crates via OIDC, creates annotated tag \`${TAG}\`, and publishes the GitHub Release."
           } > "$body_file"
 
-          existing_url="$(gh pr list --repo "$REPOSITORY" --head "$branch" --base main --state open --json url --jq '.[0].url // empty')"
           if [ -n "$existing_url" ]; then
             gh pr edit "$existing_url" --title "$title" --body-file "$body_file"
             echo "Updated existing Release PR: ${existing_url}"
