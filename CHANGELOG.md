@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: minor `0.x.0` releases may introduce breaking API changes).
 
+## [Unreleased]
+
+### Fixed
+
+- `Remediate` mode no longer restarts the target because an object still refers to
+  a leftover owner that stays in place. A restart cannot remove that reference, or
+  make another owner the controller while the leftover still is. The leftover
+  itself is still reported.
+
 ## [0.2.0] - 2026-12-31
 
 ### Changed

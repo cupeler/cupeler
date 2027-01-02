@@ -95,7 +95,8 @@ flowchart TD
      such a leftover in place: the live target may still react to the leftover,
      and would recreate them. If the target watches the leftover, every orphan
      whose owners do not lead to an input stays too, such as an ownerless
-     `extraChildSelectors` match, because it could be for that leftover.
+     `extraChildSelectors` match, because it could be for that leftover. The diff
+     ignores references to leftovers that stay, since no restart removes them.
    - Preserve surviving co-managed objects (such as a ReplicaSet `Pod` patched
      by the target operator) while protecting root input payloads (never
      stripping `.spec` or `.data` paths from root inputs). Unambiguously unique
