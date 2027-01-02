@@ -70,5 +70,16 @@ direct boundary unit tests in `reconciler/tests.rs` for:
   `delete` and status-`patch` permission checks), budget-conservation, and
   I/O-count invariants.
 
-Always run `cargo test --workspace --all-targets --all-features` to verify both
-unit tests and ESR scenarios.
+Property tests (`proptest`) vary the data that ESR scenarios fix. Use them for
+pure functions over cluster state, and `cupeler::walk` for schedules too long to
+explore exhaustively. They supplement ESR scenarios and never replace them.
+
+- Gate suites with `#![cfg(not(coverage))]` so that random inputs never count
+  towards the unverified-code gate.
+- Pin each bug they find with a plain unit test, and commit the
+  `*.proptest-regressions` file.
+- Search longer with `PROPTEST_CASES=100000`. CI sets `PROPTEST_RNG_SEED`: fixed
+  for pull requests, and the run ID otherwise.
+
+Always run `cargo test --workspace --all-targets --all-features` to verify unit
+tests, property tests, and ESR scenarios.

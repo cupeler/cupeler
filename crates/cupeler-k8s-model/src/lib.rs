@@ -4,8 +4,9 @@
 //! server behind [`kube::Client`].
 //!
 //! Default features pull only `cupeler`, `serde`, and `serde_json` (zero
-//! async, TLS, or HTTP dependencies). Enable `test-harness` (and optionally
-//! `paused-time`) strictly in `[dev-dependencies]`.
+//! async, TLS, or HTTP dependencies). Enable `test-harness`, `paused-time`, and
+//! `proptest` (generated cluster state in `strategies`) strictly in
+//! `[dev-dependencies]`.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +21,8 @@ pub mod types;
 pub mod api_server;
 #[cfg(feature = "test-harness")]
 pub mod harness;
+#[cfg(feature = "proptest")]
+pub mod strategies;
 
 pub use canonical::{
     CanonicalizeOptions, canonicalize_status, canonicalize_status_in_conditions,

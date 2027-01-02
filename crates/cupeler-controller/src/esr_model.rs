@@ -4828,3 +4828,161 @@ fn esr_mutation_steady_state_write_loop_detected() {
         report.outcome
     );
 }
+
+/// Random walks through scenarios with more events, faults, and restarts than
+/// exhaustive search can afford, over parameters it holds fixed.
+mod walks {
+    use super::*;
+    use cupeler::{Walk, WalkError, walk_model};
+    use proptest::prelude::*;
+    use proptest::test_runner::{RngAlgorithm, TestError, TestRng, TestRunner};
+
+    /// Parameters that the exhaustive scenarios fix, plus larger budgets.
+    #[derive(Clone, Debug)]
+    struct Params {
+        write_war: bool,
+        orphans: usize,
+        replicas: i32,
+        allow_scale_to_zero: bool,
+        max_scrub_ops: usize,
+        max_remediation_attempts: u32,
+        users: u8,
+        restarts: u8,
+        faults: u8,
+        target_bumps: u8,
+        siblings: u8,
+        schedule_ticks: u8,
+        shadow_polls: u8,
+        drain_polls: u8,
+        shadows_settle: bool,
+        shadow_times_out: bool,
+        drain_stalls: bool,
+        rollout_stalls: bool,
+    }
+
+    fn params() -> impl Strategy<Value = Params> {
+        let world = (any::<bool>(), 0..3usize, 0..4i32, any::<bool>());
+        let policy = (any::<bool>(), 1..12usize, 0..3u32);
+        let inputs = (1..12u8, 0..6u8, 0..6u8, 0..4u8, 0..4u8);
+        let waits = (0..4u8, 0..4u8, 0..4u8);
+        let stalls = prop::array::uniform3(prop::bool::weighted(0.2));
+        (world, policy, inputs, waits, stalls).prop_map(|(world, policy, inputs, waits, stalls)| {
+            Params {
+                write_war: world.0,
+                orphans: world.1,
+                replicas: world.2,
+                allow_scale_to_zero: policy.0,
+                max_scrub_ops: policy.1,
+                max_remediation_attempts: policy.2,
+                users: inputs.0,
+                restarts: inputs.1,
+                faults: inputs.2,
+                target_bumps: inputs.3,
+                siblings: inputs.4,
+                schedule_ticks: waits.0,
+                shadow_polls: waits.1,
+                drain_polls: waits.2,
+                shadows_settle: world.3,
+                shadow_times_out: stalls[0],
+                drain_stalls: stalls[1],
+                rollout_stalls: stalls[2],
+            }
+        })
+    }
+
+    impl Params {
+        fn sim(&self) -> Sim {
+            let mut cluster = base_cluster_with(self.write_war, self.replicas);
+            if self.orphans == 0 {
+                insert_clean_gw_world(&mut cluster);
+            } else {
+                insert_diverged_orphan_world(&mut cluster, self.orphans);
+            }
+            // A clean start assumes that whatever stalls was stalled all along.
+            for workload in cluster.inner.workloads.values_mut() {
+                workload.rollout_pending = self.rollout_stalls;
+            }
+            Sim {
+                cluster,
+                sandboxes: ModelSandboxBackend::new(self.shadows_settle || self.shadow_times_out),
+                controller: ControllerState::default(),
+                allowed_actions: vec![
+                    UserAction::CreateAudit,
+                    UserAction::CreateRemediate,
+                    UserAction::SwitchToAudit,
+                    UserAction::SwitchToRemediate,
+                    UserAction::InjectInvalidSpec,
+                    UserAction::RetargetMissingDeployment,
+                    UserAction::MutateProdGateway,
+                    UserAction::DeleteCupel,
+                ],
+                initial_replicas: self.replicas,
+                allow_scale_to_zero_circuit_break: self.allow_scale_to_zero,
+                max_scrub_ops: self.max_scrub_ops,
+                max_remediation_attempts: self.max_remediation_attempts,
+                user_budget: self.users,
+                restart_budget: self.restarts,
+                fault_budget: self.faults,
+                target_bump_budget: self.target_bumps,
+                sibling_budget: self.siblings,
+                schedule_ticks_remaining: self.schedule_ticks,
+                shadow_poll_budget: self.shadow_polls,
+                drain_poll_budget: self.drain_polls,
+                sticky_shadow_timeout: self.shadow_times_out,
+                sticky_drain_stall: self.drain_stalls,
+                sticky_rollout_stall: self.rollout_stalls,
+                sticky_sibling_breaker: false,
+            }
+        }
+    }
+
+    fn choices() -> impl Strategy<Value = Vec<usize>> {
+        prop::collection::vec(0..32usize, 0..120)
+    }
+
+    fn walk(
+        params: &Params,
+        mutant: MutantMode,
+        choices: Vec<usize>,
+    ) -> Result<Walk<Step, Sim>, WalkError<EsrViolation>> {
+        let mut sim = params.sim();
+        sim.cluster.mutant = mutant;
+        sim.sandboxes.mutant = mutant;
+        walk_model(sim, choices, ExploreConfig::default())
+    }
+
+    proptest! {
+        #[test]
+        fn reconciler_converges_after_long_random_runs(
+            params in params(),
+            choices in choices(),
+        ) {
+            walk(&params, MutantMode::None, choices)?;
+        }
+    }
+
+    #[test]
+    fn walks_catch_broken_controllers() {
+        for mutant in [
+            MutantMode::SkipSandboxTeardown,
+            MutantMode::DropDurableFenceOwner,
+            MutantMode::RewriteStatusAtRest,
+        ] {
+            let config = ProptestConfig {
+                cases: 1000,
+                failure_persistence: None,
+                max_shrink_iters: 0,
+                ..ProptestConfig::default()
+            };
+            let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+            let outcome = TestRunner::new_with_rng(config, rng).run(
+                &(params(), choices()),
+                |(params, choices)| {
+                    walk(&params, mutant, choices)?;
+                    Ok(())
+                },
+            );
+            assert!(matches!(outcome, Err(TestError::Fail(..))), "{mutant:?}");
+        }
+    }
+}

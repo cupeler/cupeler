@@ -217,6 +217,26 @@ impl EsrReport {
         matches!(self.outcome, EsrOutcome::Converged)
     }
 
+    /// Returns the report if verification proved convergence, or an
+    /// [`EsrError`] describing the shortest violation or inconclusive reason.
+    ///
+    /// [`EsrError`] implements [`Error`], so `?` propagates it from any test
+    /// that returns a `Result` and from `proptest!` bodies, where the generated
+    /// inputs are then shrunk to a minimal failing case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EsrError`] if `self.outcome` is [`EsrOutcome::Violations`] or
+    /// [`EsrOutcome::Inconclusive`]. An inconclusive search is an error because
+    /// it proved nothing.
+    pub fn into_result(self) -> Result<Self, EsrError> {
+        if self.is_converged() {
+            Ok(self)
+        } else {
+            Err(EsrError { report: self })
+        }
+    }
+
     /// Panics with the shortest violation trace or inconclusive reason unless
     /// [`Self::is_converged`] is `true`.
     ///
@@ -225,33 +245,67 @@ impl EsrReport {
     /// Panics if `self.outcome` is [`EsrOutcome::Violations`] or
     /// [`EsrOutcome::Inconclusive`].
     pub fn assert_converges(&self) {
-        match &self.outcome {
-            EsrOutcome::Converged => {}
-            EsrOutcome::Violations(violations) => {
-                if let Some(first) = violations.first() {
-                    panic!(
-                        "ESR verification failed with {} violation(s) (states={}, edges={}, resting={}): {first}",
-                        violations.len(),
-                        self.states,
-                        self.edges,
-                        self.resting_components
-                    );
-                }
-                panic!(
-                    "ESR verification failed with empty Violations list (states={}, edges={}, resting={})",
-                    self.states, self.edges, self.resting_components
-                );
-            }
+        if !self.is_converged() {
+            panic!("{}", DisplayFailure(self));
+        }
+    }
+}
+
+/// Error returned by [`EsrReport::into_result`] when convergence was not
+/// proved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EsrError {
+    report: EsrReport,
+}
+
+impl EsrError {
+    /// Returns the full report, whose outcome is never
+    /// [`EsrOutcome::Converged`].
+    #[must_use]
+    pub fn report(&self) -> &EsrReport {
+        &self.report
+    }
+}
+
+impl fmt::Display for EsrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DisplayFailure(&self.report).fmt(f)
+    }
+}
+
+impl Error for EsrError {}
+
+struct DisplayFailure<'a>(&'a EsrReport);
+
+impl fmt::Display for DisplayFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let EsrReport {
+            states,
+            edges,
+            resting_components: resting,
+            ref outcome,
+        } = *self.0;
+        match outcome {
+            EsrOutcome::Converged => write!(f, "ESR verification converged"),
+            EsrOutcome::Violations(violations) => match violations.first() {
+                Some(first) => write!(
+                    f,
+                    "ESR verification failed with {} violation(s) (states={states}, edges={edges}, resting={resting}): {first}",
+                    violations.len(),
+                ),
+                None => write!(
+                    f,
+                    "ESR verification failed with empty Violations list (states={states}, edges={edges}, resting={resting})"
+                ),
+            },
             EsrOutcome::Inconclusive {
                 states,
                 edges,
                 reason,
-            } => {
-                panic!(
-                    "ESR verification INCONCLUSIVE (states={states}, edges={edges}, resting={}): {reason}",
-                    self.resting_components
-                );
-            }
+            } => write!(
+                f,
+                "ESR verification INCONCLUSIVE (states={states}, edges={edges}, resting={resting}): {reason}"
+            ),
         }
     }
 }

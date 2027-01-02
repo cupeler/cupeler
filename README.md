@@ -24,8 +24,8 @@ and self-verification details.
 
 | Crate | Purpose |
 | --- | --- |
-| [`cupeler`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md) | Generic `std`-only verification library: bounded state-space, MIP-0003 ESR, and trace-replay model checking, progress verdicts, and deterministic checkpoint thread-interleaving (`race`). |
-| [`cupeler-k8s-model`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-k8s-model/README.md) | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness`. |
+| [`cupeler`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md) | Generic `std`-only verification library: bounded state-space, MIP-0003 ESR, and trace-replay model checking, random walks for property tests, progress verdicts, and deterministic checkpoint thread-interleaving (`race`). |
+| [`cupeler-k8s-model`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-k8s-model/README.md) | Reusable Kubernetes model types, JSON/`FieldsV1` paths, observable canonicalization, injectable clock, oracle sanitization, and dev-only `InMemoryApiServer` / `KubeHarness` and `proptest` cluster strategies. |
 | [`cupeler-kube-runtime`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kube-runtime/README.md) | Reusable production HA runtime, `LeaseElector` (ESR-verified), client-side epoch write-gating, `/healthz`+`/readyz`+`/metrics` server, structured logging, strict YAML validation, and ESR-safe combinators (`run_finalizer`, `StatusPatcher`, `WriteAheadIntent`, `ControllerRunner`). |
 | [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md) | Reusable Tier-3 local `kine` + `kube-apiserver` test harness: ephemeral ECDSA P-256 PKI, direct `kine` SQLite pre-seeder, environment `.status` replay stub, local process runner, and offline/opt-in live SSA parity suite. |
 | `cupeler-types` | `cupeler.org/v1alpha1` [`Cupel`](https://cupeler.org) CRD schema, discovery/status-strip policies, and assay status types. |
@@ -205,7 +205,9 @@ mod tests {
 ```
 
 For exhaustive bounded ESR exploration, wrap `reconcile_widget` in a
-`cupeler::EsrModel` and pass it to `explore_model_with_context`. For
+`cupeler::EsrModel` and pass it to `explore_model_with_context`. To cover
+generated clusters and schedules too long to explore exhaustively, see
+[Combining with Property Testing](https://github.com/cupeler/cupeler/blob/main/crates/cupeler/README.md#combining-with-property-testing). For
 opt-in live `kine` + `kube-apiserver` parity tests, see
 [`cupeler-kine-harness`](https://github.com/cupeler/cupeler/blob/main/crates/cupeler-kine-harness/README.md).
 See [the adoption guide](https://github.com/cupeler/cupeler/blob/main/docs/minkgw-adoption-guide.md)

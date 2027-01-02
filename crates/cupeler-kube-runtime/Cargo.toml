@@ -34,5 +34,6 @@ bytes.workspace = true
 cupeler.workspace = true
 cupeler-k8s-model = { workspace = true, features = ["paused-time"] }
 http-body-util.workspace = true
+proptest.workspace = true
 schemars.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }
