@@ -50,8 +50,7 @@ pub enum ChildOwnership {
     None,
     /// Strongly owned child (via selector or controller ownerReference); eligible for stripping and delete remediation.
     Strong,
-    /// Attributed to the target, but not through an input that the shadow run also sees: matched via explicit
-    /// `spec.discovery.fieldManagers`, or below an object that is. Stripped from seed but never auto-deleted from prod.
+    /// Matched solely via explicit `spec.discovery.fieldManagers`, directly or below an object that is; stripped from seed but never auto-deleted from prod.
     ManagerOnly,
 }
 
@@ -665,85 +664,20 @@ pub fn classify_child_ownership(
     }
 }
 
-/// Object that the target may have created, with the evidence found on the
-/// object itself.
-struct Candidate<'a> {
-    key: &'a ObjectKey,
-    uid: Option<&'a str>,
-    /// Attributed without regard to any live owner.
-    is_strong_alone: bool,
-    live_owners: usize,
-    owns_via_deleted_input: bool,
-    is_explicit_manager_only: bool,
-}
-
-/// Candidates with their reverse owner references, by owner UID.
-#[derive(Default)]
-struct OwnershipGraph<'a> {
-    candidates: Vec<Candidate<'a>>,
-    controlled_by: BTreeMap<String, Vec<usize>>,
-    owned_by: BTreeMap<String, Vec<usize>>,
-}
-
-impl OwnershipGraph<'_> {
-    /// Returns every candidate attributed to the target, given that it reacts to
-    /// `input_uids`: those with an input or an attributed object as controller,
-    /// and those with no other live owners for which `has_evidence` holds.
-    fn attribute<'g>(
-        &'g self,
-        input_uids: impl Iterator<Item = &'g str>,
-        has_evidence: impl Fn(&Candidate<'_>) -> bool,
-    ) -> BTreeSet<usize> {
-        let mut attributed = BTreeSet::new();
-        let mut unattributed_owners: Vec<_> =
-            self.candidates.iter().map(|c| c.live_owners).collect();
-        let mut reached_uids: BTreeSet<&str> = input_uids.collect();
-        let mut unvisited: Vec<&str> = reached_uids.iter().copied().collect();
-        let mut found: Vec<_> = (0..self.candidates.len())
-            .filter(|&idx| {
-                let candidate = &self.candidates[idx];
-                candidate.is_strong_alone || (candidate.live_owners == 0 && has_evidence(candidate))
-            })
-            .collect();
-        loop {
-            for idx in found.drain(..) {
-                if attributed.insert(idx)
-                    && let Some(uid) = self.candidates[idx].uid
-                    && reached_uids.insert(uid)
-                {
-                    unvisited.push(uid);
-                }
-            }
-            let Some(owner_uid) = unvisited.pop() else {
-                return attributed;
-            };
-            found.extend(self.controlled_by.get(owner_uid).into_iter().flatten());
-            for &idx in self.owned_by.get(owner_uid).into_iter().flatten() {
-                unattributed_owners[idx] -= 1;
-                if unattributed_owners[idx] == 0 && has_evidence(&self.candidates[idx]) {
-                    found.push(idx);
-                }
-            }
-        }
-    }
-}
-
-/// Classifies all objects in `prod` with transitive resolution across multi-hop
-/// operator hierarchies (`RootCR -> Child1 -> Child2`) while unconditionally
-/// excluding built-in subcontroller edges, namespaces, noise resources, and
-/// `recovery_evidence` objects.
+/// Classifies all objects in `prod` with transitive `ChildOwnership::Strong`
+/// resolution across multi-hop operator hierarchies (`RootCR -> Child1 -> Child2`)
+/// while unconditionally excluding built-in subcontroller edges, namespaces,
+/// noise resources, and `recovery_evidence` objects.
 ///
-/// A child is [`ChildOwnership::Strong`], and so eligible for deletion, only
-/// through a selector, a deleted input, or a root input that is not itself
-/// attributed to the target. The shadow run never sees an attributed input, so
-/// it lacks the children of that input even when the live target still wants
-/// them, and would recreate them. Such children are
-/// [`ChildOwnership::ManagerOnly`], like everything else attributed on weaker
-/// evidence.
+/// What is left is [`ChildOwnership::ManagerOnly`] if only explicit
+/// `spec.discovery.fieldManagers` wrote it and all its live owners are attributed
+/// to the target or are root inputs. Owners that are `ManagerOnly` themselves
+/// count too, except for root inputs: those stay in the seed, because the shadow
+/// run must see every input that the live target sees.
 ///
-/// Builds a reverse ownership index in a single pass and visits each owner once
-/// per strength of evidence (`O(N + E)` edge visits even on reverse-sorted
-/// chains or owner-reference cycles).
+/// Builds a reverse ownership index in a single pass and propagates attributed
+/// parent UIDs via FIFO queues (`O(N + E)` even on reverse-sorted chains or
+/// owner-reference cycles).
 #[must_use]
 pub fn classify_all_children(
     prod: &ClusterSnapshot,
@@ -753,73 +687,152 @@ pub fn classify_all_children(
     extra_selectors: &[ChildSelector],
     recovery_evidence: &[ChildSelector],
 ) -> BTreeMap<ObjectKey, ChildOwnership> {
-    let mut graph = OwnershipGraph::default();
+    struct Candidate<'a> {
+        key: &'a ObjectKey,
+        obj: &'a StoredObject,
+        uid: Option<&'a str>,
+        has_managed_fields: bool,
+        live_non_root_refs: Vec<String>,
+        blocking_live_refs: usize,
+        is_strong: bool,
+    }
+
+    let mut strong_parent_uids = root_input_uids.clone();
+    let mut classifications: BTreeMap<ObjectKey, ChildOwnership> = BTreeMap::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut ctrl_children_by_parent: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut deleted_input_blockers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
     for (key, obj) in &prod.objects {
-        let mut candidate = Candidate {
-            key,
-            uid: obj.uid(),
-            is_strong_alone: false,
-            live_owners: 0,
-            owns_via_deleted_input: false,
-            is_explicit_manager_only: false,
-        };
-        // Which root inputs count as evidence is only known once everything is
-        // attributed, so none are passed here.
         match preclassify_object(
             obj,
-            &BTreeSet::new(),
+            &strong_parent_uids,
             all_live_uids,
             footprint,
             extra_selectors,
             recovery_evidence,
         ) {
             ObjectOwnershipPrecheck::Excluded => continue,
-            ObjectOwnershipPrecheck::StrongImmediate => candidate.is_strong_alone = true,
+            ObjectOwnershipPrecheck::StrongImmediate => {
+                classifications.insert(key.clone(), ChildOwnership::Strong);
+                if let Some(uid) = obj.uid()
+                    && strong_parent_uids.insert(uid.to_string())
+                {
+                    queue.push_back(uid.to_string());
+                }
+            }
             ObjectOwnershipPrecheck::Pending {
                 has_managed_fields,
                 live_ctrl_parents,
                 live_non_root_refs,
                 owns_via_deleted_input,
             } => {
-                candidate.live_owners = live_non_root_refs.len();
-                candidate.owns_via_deleted_input = owns_via_deleted_input;
-                candidate.is_explicit_manager_only =
-                    is_explicit_manager_only(obj, has_managed_fields, footprint);
-                let idx = graph.candidates.len();
-                for uid in live_ctrl_parents {
-                    graph.controlled_by.entry(uid).or_default().push(idx);
+                let idx = candidates.len();
+                for parent_uid in live_ctrl_parents {
+                    ctrl_children_by_parent
+                        .entry(parent_uid)
+                        .or_default()
+                        .push(idx);
                 }
-                for uid in live_non_root_refs {
-                    graph.owned_by.entry(uid).or_default().push(idx);
+                let blocking_live_refs = if owns_via_deleted_input {
+                    for blocker_uid in &live_non_root_refs {
+                        deleted_input_blockers
+                            .entry(blocker_uid.clone())
+                            .or_default()
+                            .push(idx);
+                    }
+                    live_non_root_refs.len()
+                } else {
+                    0
+                };
+                candidates.push(Candidate {
+                    key,
+                    obj,
+                    uid: obj.uid(),
+                    has_managed_fields,
+                    live_non_root_refs,
+                    blocking_live_refs,
+                    is_strong: false,
+                });
+            }
+        }
+    }
+
+    while let Some(parent_uid) = queue.pop_front() {
+        if let Some(child_indices) = ctrl_children_by_parent.remove(&parent_uid) {
+            for idx in child_indices {
+                let cand = &mut candidates[idx];
+                if !cand.is_strong {
+                    cand.is_strong = true;
+                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
+                    if let Some(uid) = cand.uid
+                        && strong_parent_uids.insert(uid.to_string())
+                    {
+                        queue.push_back(uid.to_string());
+                    }
                 }
             }
         }
-        graph.candidates.push(candidate);
+        if let Some(blocked_indices) = deleted_input_blockers.remove(&parent_uid) {
+            for idx in blocked_indices {
+                let cand = &mut candidates[idx];
+                if cand.is_strong || cand.blocking_live_refs == 0 {
+                    continue;
+                }
+                cand.blocking_live_refs -= 1;
+                if cand.blocking_live_refs == 0 {
+                    cand.is_strong = true;
+                    classifications.insert(cand.key.clone(), ChildOwnership::Strong);
+                    if let Some(uid) = cand.uid
+                        && strong_parent_uids.insert(uid.to_string())
+                    {
+                        queue.push_back(uid.to_string());
+                    }
+                }
+            }
+        }
     }
 
-    let root_inputs = || root_input_uids.iter().map(String::as_str);
-    let attributed = graph.attribute(root_inputs(), |c| {
-        c.owns_via_deleted_input || c.is_explicit_manager_only
-    });
-    let attributed_uids: BTreeSet<_> = attributed
-        .iter()
-        .filter_map(|&idx| graph.candidates[idx].uid)
-        .collect();
-    let strong = graph.attribute(
-        root_inputs().filter(|uid| !attributed_uids.contains(uid)),
-        |c| c.owns_via_deleted_input,
-    );
-    attributed
-        .into_iter()
-        .map(|idx| {
-            let ownership = if strong.contains(&idx) {
-                ChildOwnership::Strong
-            } else {
-                ChildOwnership::ManagerOnly
-            };
-            (graph.candidates[idx].key.clone(), ownership)
-        })
-        .collect()
+    if !footprint.explicit_field_managers.is_empty() {
+        let mut manager_only: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut unattributed_owners: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut waiting_by_owner: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            if cand.is_strong
+                || !is_explicit_manager_only(cand.obj, cand.has_managed_fields, footprint)
+            {
+                continue;
+            }
+            let owners = cand.live_non_root_refs.iter().map(String::as_str);
+            let unattributed: Vec<_> = owners
+                .filter(|uid| !strong_parent_uids.contains(*uid))
+                .collect();
+            if unattributed.is_empty() {
+                manager_only.push_back(idx);
+            } else if !cand.uid.is_some_and(|uid| root_input_uids.contains(uid)) {
+                unattributed_owners.insert(idx, unattributed.len());
+                for uid in unattributed {
+                    waiting_by_owner.entry(uid).or_default().push(idx);
+                }
+            }
+        }
+        while let Some(idx) = manager_only.pop_front() {
+            let cand = &candidates[idx];
+            classifications.insert(cand.key.clone(), ChildOwnership::ManagerOnly);
+            let waiting = cand.uid.and_then(|uid| waiting_by_owner.remove(uid));
+            for child in waiting.into_iter().flatten() {
+                if let Some(owners) = unattributed_owners.get_mut(&child) {
+                    *owners -= 1;
+                    if *owners == 0 {
+                        manager_only.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    classifications
 }
 
 /// Returns all object keys in `prod` classified as [`ChildOwnership::Strong`]
@@ -1977,16 +1990,14 @@ mod tests {
         ));
     }
 
-    /// Returns the attributed objects, as `(strong, manager only)`.
-    fn classify_owned(
-        prod: &ClusterSnapshot,
-        explicit_manager: Option<&str>,
-    ) -> (Vec<String>, Vec<String>) {
+    /// Returns the attributed objects, as `(strong, manager only)`, with `op` as
+    /// explicit field manager.
+    fn classify_owned(prod: &ClusterSnapshot) -> (Vec<String>, Vec<String>) {
         let core = |resource: &str| GvrSelector::core("v1", resource);
         let fp = DiscoveredFootprint {
             input_gvrs: ["apps", "services"].map(core).into(),
             output_gvrs: ["configmaps", "services"].map(core).into(),
-            explicit_field_managers: explicit_manager.map(Into::into).into_iter().collect(),
+            explicit_field_managers: BTreeSet::from(["op".into()]),
             ..DiscoveredFootprint::default()
         };
         let (_, roots) = crate::sanitize::collect_input_uid_sets(prod, &fp, &[], &[]);
@@ -2004,8 +2015,8 @@ mod tests {
         )
     }
 
-    /// Objects recognized only by field manager pass ownership on like any other
-    /// child, but never become eligible for deletion.
+    /// An object recognized only by field manager passes ownership on to what the
+    /// same manager wrote alone, but nothing below it becomes deletable.
     #[test]
     fn manager_only_ownership_carries_down_owner_chains() {
         let mut prod = ClusterSnapshot::default();
@@ -2020,22 +2031,30 @@ mod tests {
             &["op"],
             &[("configmaps/z-parent", true)],
         );
-        // A controller reference is enough, as it is below a strong child.
-        let y_child = [("configmaps/y-child", true)];
-        insert("configmaps/x-edited", &["op", "user"], &y_child);
         insert(
-            "configmaps/w-linked",
+            "configmaps/x-linked",
             &["op"],
-            &[("configmaps/x-edited", false)],
+            &[("configmaps/y-child", false)],
         );
+        insert("apps/live", &["user"], &[]);
+        let all_attributed = [("apps/live", false), ("configmaps/z-parent", true)];
+        insert("configmaps/shared", &["op"], &all_attributed);
 
-        insert("configmaps/external", &["user"], &[]);
-        let link = [("configmaps/z-parent", false)];
-        insert("configmaps/edited-linked", &["op", "user"], &link);
+        // The shadow run could not reproduce what others wrote.
         let parent = [("configmaps/z-parent", true)];
-        insert("configmaps/made-by-other", &["user"], &parent);
-        let external = ("configmaps/external", true);
-        insert("configmaps/held-by-external", &["op"], &[external, link[0]]);
+        insert("configmaps/edited", &["op", "user"], &parent);
+        insert(
+            "configmaps/below-edited",
+            &["op"],
+            &[("configmaps/edited", true)],
+        );
+        insert("configmaps/external", &["user"], &[]);
+        let external = ("configmaps/external", false);
+        insert(
+            "configmaps/held-by-external",
+            &["op"],
+            &[external, parent[0]],
+        );
         insert(
             "configmaps/cycle-a",
             &["op"],
@@ -2047,81 +2066,67 @@ mod tests {
             &[("configmaps/cycle-a", true)],
         );
 
-        let (strong, manager_only) = classify_owned(&prod, Some("op"));
+        let (strong, manager_only) = classify_owned(&prod);
         assert_eq!(strong, [""; 0]);
-        let expected = ["w-linked", "x-edited", "y-child", "z-parent"];
+        let expected = ["shared", "x-linked", "y-child", "z-parent"];
         assert_eq!(
             manager_only,
             expected.map(|name| format!("configmaps/{name}"))
         );
     }
 
-    /// The live target still sees an input that was stripped from the seed, so
-    /// it would recreate the children that the shadow run lacks.
+    /// The shadow run must see every input that the live target sees. Otherwise,
+    /// it lacks children that are not leftovers.
     #[test]
-    fn children_of_a_stripped_input_are_only_as_strong_as_the_input() {
+    fn manager_only_ownership_does_not_carry_down_to_inputs() {
         let mut prod = ClusterSnapshot::default();
         let mut insert = |object: &str, managers: &[&str], owners: &[(&str, bool)]| {
             insert_owned(&mut prod, object, managers, owners);
         };
+        insert("configmaps/parent", &["op"], &[]);
+        insert(
+            "services/controlled",
+            &["op"],
+            &[("configmaps/parent", true)],
+        );
+        insert("services/linked", &["op"], &[("configmaps/parent", false)]);
+        insert("configmaps/leaf", &["op"], &[("services/controlled", true)]);
+
         insert("apps/live", &["user"], &[]);
-        insert("configmaps/strong", &["op"], &[("apps/live", true)]);
-        insert("services/strong", &["op"], &[("configmaps/strong", true)]);
-        insert(
-            "configmaps/strong-leaf",
-            &["op"],
-            &[("services/strong", true)],
-        );
-        insert("services/by-user", &["user"], &[]);
-        insert(
-            "configmaps/below-user",
-            &["op"],
-            &[("services/by-user", true)],
-        );
-        insert("configmaps/orphan", &["op"], &[("apps/deleted", true)]);
+        insert("services/alone", &["op"], &[]);
+        insert("services/of-live", &["op"], &[("apps/live", false)]);
 
-        insert("services/weak", &["op"], &[]);
-        insert("configmaps/weak-leaf", &["op"], &[("services/weak", true)]);
-        // Links do not say who made an object, and one to an input that only the
-        // live target sees may be why it keeps the object.
-        insert(
-            "configmaps/linked",
-            &["op"],
-            &[("configmaps/strong", false)],
-        );
-        let orphan_and_weak = [("apps/deleted", true), ("services/weak", false)];
-        insert("configmaps/shared-orphan", &["op"], &orphan_and_weak);
-
-        let (strong, manager_only) = classify_owned(&prod, Some("op"));
-        let expected = [
-            "configmaps/below-user",
-            "configmaps/orphan",
-            "configmaps/strong",
-            "configmaps/strong-leaf",
-            "services/strong",
-        ];
-        assert_eq!(strong, expected);
-        let expected = [
-            "configmaps/linked",
-            "configmaps/shared-orphan",
-            "configmaps/weak-leaf",
-            "services/weak",
-        ];
+        let (strong, manager_only) = classify_owned(&prod);
+        assert_eq!(strong, ["configmaps/leaf"]);
+        let expected = ["configmaps/parent", "services/alone", "services/of-live"];
         assert_eq!(manager_only, expected);
     }
 
-    /// Each object of a cycle is the only evidence for the other, which is not
-    /// enough to delete either, with or without explicit field managers.
+    /// An owner that is not the controller does not say who made an object, but
+    /// it must belong to the target before the object can count as an orphan.
     #[test]
-    fn an_input_and_a_child_that_own_each_other_are_not_deletable() {
+    fn orphans_are_strong_once_all_live_owners_are() {
         let mut prod = ClusterSnapshot::default();
-        let service = [("services/a", true)];
-        insert_owned(&mut prod, "configmaps/a", &["op"], &service);
-        insert_owned(&mut prod, "services/a", &["op"], &[("configmaps/a", true)]);
-        for manager in [None, Some("op")] {
-            let (strong, manager_only) = classify_owned(&prod, manager);
-            assert_eq!(strong, [""; 0]);
-            assert_eq!(manager_only, ["configmaps/a", "services/a"]);
-        }
+        let mut insert = |object: &str, owners: &[(&str, bool)]| {
+            insert_owned(&mut prod, object, &["op", "user"], owners);
+        };
+        let deleted = ("apps/deleted", true);
+        insert("apps/live", &[]);
+        insert("configmaps/child", &[("apps/live", true)]);
+        insert("configmaps/external", &[]);
+        // Sorts before the owner that it waits for.
+        insert(
+            "configmaps/abandoned",
+            &[deleted, ("configmaps/child", false)],
+        );
+        insert(
+            "configmaps/held",
+            &[deleted, ("configmaps/external", false)],
+        );
+        insert("configmaps/linked", &[("configmaps/child", false)]);
+
+        let (strong, manager_only) = classify_owned(&prod);
+        assert_eq!(strong, ["configmaps/abandoned", "configmaps/child"]);
+        assert_eq!(manager_only, [""; 0]);
     }
 }

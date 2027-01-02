@@ -17,7 +17,9 @@ use cupeler_core::remediate::{RemediationPlan, RemediationStep, plan_divergence_
 use cupeler_core::sanitize::{SanitizedSeed, apply_status_strip_rule, sanitize_snapshot};
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_k8s_model::strategies::{ResourceShape, SnapshotShape, cluster_snapshot, conditions};
-use cupeler_types::{AssayMode, Cupel, CupelSpec, GvrSelector, ObjectKey, StatusStripRule};
+use cupeler_types::{
+    AssayMode, ChildSelector, Cupel, CupelSpec, GvrSelector, ObjectKey, StatusStripRule,
+};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -25,7 +27,9 @@ const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
 /// The operator being assayed: its Deployment, field manager, and status slice.
 const TARGET: &str = "gateway-operator";
 /// Kinds that its RBAC lets it create.
-const CREATABLE: [&str; 2] = ["Service", "ConfigMap"];
+const CREATABLE: [&str; 3] = ["Service", "ConfigMap", "Secret"];
+/// Kinds that it watches.
+const WATCHED: [&str; 3] = ["Gateway", "TCPRoute", "Service"];
 
 /// Input and status kinds, then kinds the operator creates, then a kind outside
 /// its RBAC.
@@ -49,6 +53,7 @@ fn shape() -> SnapshotShape {
             .status(prop::collection::vec(parent, 0..4).prop_map(|p| json!({ "parents": p }))),
         ResourceShape::new(gvr("", "v1", "services"), "Service").spec(size()),
         ResourceShape::new(gvr("", "v1", "configmaps"), "ConfigMap").spec(size()),
+        ResourceShape::new(gvr("", "v1", "secrets"), "Secret").spec(size()),
         ResourceShape::new(gvr("", "v1", "pods"), "Pod").spec(size()),
     ])
     .managers([TARGET, "user", "kubectl"])
@@ -79,7 +84,8 @@ fn setup() -> impl Strategy<Value = Setup> {
 }
 
 fn setup_with(shared_status: impl Strategy<Value = bool>) -> impl Strategy<Value = Setup> {
-    (shared_status, any::<bool>()).prop_map(|(shared_status, explicit_managers)| {
+    let flags = (shared_status, any::<bool>(), any::<bool>());
+    flags.prop_map(|(shared_status, explicit_managers, select_secrets)| {
         let cupel: Cupel = serde_json::from_value(json!({
             "apiVersion": "cupeler.org/v1alpha1",
             "kind": "Cupel",
@@ -99,6 +105,13 @@ fn setup_with(shared_status: impl Strategy<Value = bool>) -> impl Strategy<Value
         }
         if explicit_managers {
             spec.discovery.field_managers = vec![TARGET.into()];
+        }
+        if select_secrets {
+            spec.discovery.extra_child_selectors = vec![ChildSelector {
+                gvr: GvrSelector::core("v1", "secrets"),
+                match_labels: BTreeMap::new(),
+                namespace: None,
+            }];
         }
         let footprint = discover_footprint(&target(), &spec);
         Setup { spec, footprint }
@@ -135,7 +148,11 @@ fn target() -> ControllerTargetInfo {
                 &["services"],
                 &["get", "list", "watch", "create", "patch", "delete"],
             ),
-            rule("", &["configmaps"], &["create", "patch", "delete"]),
+            rule(
+                "",
+                &["configmaps", "secrets"],
+                &["create", "patch", "delete"],
+            ),
         ],
         served_versions: BTreeMap::from([served("gateways"), served("tcproutes")]),
         ..ControllerTargetInfo::default()
@@ -143,6 +160,10 @@ fn target() -> ControllerTargetInfo {
 }
 
 impl Setup {
+    fn is_manager_explicit(&self) -> bool {
+        !self.spec.discovery.field_managers.is_empty()
+    }
+
     fn sanitize(&self, prod: &ClusterSnapshot) -> SanitizedSeed {
         sanitize_snapshot(prod, &self.footprint, &self.spec)
     }
@@ -228,6 +249,13 @@ fn delete<'a>(cluster: &mut ClusterSnapshot, keys: impl IntoIterator<Item = &'a 
     }
 }
 
+fn deleted_keys(plan: &RemediationPlan) -> impl Iterator<Item = &ObjectKey> {
+    plan.executable_steps.iter().filter_map(|step| match step {
+        RemediationStep::ScrubOrphanedObject { key, .. } => Some(key),
+        _ => None,
+    })
+}
+
 fn scrub(prod: &ClusterSnapshot, plan: &RemediationPlan) -> ClusterSnapshot {
     let mut live = prod.clone();
     let mut orphans = Vec::new();
@@ -265,27 +293,137 @@ fn surviving_inputs(seed: &SanitizedSeed, live: &ClusterSnapshot) -> ClusterSnap
     inputs
 }
 
+fn is_watched(object: &StoredObject) -> bool {
+    WATCHED.contains(&object.kind.as_str())
+}
+
 /// Independent rule for what may be deleted, which ignores how the
-/// implementation classified anything: the operator can create this kind, and a
-/// chain of controller references leads to a watched object that the shadow run
-/// also saw, or that is gone. The live operator recreates anything below an
-/// input that only it can see.
+/// implementation classified anything: a selector matches the object, or the
+/// operator can create this kind and a chain of controller references leads to
+/// a watched object that is gone, or to one that the shadow run saw or made.
 fn may_delete(
+    setup: &Setup,
     prod: &ClusterSnapshot,
     seed: &SanitizedSeed,
+    shadow: &ClusterSnapshot,
+    deleted: &BTreeSet<&ObjectKey>,
     object: &StoredObject,
     depth: usize,
 ) -> bool {
-    CREATABLE.contains(&object.kind.as_str())
-        && object.owner_references().iter().any(|owner| {
-            let watched = ["Gateway", "TCPRoute", "Service"].contains(&owner.kind.as_str());
-            let parent = prod.objects.values().find(|o| o.uid() == Some(&owner.uid));
-            owner.controller
-                && parent.map_or(watched, |parent| {
-                    (watched && seed.objects.contains_key(&parent.key))
-                        || (depth > 0 && may_delete(prod, seed, parent, depth - 1))
-                })
-        })
+    let is_made = |key: &ObjectKey| !seed.objects.contains_key(key);
+    let selectors = &setup.spec.discovery.extra_child_selectors;
+    selectors.iter().any(|s| s.gvr == object.key.gvr)
+        || CREATABLE.contains(&object.kind.as_str())
+            && object.owner_references().iter().any(|owner| {
+                let watched = WATCHED.contains(&owner.kind.as_str());
+                let parent = prod.objects.values().find(|o| o.uid() == Some(&owner.uid));
+                owner.controller
+                    && parent.map_or(watched, |parent| {
+                        deleted.contains(&parent.key)
+                            || (shadow.get(&parent.key).is_some()
+                                && (watched || is_made(&parent.key)))
+                            || (depth > 0
+                                && may_delete(
+                                    setup,
+                                    prod,
+                                    seed,
+                                    shadow,
+                                    deleted,
+                                    parent,
+                                    depth - 1,
+                                ))
+                    })
+            })
+}
+
+/// An operator that makes each child for one watched object.
+struct Operator<'a> {
+    prod: &'a ClusterSnapshot,
+    /// Watched object that explains a child whose owners do not.
+    hidden_purposes: BTreeMap<&'a ObjectKey, &'a ObjectKey>,
+}
+
+/// Watched object that a child was made for.
+enum Purpose<'a> {
+    /// Controls the child, directly or through others that the operator made.
+    Linked(&'a ObjectKey),
+    Hidden(&'a ObjectKey),
+}
+
+impl<'a> Operator<'a> {
+    /// Assigns `choices` in order. An object that gets none is a leftover.
+    fn new(prod: &'a ClusterSnapshot, choices: &[Option<prop::sample::Index>]) -> Self {
+        let watched: Vec<_> = prod.objects.values().filter(|o| is_watched(o)).collect();
+        let purposes = prod
+            .objects
+            .keys()
+            .zip(choices)
+            .filter_map(|(key, choice)| {
+                let choice = choice.filter(|_| !watched.is_empty())?;
+                Some((key, &watched[choice.index(watched.len())].key))
+            });
+        Self {
+            prod,
+            hidden_purposes: purposes.collect(),
+        }
+    }
+
+    fn may_have_made(object: &StoredObject) -> bool {
+        CREATABLE.contains(&object.kind.as_str()) && object.managers().any(|m| m == TARGET)
+    }
+
+    fn purpose(&self, mut object: &'a StoredObject) -> Option<Purpose<'a>> {
+        for _ in 0..=self.prod.objects.len() {
+            let owners = object.owner_references();
+            let controller = owners.iter().find(|owner| owner.controller);
+            let controller = controller.and_then(|owner| {
+                let mut objects = self.prod.objects.values();
+                objects.find(|o| o.uid() == Some(&owner.uid))
+            });
+            match controller {
+                Some(controller) if is_watched(controller) => {
+                    return Some(Purpose::Linked(&controller.key));
+                }
+                Some(controller) if Self::may_have_made(controller) => object = controller,
+                _ => {
+                    let hidden = self.hidden_purposes.get(&object.key);
+                    return hidden.copied().map(Purpose::Hidden);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the operator makes `object` while it sees the watched objects in
+    /// `live`.
+    fn makes(&self, object: &'a StoredObject, live: &ClusterSnapshot) -> bool {
+        CREATABLE.contains(&object.kind.as_str())
+            && self.purpose(object).is_some_and(|purpose| {
+                let (Purpose::Linked(key) | Purpose::Hidden(key)) = purpose;
+                live.get(key).is_some()
+            })
+    }
+
+    /// What it leaves behind when it starts from `seed`.
+    fn run(&self, seed: &SanitizedSeed) -> ClusterSnapshot {
+        let mut shadow = ClusterSnapshot {
+            objects: seed.objects.clone(),
+        };
+        loop {
+            let made: Vec<_> = seed
+                .stripped_children
+                .iter()
+                .filter(|key| shadow.get(key).is_none())
+                .map(|key| &self.prod.objects[key])
+                .filter(|object| self.makes(object, &shadow))
+                .cloned()
+                .collect();
+            if made.is_empty() {
+                return shadow;
+            }
+            made.into_iter().for_each(|object| shadow.insert(object));
+        }
+    }
 }
 
 proptest! {
@@ -310,15 +448,30 @@ proptest! {
     #[test]
     fn children_of_stripped_children_are_stripped(setup in setup(), prod in cluster()) {
         let seed = setup.sanitize(&prod);
-        let stripped = seed.stripped_children.iter();
-        let uids: BTreeSet<_> = stripped.filter_map(|key| prod.objects[key].uid()).collect();
+        let uids = |keys: &BTreeSet<ObjectKey>| -> BTreeSet<_> {
+            keys.iter().filter_map(|key| prod.objects[key].uid()).collect()
+        };
+        let (stripped, weak) = (uids(&seed.stripped_children), uids(&seed.manager_only_stripped));
         for key in seed.objects.keys() {
             let object = &prod.objects[key];
-            let attributable = CREATABLE.contains(&object.kind.as_str())
-                && object.managers().any(|manager| manager == TARGET);
+            if !CREATABLE.contains(&object.kind.as_str()) {
+                continue;
+            }
             let owners = object.owner_references();
-            let leaked = owners.iter().any(|o| o.controller && uids.contains(o.uid.as_str()));
-            prop_assert!(!(attributable && leaked), "{key} leaks into the seed");
+            let has_strong_controller = owners.iter().any(|owner| {
+                let uid = owner.uid.as_str();
+                owner.controller && stripped.contains(uid) && !weak.contains(uid)
+            });
+            let is_target_writer = object.managers().any(|manager| manager == TARGET);
+            prop_assert!(!(has_strong_controller && is_target_writer), "{key} leaks into the seed");
+
+            // Weaker evidence does not carry down to inputs or to objects that
+            // others wrote too.
+            let has_only_stripped_owners =
+                !owners.is_empty() && owners.iter().all(|owner| stripped.contains(owner.uid.as_str()));
+            let is_target_only = is_target_writer && object.managers().all(|m| m == TARGET);
+            let leaks = has_only_stripped_owners && is_target_only && !is_watched(object);
+            prop_assert!(!(leaks && setup.is_manager_explicit()), "{key} leaks into the seed");
         }
     }
 
@@ -391,15 +544,45 @@ proptest! {
         other in cluster(),
     ) {
         let seed = setup.sanitize(&prod);
-        let plan = setup.plan(&prod, &arbitrary_shadow(&seed, &other), &seed);
+        let shadow = arbitrary_shadow(&seed, &other);
+        let plan = setup.plan(&prod, &shadow, &seed);
+        let deleted: BTreeSet<_> = deleted_keys(&plan).collect();
         for step in &plan.executable_steps {
             if let RemediationStep::ScrubOrphanedObject { key, preconditions } = step {
                 let object = prod.get(key).expect("deletes a live object");
                 let depth = prod.objects.len();
                 prop_assert!(!seed.manager_only_stripped.contains(key), "deletes {key}");
-                prop_assert!(may_delete(&prod, &seed, object, depth), "deletes {key}");
+                prop_assert!(
+                    may_delete(&setup, &prod, &seed, &shadow, &deleted, object, depth),
+                    "deletes {key}"
+                );
                 prop_assert_eq!(preconditions.uid.as_deref(), object.uid());
             }
+        }
+    }
+
+    /// Otherwise the target would undo the deletion, and every assay would plan
+    /// the same outage again.
+    #[test]
+    fn remediation_never_deletes_what_the_target_still_makes(
+        setup in setup(),
+        prod in cluster(),
+        choices in prop::collection::vec(any::<Option<prop::sample::Index>>(), 8),
+    ) {
+        let seed = setup.sanitize(&prod);
+        let operator = Operator::new(&prod, &choices);
+        let shadow = operator.run(&seed);
+        let plan = setup.plan(&prod, &shadow, &seed);
+        let live = scrub(&prod, &plan);
+        for key in deleted_keys(&plan) {
+            let object = &prod.objects[key];
+            // Nothing links some children to the input that they are for, so
+            // nothing shows that the shadow run never saw that input.
+            let is_unknowable = matches!(
+                operator.purpose(object),
+                Some(Purpose::Hidden(input)) if shadow.get(input).is_none()
+            );
+            prop_assert!(is_unknowable || !operator.makes(object, &live), "deletes {key}");
         }
     }
 

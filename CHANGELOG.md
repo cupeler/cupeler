@@ -73,15 +73,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
   its self-loop fast path, returning `None` when `entry` is excluded.
-- Children of an object recognized only through `spec.discovery.fieldManagers`
-  are now stripped from the clean-start seed like the object itself. They used to
-  stay behind without their fields, so a leftover one was reported as
+- Objects below one that is recognized only through
+  `spec.discovery.fieldManagers` are now stripped from the clean-start seed too,
+  if only those managers wrote them and the target does not watch them. They used
+  to stay behind without their fields, so a leftover one was reported as
   `SpecMismatch`, and `Remediate` mode fenced and restarted the target without
   being able to fix it. Such leftovers are now reported and never deleted.
-- `Remediate` mode no longer deletes children of a watched object that was itself
-  stripped on that evidence, because the live target would recreate them. It also
-  no longer deletes a watched object and its child that own each other. Both are
-  reported instead.
+- `Remediate` mode no longer deletes the children of a leftover that it leaves in
+  place because only `spec.discovery.fieldManagers` recognizes it. The live target
+  could still react to the leftover and recreate them, so every assay planned the
+  same outage again. They are now reported too.
 
 ## [0.1.0]
 

@@ -1,5 +1,7 @@
 //! Drift classification and ordered guarded remediation planning.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use cupeler_types::{
     AssayMode, CupelSpec, DivergenceKind, DriftClass, ObjectKey, RemediationActionKind,
     ResourceDivergence, StatusStripRule,
@@ -7,7 +9,7 @@ use cupeler_types::{
 
 use crate::ownership::StatusOwnership;
 use crate::sanitize::SanitizedSeed;
-use crate::snapshot::ClusterSnapshot;
+use crate::snapshot::{ClusterSnapshot, StoredObject};
 
 /// Optimistic concurrency preconditions checked before mutating/deleting a prod object.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -78,6 +80,41 @@ fn preconditions_for(key: &ObjectKey, prod: &ClusterSnapshot) -> ObjectPrecondit
         .unwrap_or_default()
 }
 
+/// Returns the orphans that stay in production: those stripped on weaker
+/// evidence, which remediation never deletes, and every orphan below them.
+///
+/// The live target may still react to an orphan that stays, although the shadow
+/// run never saw it. It would then recreate whatever is deleted below it.
+fn orphans_left_in_place<'a>(
+    divergences: &'a [ResourceDivergence],
+    seed: &SanitizedSeed,
+    prod: &ClusterSnapshot,
+) -> BTreeSet<&'a ObjectKey> {
+    let mut unvisited = Vec::new();
+    let mut controlled_by: BTreeMap<String, Vec<&ObjectKey>> = BTreeMap::new();
+    for div in divergences {
+        if div.kind != DivergenceKind::MissingInShadow {
+            continue;
+        }
+        if seed.manager_only_stripped.contains(&div.key) {
+            unvisited.push(&div.key);
+        }
+        let owners = prod.get(&div.key).map(StoredObject::owner_references);
+        for owner in owners.into_iter().flatten().filter(|r| r.controller) {
+            controlled_by.entry(owner.uid).or_default().push(&div.key);
+        }
+    }
+    let mut left = BTreeSet::new();
+    while let Some(key) = unvisited.pop() {
+        if left.insert(key)
+            && let Some(uid) = prod.get(key).and_then(StoredObject::uid)
+        {
+            unvisited.extend(controlled_by.remove(uid).unwrap_or_default());
+        }
+    }
+    left
+}
+
 /// Plans remediation for an oscillation or write war.
 #[must_use]
 pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
@@ -102,8 +139,8 @@ pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
 /// Any concrete leftover `.status` mismatch, deletable orphaned child, or
 /// `SpecMismatch` produces **FenceTarget -> Scrub -> UnfenceAndRestartTarget**,
 /// ensuring a restarted controller never inherits dirty cluster state. Objects
-/// stripped on weaker evidence, such as an explicit field manager
-/// (`seed.manager_only_stripped`), are never emitted as `ScrubOrphanedObject` deletes (and never trigger a
+/// stripped solely via explicit `managedFields` (`seed.manager_only_stripped`),
+/// and orphans below such an object that is an orphan itself, are never emitted as `ScrubOrphanedObject` deletes (and never trigger a
 /// pointless scale-to-0 fence when no other scrub/spec drift exists). Pure
 /// `UnexpectedInShadow` or missing-in-prod status drift produces
 /// `BounceTargetPods`.
@@ -122,6 +159,7 @@ pub fn plan_divergence_remediation(
         };
     }
 
+    let left_in_place = orphans_left_in_place(divergences, seed, prod);
     let mut scrub_steps = Vec::new();
     let mut has_spec_mismatch = false;
     let mut has_non_deletable_orphan = false;
@@ -134,7 +172,7 @@ pub fn plan_divergence_remediation(
         }
         match div.kind {
             DivergenceKind::MissingInShadow => {
-                if seed.manager_only_stripped.contains(&div.key) {
+                if left_in_place.contains(&div.key) {
                     has_non_deletable_orphan = true;
                 } else {
                     scrub_steps.push(RemediationStep::ScrubOrphanedObject {
@@ -217,14 +255,12 @@ pub fn plan_divergence_remediation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cupeler_types::{DiffPolicy, GvrSelector, TargetRef};
+    use cupeler_types::{ChildSelector, DiffPolicy, GvrSelector, TargetRef};
     use serde_json::json;
 
     use crate::diff::diff_observables;
     use crate::discovery::DiscoveredFootprint;
     use crate::sanitize::sanitize_snapshot;
-    use crate::snapshot::StoredObject;
-    use std::collections::BTreeSet;
 
     fn spec_with_mode(mode: AssayMode) -> CupelSpec {
         CupelSpec {
@@ -599,25 +635,33 @@ mod tests {
         }
     }
 
-    /// Diffs `chain` against a shadow run that adds nothing to the seed, as when
-    /// the target no longer creates its first object. Every link is a controller
-    /// reference to the object before it, and every object is written by `op`,
-    /// which watches Services and may create all three kinds.
-    fn leftover_chain(chain: &[(&str, &str)]) -> (Vec<DivergenceKind>, RemediationPlan) {
+    /// Plans remediation for `objects`, given as `(kind/name, controller)`, which
+    /// were all written by `op`. It watches Services and may create all three
+    /// kinds, but now only makes a Secret for each Service it sees.
+    fn plan_for_leftovers(
+        objects: &[(&str, Option<&str>)],
+        selects_secrets: bool,
+    ) -> (Vec<DivergenceKind>, RemediationPlan) {
+        let gvr = |kind: &str| GvrSelector::core("v1", format!("{}s", kind.to_lowercase()));
         let mut prod = ClusterSnapshot::default();
-        let mut owners = json!([]);
-        for (kind, name) in chain {
-            let gvr = GvrSelector::core("v1", format!("{}s", kind.to_lowercase()));
-            let uid = format!("uid-{name}");
+        for (object, controller) in objects {
+            let (kind, name) = object.split_once('/').expect("kind/name");
+            let owners: Vec<_> = controller
+                .iter()
+                .map(|owner| {
+                    let (kind, name) = owner.split_once('/').expect("kind/name");
+                    json!({"apiVersion": "v1", "kind": kind, "name": name, "uid": owner, "controller": true})
+                })
+                .collect();
             prod.insert(StoredObject::new(
-                ObjectKey::namespaced(gvr, "apps", *name),
+                ObjectKey::namespaced(gvr(kind), "apps", name),
                 json!({
                     "apiVersion": "v1",
                     "kind": kind,
                     "metadata": {
                         "name": name,
                         "namespace": "apps",
-                        "uid": uid,
+                        "uid": object,
                         "managedFields": [{
                             "manager": "op",
                             "operation": "Apply",
@@ -630,23 +674,31 @@ mod tests {
                     "data": {"k": "v"}
                 }),
             ));
-            owners = json!([{"apiVersion": "v1", "kind": kind, "name": name, "uid": uid, "controller": true}]);
         }
 
         let mut spec = spec_with_mode(AssayMode::Remediate);
         spec.discovery.field_managers = vec!["op".into()];
+        if selects_secrets {
+            spec.discovery.extra_child_selectors = vec![ChildSelector {
+                gvr: gvr("Secret"),
+                match_labels: BTreeMap::new(),
+                namespace: None,
+            }];
+        }
         let footprint = DiscoveredFootprint {
-            input_gvrs: BTreeSet::from([GvrSelector::core("v1", "services")]),
-            output_gvrs: ["configmaps", "secrets", "services"]
-                .map(|resource| GvrSelector::core("v1", resource))
-                .into(),
+            input_gvrs: BTreeSet::from([gvr("Service")]),
+            output_gvrs: ["ConfigMap", "Secret", "Service"].map(gvr).into(),
             explicit_field_managers: BTreeSet::from(["op".into()]),
             ..DiscoveredFootprint::default()
         };
         let seed = sanitize_snapshot(&prod, &footprint, &spec);
-        let shadow = ClusterSnapshot {
+        let mut shadow = ClusterSnapshot {
             objects: seed.objects.clone(),
         };
+        if seed.objects.values().any(|object| object.kind == "Service") {
+            let secrets = prod.objects.values().filter(|o| o.kind == "Secret");
+            secrets.for_each(|secret| shadow.insert(secret.clone()));
+        }
         let divergences = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
         let plan = plan_divergence_remediation(&divergences, &seed, &prod, &spec);
         (divergences.iter().map(|d| d.kind).collect(), plan)
@@ -656,27 +708,98 @@ mod tests {
     /// delete, so a leftover chain must be reported without an outage.
     #[test]
     fn orphaned_manager_only_chain_is_reported_without_an_outage() {
-        let (kinds, plan) = leftover_chain(&[("ConfigMap", "parent"), ("ConfigMap", "child")]);
+        let chain = [
+            ("ConfigMap/parent", None),
+            ("ConfigMap/child", Some("ConfigMap/parent")),
+        ];
+        let (kinds, plan) = plan_for_leftovers(&chain, false);
         assert_eq!(kinds, [DivergenceKind::MissingInShadow; 2]);
         assert_eq!(plan.recommended_action, RemediationActionKind::None);
         assert!(plan.executable_steps.is_empty());
     }
 
-    /// The live target still sees a watched object that the shadow run lacks, so
-    /// it would recreate whatever remediation deletes below that object.
+    /// The live target still makes the Secret for a leftover Service, so it would
+    /// undo the deletion, and every assay would plan the same outage again.
     #[test]
-    fn children_of_a_manager_only_input_are_reported_without_an_outage() {
-        let chain = [("ConfigMap", "p"), ("Service", "s"), ("Secret", "c")];
-        for chain in [&chain[..], &chain[1..]] {
-            let (kinds, plan) = leftover_chain(chain);
-            assert_eq!(kinds, vec![DivergenceKind::MissingInShadow; chain.len()]);
+    fn children_of_a_leftover_input_are_never_deleted() {
+        let parent = ("ConfigMap/p", None);
+        let service = ("Service/s", Some("ConfigMap/p"));
+        let secret = ("Secret/c", Some("Service/s"));
+        let cases: [(&[_], bool, usize); 5] = [
+            (&[parent, service, secret], false, 1),
+            (&[parent, service, secret], true, 1),
+            (&[parent, service, ("Secret/c", None)], true, 1),
+            // Without an owner, the Service itself is recognized and stripped.
+            (&[("Service/s", None), secret], false, 2),
+            (&[("Service/s", None), secret], true, 2),
+        ];
+        for (objects, selects_secrets, leftovers) in cases {
+            let (kinds, plan) = plan_for_leftovers(objects, selects_secrets);
+            let case = format!("{objects:?}, selector: {selects_secrets}");
+            assert!(plan.executable_steps.is_empty(), "{case}: {plan:?}");
+            assert_eq!(plan.recommended_action, RemediationActionKind::None);
             assert_eq!(
-                plan.recommended_action,
-                RemediationActionKind::None,
-                "{chain:?}: {:?}",
-                plan.executable_steps
+                kinds,
+                vec![DivergenceKind::MissingInShadow; leftovers],
+                "{case}"
             );
-            assert!(plan.executable_steps.is_empty());
         }
+    }
+
+    /// A parent that remediation never deletes only protects its children while
+    /// it is a leftover itself.
+    #[test]
+    fn orphans_are_deleted_unless_their_parent_is_a_leftover_that_stays() {
+        use DivergenceKind::{MissingInShadow, SpecMismatch};
+
+        let key = |name: &str| ObjectKey::namespaced(GvrSelector::core("v1", "x"), "apps", name);
+        let mut prod = ClusterSnapshot::default();
+        let mut insert = |name: &str, owner: &str, controller: bool| {
+            let owner = json!({"apiVersion": "v1", "kind": "X", "name": owner, "uid": owner, "controller": controller});
+            let metadata =
+                json!({"name": name, "namespace": "apps", "uid": name, "ownerReferences": [owner]});
+            prod.insert(StoredObject::new(key(name), json!({"metadata": metadata})));
+        };
+        insert("parent", "gone", true);
+        insert("child", "parent", true);
+        insert("grandchild", "child", true);
+        insert("linked", "parent", false);
+        let seed = SanitizedSeed {
+            stripped_children: prod.objects.keys().cloned().collect(),
+            manager_only_stripped: BTreeSet::from([key("parent")]),
+            ..SanitizedSeed::default()
+        };
+        let deletes = |parent: Option<DivergenceKind>, orphans: &[&str]| {
+            let parent = parent.map(|kind| ("parent", kind));
+            let orphans = orphans.iter().map(|name| (*name, MissingInShadow));
+            let divergences: Vec<_> = orphans
+                .chain(parent)
+                .map(|(name, kind)| ResourceDivergence {
+                    key: key(name),
+                    kind,
+                    detail: String::new(),
+                    mismatched_status_rules: Vec::new(),
+                })
+                .collect();
+            let spec = spec_with_mode(AssayMode::Remediate);
+            let plan = plan_divergence_remediation(&divergences, &seed, &prod, &spec);
+            let steps = plan.executable_steps.into_iter();
+            let deleted = steps.filter_map(|step| match step {
+                RemediationStep::ScrubOrphanedObject { key, .. } => Some(key.name),
+                _ => None,
+            });
+            deleted.collect::<Vec<_>>()
+        };
+        let orphans = ["child", "grandchild"];
+        assert_eq!(deletes(None, &orphans), orphans);
+        assert_eq!(deletes(Some(SpecMismatch), &orphans), orphans);
+        assert_eq!(deletes(Some(MissingInShadow), &orphans), [""; 0]);
+        // The shadow run made the child, so it would have made the grandchild.
+        assert_eq!(
+            deletes(Some(MissingInShadow), &["grandchild"]),
+            ["grandchild"]
+        );
+        // Only a controller says who made an object.
+        assert_eq!(deletes(Some(MissingInShadow), &["linked"]), ["linked"]);
     }
 }

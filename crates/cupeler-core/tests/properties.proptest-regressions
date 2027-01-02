@@ -4,5 +4,7 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc 35cd2dd6cf3256dd73a83004463d92dea0f44fb3801726a50989c7d1ae1eb8cf # child of an object recognized only by field manager stayed in the seed
-cc 92502488c20df63a39793351cb2357ac76630eb757b9547d69b84bb075559b53 # watched object and its child that own each other were both deleted
+cc bfd55c0392e71b9b3ba002879a3637de818ef2221d13704255b7c27c4b83a41e # child of an object recognized only by field manager stayed in the seed
+cc 874cd73d99bd98683219cd66633db91aa6707151bcd8b2660be60c16081fd612 # child of a leftover that stays in place was deleted
+cc b69ed71af5b492436f360dbd2e16bbcf50052f4a7d47125164cfacd710977d1e # child that the live target still makes for a leftover was deleted
+cc f0d5a252209b53b4e7df53443b067dd8425a8decd968d8638481daccaf2aa5fb # ownership cycle hid an input from the shadow run

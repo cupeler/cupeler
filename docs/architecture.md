@@ -87,12 +87,13 @@ flowchart TD
      shadow-learned `observedFieldManagers` are established (deferring negative
      `managedFields` filtering until confirmed so default kubebuilder `"manager"`
      names work without manual hints), plus `spec.discovery.extraChildSelectors`.
-   - Objects written only by an explicit `spec.discovery.fieldManagers` name are
-     stripped too, along with the children below them, but on this weaker
-     evidence remediation reports leftovers and never deletes them. A child is
-     only deletable through a selector, or through an input that is gone or that
-     the shadow run also sees: the live target would recreate anything deleted
-     below an input that only it can see.
+   - Objects written only by explicit `spec.discovery.fieldManagers` names are
+     stripped too, and so are the objects below them that only those names wrote.
+     This does not carry down to watched inputs, because the shadow run must see
+     every input that the live target sees. On this weaker evidence, remediation
+     reports leftovers and never deletes them. It also leaves the orphans below
+     such a leftover in place: the live target may still react to the leftover,
+     and would recreate them.
    - Preserve surviving co-managed objects (such as a ReplicaSet `Pod` patched
      by the target operator) while protecting root input payloads (never
      stripping `.spec` or `.data` paths from root inputs). Unambiguously unique
