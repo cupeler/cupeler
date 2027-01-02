@@ -18,7 +18,8 @@ use cupeler_core::sanitize::{SanitizedSeed, apply_status_strip_rule, sanitize_sn
 use cupeler_core::snapshot::{ClusterSnapshot, StoredObject};
 use cupeler_k8s_model::strategies::{ResourceShape, SnapshotShape, cluster_snapshot, conditions};
 use cupeler_types::{
-    AssayMode, ChildSelector, Cupel, CupelSpec, GvrSelector, ObjectKey, StatusStripRule,
+    AssayMode, ChildSelector, Cupel, CupelSpec, DivergenceKind, GvrSelector, ObjectKey,
+    StatusStripRule,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -199,6 +200,33 @@ fn faithful_shadow(prod: &ClusterSnapshot, seed: &SanitizedSeed) -> ClusterSnaps
         shadow.insert(StoredObject::new(key, raw));
     }
     shadow
+}
+
+/// Removes what `shadow` still refers to although the operator no longer makes
+/// it. Another owner then takes over as the controller.
+fn drop_leftover_owners(
+    shadow: &mut ClusterSnapshot,
+    prod: &ClusterSnapshot,
+    seed: &SanitizedSeed,
+) {
+    let children = seed.stripped_children.iter();
+    let leftovers = children.filter(|key| shadow.get(key).is_none());
+    let gone: BTreeSet<_> = leftovers.filter_map(|key| prod.get(key)?.uid()).collect();
+    for object in shadow.objects.values_mut() {
+        let owners = object.raw.pointer_mut("/metadata/ownerReferences");
+        let Some(owners) = owners.and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let had_controller = owners.iter().any(|owner| owner["controller"] == true);
+        owners.retain(|owner| !gone.contains(owner["uid"].as_str().expect("uid")));
+        let has_controller = owners.iter().any(|owner| owner["controller"] == true);
+        if let Some(owner) = owners.first_mut()
+            && had_controller
+            && !has_controller
+        {
+            owner["controller"] = json!(true);
+        }
+    }
 }
 
 /// An arbitrary operator: keeps its inputs, but writes the children and status
@@ -578,6 +606,27 @@ proptest! {
         let live = scrub(&prod, &plan);
         for key in deleted_keys(&plan) {
             prop_assert!(!operator.makes(&prod.objects[key], &live), "deletes {key}");
+        }
+    }
+
+    /// A reference to a leftover only goes away with the leftover, so every assay
+    /// would plan the same restart again.
+    #[test]
+    fn references_to_leftovers_that_stay_never_restart_the_target(
+        setup in setup(),
+        prod in cluster(),
+        choices in prop::collection::vec(any::<Option<prop::sample::Index>>(), 8),
+    ) {
+        let seed = setup.sanitize(&prod);
+        let mut shadow = Operator::new(&setup, &prod, &choices).run(&seed);
+        drop_leftover_owners(&mut shadow, &prod, &seed);
+        let plan = setup.plan(&prod, &shadow, &seed);
+        let deleted: BTreeSet<_> = deleted_keys(&plan).filter_map(|key| prod.get(key)?.uid()).collect();
+        for div in diff_observables(&prod, &shadow, &seed, &setup.footprint, &setup.spec) {
+            if div.kind == DivergenceKind::SpecMismatch && seed.stripped_children.contains(&div.key) {
+                let mut owners = prod.objects[&div.key].owner_uids();
+                prop_assert!(owners.any(|uid| deleted.contains(uid)), "restarts for {}", div.key);
+            }
         }
     }
 

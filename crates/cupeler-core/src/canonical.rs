@@ -41,7 +41,7 @@ pub fn canonicalize_status_in_conditions(
     cupeler_k8s_model::canonicalize_status_in_conditions(status, in_conditions, extra_volatile_keys)
 }
 
-fn remove_path(v: &mut Value, path: &[&str]) {
+pub(crate) fn remove_path(v: &mut Value, path: &[&str]) {
     let Some((first, rest)) = path.split_first() else {
         return;
     };

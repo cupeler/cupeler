@@ -7,13 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use cupeler_types::{CupelSpec, DivergenceKind, GvrSelector, ObjectKey, ResourceDivergence};
 use serde_json::Value;
 
-use crate::canonical::canonicalize_child_object_with_parsed_rules;
+use crate::canonical::{canonicalize_child_object_with_parsed_rules, remove_path};
 use crate::discovery::DiscoveredFootprint;
 use crate::ownership::{
     ParsedIgnorePathRule, StatusOwnership, get_managed_path, is_allowed_root_input_comanaged_path,
     is_noise_gvr, is_protected_identity_path, is_root_input_object, match_ignore_path,
     observe_shadow_writes, parse_ignore_rules, remove_ignored_path,
 };
+use crate::remediate::orphans_left_in_place;
 use crate::sanitize::SanitizedSeed;
 use crate::snapshot::{ClusterSnapshot, FieldPathSegment, StoredObject};
 
@@ -108,12 +109,34 @@ fn build_uid_map(prod: &ClusterSnapshot, shadow: &ClusterSnapshot) -> BTreeMap<S
     map
 }
 
+/// Ignores the owner references of two canonicalized objects if they only differ
+/// in ways that no restart can fix while the owners in `left_uids` stay in
+/// production: it cannot remove the references to them, or make another owner
+/// the controller while one of them still is.
+fn ignore_owners_left_in_place(prod: &mut Value, shadow: &mut Value, left_uids: &BTreeSet<&str>) {
+    fn owners(object: &Value) -> &[Value] {
+        let owners = object.pointer("/metadata/ownerReferences");
+        owners.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
+    let (left, others): (Vec<_>, Vec<_>) = owners(prod).iter().partition(|owner| {
+        let uid = owner["uid"].as_str();
+        uid.is_some_and(|uid| left_uids.contains(uid))
+    });
+    let is_controlled = left.iter().any(|owner| owner["controller"] == true);
+    if !left.is_empty() && (is_controlled || others.into_iter().eq(owners(shadow))) {
+        for object in [prod, shadow] {
+            remove_path(object, &["metadata", "ownerReferences"]);
+        }
+    }
+}
+
 /// Diffs production observables against clean-start shadow observables.
 ///
 /// Compares:
 /// 1. Provisioned child outputs (existence + whole canonical object excluding
 ///    `.status`, server-allocated network/port fields, intermediate UID links,
-///    built-in/non-target stamped metadata, and `spec.diff.ignorePaths`), plus
+///    built-in/non-target stamped metadata, references to leftover owners that
+///    remediation leaves in place, and `spec.diff.ignorePaths`), plus
 ///    target-owned non-status fields on surviving co-managed objects (for
 ///    example labels patched onto a ReplicaSet-owned `Pod` or shared `Service`,
 ///    including object-local paths mutated by separate in-scope shadow writers).
@@ -172,6 +195,14 @@ pub fn diff_observables_with_shadow_writes(
         }
     }
 
+    let orphans = child_keys
+        .iter()
+        .filter(|key| prod.get(key).is_some() && shadow.get(key).is_none());
+    let left_uids: BTreeSet<&str> = orphans_left_in_place(orphans, seed, prod, footprint)
+        .into_iter()
+        .filter_map(|key| prod.get(key)?.uid())
+        .collect();
+
     for key in &child_keys {
         match (prod.get(key), shadow.get(key)) {
             (Some(_), None) => divergences.push(ResourceDivergence {
@@ -188,18 +219,21 @@ pub fn diff_observables_with_shadow_writes(
                 mismatched_status_rules: Vec::new(),
             }),
             (Some(p), Some(s)) => {
-                let p_canon = canonicalize_child_object_with_parsed_rules(
+                let mut p_canon = canonicalize_child_object_with_parsed_rules(
                     p,
                     &empty_uid_map,
                     &parsed_ignore_rules,
                     target_mgrs,
                 );
-                let s_canon = canonicalize_child_object_with_parsed_rules(
+                let mut s_canon = canonicalize_child_object_with_parsed_rules(
                     s,
                     &shadow_to_prod_uid,
                     &parsed_ignore_rules,
                     target_mgrs,
                 );
+                if !left_uids.is_empty() {
+                    ignore_owners_left_in_place(&mut p_canon, &mut s_canon, &left_uids);
+                }
                 if p_canon != s_canon {
                     if seed.recovery_evidence_keys.contains(key)
                         && let Some(seed_shell) = seed.objects.get(key)
