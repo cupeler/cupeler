@@ -13,3 +13,6 @@ categories = ["development-tools::testing", "algorithms"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

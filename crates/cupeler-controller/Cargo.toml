@@ -32,3 +32,4 @@ tracing.workspace = true
 bytes.workspace = true
 cupeler.workspace = true
 http-body-util.workspace = true
+proptest.workspace = true

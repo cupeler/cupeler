@@ -18,6 +18,7 @@ workspace = true
 default = []
 test-harness = ["dep:http", "dep:http-body-util", "dep:kube", "dep:tokio", "dep:tower"]
 paused-time = ["test-harness", "tokio/test-util"]
+proptest = ["dep:proptest"]
 
 [dependencies]
 cupeler.workspace = true
@@ -27,10 +28,12 @@ serde_json.workspace = true
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 kube = { version = "5", default-features = false, features = ["client"], optional = true }
+proptest = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 [dev-dependencies]
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["runtime", "client"] }
+proptest.workspace = true
 schemars.workspace = true

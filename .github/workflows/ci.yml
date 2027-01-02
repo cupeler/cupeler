@@ -15,6 +15,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Property tests must not fail a pull request at random, so those runs always
+  # try the same inputs. Other runs search new ones. To reproduce a failure, set
+  # the same variable to the run's ID.
+  PROPTEST_RNG_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
 
 jobs:
   # Decides whether this change needs the build and test jobs. When every
@@ -93,8 +97,8 @@ jobs:
         run: |
           for pkg in cupeler-cli cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
-            if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
-              echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
+            if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time|proptest)' <<< "$tree"; then
+              echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time/proptest in normal deps" >&2
               exit 1
             fi
             if grep -qE 'tokio feature "test-util"' <<< "$tree"; then
@@ -110,8 +114,8 @@ jobs:
             exit 1
           fi
           model_tree="$(cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked)"
-          if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower) v' <<< "$model_tree"; then
-            echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
+          if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower|proptest) v' <<< "$model_tree"; then
+            echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower/proptest" >&2
             exit 1
           fi
 
@@ -375,8 +379,8 @@ jobs:
           }
           EOF
           smoke_tree="$(cargo tree --manifest-path "$smoke/consumer/Cargo.toml" -e normal,features --offline)"
-          if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$smoke_tree"; then
-            echo "ERROR: external consumer normal deps enable test-harness/paused-time" >&2
+          if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time|proptest)' <<< "$smoke_tree"; then
+            echo "ERROR: external consumer normal deps enable test-harness/paused-time/proptest" >&2
             exit 1
           fi
           if grep -qE 'tokio feature "test-util"' <<< "$smoke_tree"; then

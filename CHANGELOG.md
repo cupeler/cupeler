@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   immediate return on post-timeout `Drop`, explicit panic on post-timeout
   `step()`, and TLS-teardown-safe `try_with` in `checkpoint` and
   `GateGuard::drop`).
+- `cupeler::walk`: `walk_model`, `walk_model_with_context`, `walk_trace`,
+  `Walk`, `WalkError`, and `ProgressViolation`. A walk checks the ESR or
+  progress properties on one long schedule chosen by any generator of integers,
+  for worlds too large to explore exhaustively.
+- `EsrReport::into_result` and `EsrError`, so that `?` works on exploration
+  results inside `proptest!` bodies and other tests returning `Result`.
+- `cupeler-k8s-model`: dev-only `proptest` feature with `strategies` that
+  generate clusters with realistic ownership, field management, and conditions.
 - Standalone `packaging/cupeler-esr-deprecated/` deprecation-pointer crate for
   the terminal un-yanked `cupeler-esr 0.2.0` upload.
 
@@ -65,6 +73,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `CheckGraph::shortest_cycle` now checks that `entry` is in `members` before
   its self-loop fast path, returning `None` when `entry` is excluded.
+- Objects below one that is recognized only through
+  `spec.discovery.fieldManagers` are now stripped from the clean-start seed too,
+  if only those managers wrote them and the target does not watch them. They used
+  to stay behind without their fields, so a leftover one was reported as
+  `SpecMismatch`, and `Remediate` mode fenced and restarted the target without
+  being able to fix it. Such leftovers are now reported and never deleted.
+- `Remediate` mode no longer deletes the children of a leftover that it leaves in
+  place because only `spec.discovery.fieldManagers` recognizes it. The live target
+  could still react to the leftover and recreate them, so every assay planned the
+  same outage again. They are now reported too. If the target watches the
+  leftover, so are all leftovers whose owners do not say which input they were
+  made for, such as ownerless matches of `spec.discovery.extraChildSelectors`.
+  Once the reported input is gone, the next assay cleans up the rest.
 
 ## [0.1.0]
 

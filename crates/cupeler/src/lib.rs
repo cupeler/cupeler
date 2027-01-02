@@ -1,7 +1,7 @@
 //! Generic, zero-dependency (`std`-only) bounded state-space verification
 //! library.
 //!
-//! `cupeler` provides four cohesive verification tools with zero external
+//! `cupeler` provides five cohesive verification tools with zero external
 //! dependencies and `#![forbid(unsafe_code)]`:
 //!
 //! - **MIP-0003 ESR verification** ([`model`], [`explore`], [`checker`],
@@ -17,10 +17,38 @@
 //! - **Progress-after-inputs-stop verdicts** ([`progress`]): checks domain
 //!   `is_good`, `edge_violation`, and `forbidden_at_rest` policies over a
 //!   [`CheckGraph`] with flat `Result<(), ProgressError>`.
+//! - **Random schedules beyond the exhaustive bound** ([`walk`]): runs one long
+//!   schedule of an [`EsrModel`] or [`TraceWorld`] chosen by any generator
+//!   (`proptest`, `cargo fuzz`, or a plain list of integers), lets the system
+//!   settle, and checks the same ESR or progress properties on that path.
 //! - **Deterministic OS-thread interleaving** ([`race`]): drives unmodified
 //!   production code built on real `std::sync` primitives at named
 //!   [`race::checkpoint`] points via thread-bound [`race::Gate`] /
 //!   [`race::GateGuard`] and reaper-backed [`race::Stepped`] workers.
+//!
+//! # Choosing a Tool
+//!
+//! | You want to cover | Use | A passing run means |
+//! | --- | --- | --- |
+//! | Every schedule of a small, fixed world | [`explore_model`], [`explore_trace`] | Proof within the bound |
+//! | Every schedule of many generated worlds | [`explore_model`] inside a property test, with [`EsrReport::into_result`] | Proof for each world tried |
+//! | Long schedules of a large world | [`walk_model`], [`walk_trace`] | No bug on the paths tried |
+//! | Thread interleavings of real `std::sync` code | [`race`] | Proof for the checkpoint orders driven |
+//!
+//! The first two rows combine well: exhaustive search covers event ordering but
+//! only for the data you thought to write down, and a property test varies the
+//! data. Every error type here implements [`std::error::Error`], so `?` works
+//! directly inside a `proptest!` body, where a failing world shrinks to a
+//! minimal one:
+//!
+//! ```ignore
+//! proptest! {
+//!     #[test]
+//!     fn converges_from_any_world(world in any_world()) {
+//!         explore_model(world, ExploreConfig::default()).into_result()?;
+//!     }
+//! }
+//! ```
 //!
 //! # ESR Properties Verified
 //!
@@ -51,10 +79,11 @@ pub mod projection;
 pub mod race;
 pub mod replay;
 pub mod scheduler;
+pub mod walk;
 
 pub use checker::{
-    EsrOutcome, EsrReport, EsrViolation, Inconclusive, InconclusiveReason, PeriodicWriteCheck,
-    PeriodicWriteRule, verify_check_graph, verify_check_graph_with_hooks,
+    EsrError, EsrOutcome, EsrReport, EsrViolation, Inconclusive, InconclusiveReason,
+    PeriodicWriteCheck, PeriodicWriteRule, verify_check_graph, verify_check_graph_with_hooks,
 };
 pub use explore::{
     ExploreConfig, explore_model, explore_model_with_context, explore_replay_world,
@@ -73,3 +102,6 @@ pub use replay::{
     explore_trace_with_threads, replay_trace, trace_successors,
 };
 pub use scheduler::{SchedulerBudgets, WorkqueueScheduler};
+pub use walk::{
+    ProgressViolation, Walk, WalkError, walk_model, walk_model_with_context, walk_trace,
+};

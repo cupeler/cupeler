@@ -12,12 +12,13 @@ dev-only value-owned in-memory Kubernetes API server harness behind
 | `default` (`[]`) | `cupeler`, `serde`, `serde_json` | Production library crates (`cupeler-core`). Zero async, TLS, or HTTP dependencies. |
 | `test-harness` | `http`, `http-body-util`, `kube` (`client`), `tokio` (`rt`, `sync`), `tower` (`util`) | `[dev-dependencies]` only. Enables `api_server` and `harness`. |
 | `paused-time` | `test-harness`, `tokio/test-util` | `[dev-dependencies]` only. Enables `KubeHarness::new_paused` for controllers that await `tokio::time` timers. |
+| `proptest` | `proptest` | `[dev-dependencies]` only. Enables `strategies` for generated clusters. |
 
-Keep `test-harness` and `paused-time` strictly in `[dev-dependencies]`. CI
-verifies that production dependency trees (`cupeler-cli`, `cupeler-core`,
-`cupeler-controller`) never enable `test-harness`, `paused-time`, or
+Keep `test-harness`, `paused-time`, and `proptest` strictly in
+`[dev-dependencies]`. CI verifies that production dependency trees
+(`cupeler-cli`, `cupeler-core`, `cupeler-controller`) never enable them or
 `tokio/test-util`, and that `cupeler-k8s-model --no-default-features` pulls no
-async or HTTP crates.
+async, HTTP, or `proptest` crates.
 
 `KubeHarness::new(default_ns)` always constructs a plain `current_thread` Tokio
 runtime (never `start_paused`), even when the `paused-time` feature is enabled.
@@ -59,6 +60,38 @@ are required.
   `StepRun`, `CapturedRequest`, `RecordedResponse`, `RecordedExchange`,
   `ClockSample`, projected `*Key` types, `ReplayBodyProjector`, and
   `JsonBodyProjector`.
+
+### Behind `proptest` (dev-only)
+
+- `strategies`: `cluster_snapshot`, `SnapshotShape`, `ResourceShape`, and
+  `conditions`. You supply `spec` and `status` strategies, and the clusters come
+  with the relations that controllers get wrong: owner chains, deleted owners,
+  fields shared between managers, finalizers, and objects being deleted.
+
+```rust
+use cupeler_k8s_model::GvrSelector;
+use cupeler_k8s_model::strategies::{ResourceShape, SnapshotShape, cluster_snapshot, conditions};
+use proptest::prelude::*;
+use serde_json::json;
+
+fn shape() -> SnapshotShape {
+    let widgets = ResourceShape::new(GvrSelector::new("example.org", "v1", "widgets"), "Widget")
+        .spec((0..3).prop_map(|size| json!({ "size": size })))
+        .status(conditions(["Ready"]).prop_map(|c| json!({ "conditions": c })));
+    let services = ResourceShape::new(GvrSelector::core("v1", "services"), "Service");
+    SnapshotShape::new([widgets, services]).managers(["widget-controller", "user"])
+}
+
+proptest! {
+    #[test]
+    fn holds_for_any_cluster(cluster in cluster_snapshot(&shape())) {
+        // Call your controller's pure functions here, or seed an `InMemoryApiServer`.
+        for object in cluster.objects.values() {
+            prop_assert!(!object.has_malformed_owner_references());
+        }
+    }
+}
+```
 
 ## Fail-Closed `InMemoryApiServer` / `KubeHarness` Contract
 

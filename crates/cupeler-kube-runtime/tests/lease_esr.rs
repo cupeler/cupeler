@@ -814,3 +814,26 @@ fn lease_elector_unallowlisted_acquire_time_mutation_triggers_write_loop() {
         other => panic!("expected WriteLoop violation, got {other:?}"),
     }
 }
+
+/// Random walks with far larger fault budgets than exhaustive search can afford.
+#[cfg(not(coverage))]
+mod walks {
+    use super::*;
+    use cupeler::walk_model_with_context;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn lease_elector_survives_long_runs_of_faults(
+            write_faults in any::<bool>(),
+            (faults, releases, crashes, restarts) in (0..20u8, 0..10u8, 0..10u8, 0..10u8),
+            choices in prop::collection::vec(0..32usize, 0..150),
+        ) {
+            let elector = LeaseEsrModel::with_fault_mode(
+                MutantMode::Clean, write_faults, faults, releases, crashes, restarts,
+            );
+            let mut harness = KubeHarness::new_paused(LEASE_NS);
+            walk_model_with_context(elector, &mut harness, choices, ExploreConfig::default())?;
+        }
+    }
+}

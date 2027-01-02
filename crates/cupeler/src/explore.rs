@@ -316,7 +316,8 @@ fn check_one_step_bisimulation<M: EsrModel>(
     Ok(())
 }
 
-fn run_clean_start_oracle<M: EsrModel>(
+/// Runs a fresh controller to rest and returns its observable.
+pub(crate) fn run_clean_start_oracle<M: EsrModel>(
     mut cur: M,
     mut cur_key: M::StateKey,
     ctx: &mut M::Context,
@@ -327,22 +328,15 @@ fn run_clean_start_oracle<M: EsrModel>(
 
     for _ in 0..max_steps {
         let enabled = cur.enabled();
-        let next_system = enabled.iter().find(|s| M::edge_kind(s) == EdgeKind::System);
-        let (chosen, is_timer) = if let Some(s) = next_system {
-            (s.clone(), false)
-        } else if let Some(t) = enabled
-            .iter()
-            .find(|s| M::edge_kind(s) == EdgeKind::SystemTimer)
-        {
-            if !seen_timer_keys.insert(cur_key.clone()) {
-                return Ok(cur.observable());
-            }
-            (t.clone(), true)
-        } else {
+        let Some(chosen) = next_system_step(&enabled, M::edge_kind) else {
             return Ok(cur.observable());
         };
+        let is_timer = M::edge_kind(chosen) == EdgeKind::SystemTimer;
+        if is_timer && !seen_timer_keys.insert(cur_key.clone()) {
+            return Ok(cur.observable());
+        }
 
-        cur.apply(ctx, &chosen)
+        cur.apply(ctx, chosen)
             .map_err(InconclusiveReason::ModelError)?;
         cur_key = cur.state_key().map_err(InconclusiveReason::ModelError)?;
 
@@ -357,6 +351,14 @@ fn run_clean_start_oracle<M: EsrModel>(
     } else {
         Ok(cur.observable())
     }
+}
+
+/// Returns the step a quiescing system takes next: the first
+/// [`EdgeKind::System`] step, or the first [`EdgeKind::SystemTimer`] step once
+/// no other system work is left.
+pub(crate) fn next_system_step<S>(enabled: &[S], edge_kind: impl Fn(&S) -> EdgeKind) -> Option<&S> {
+    let first = |kind| enabled.iter().find(|s| edge_kind(s) == kind);
+    first(EdgeKind::System).or_else(|| first(EdgeKind::SystemTimer))
 }
 
 /// Explores a non-[`Clone`] [`ReplayWorld`] on a single thread using
