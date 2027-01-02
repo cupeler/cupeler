@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 35cd2dd6cf3256dd73a83004463d92dea0f44fb3801726a50989c7d1ae1eb8cf # child of an object recognized only by field manager stayed in the seed
+cc 92502488c20df63a39793351cb2357ac76630eb757b9547d69b84bb075559b53 # watched object and its child that own each other were both deleted

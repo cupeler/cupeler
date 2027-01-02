@@ -265,16 +265,26 @@ fn surviving_inputs(seed: &SanitizedSeed, live: &ClusterSnapshot) -> ClusterSnap
     inputs
 }
 
-/// Independent rule for what may be deleted, which ignores everything the
-/// implementation infers: the operator can create this kind, and a controller
-/// reference leads to a kind it watches, directly or through its own children.
-fn may_delete(prod: &ClusterSnapshot, object: &StoredObject, depth: usize) -> bool {
+/// Independent rule for what may be deleted, which ignores how the
+/// implementation classified anything: the operator can create this kind, and a
+/// chain of controller references leads to a watched object that the shadow run
+/// also saw, or that is gone. The live operator recreates anything below an
+/// input that only it can see.
+fn may_delete(
+    prod: &ClusterSnapshot,
+    seed: &SanitizedSeed,
+    object: &StoredObject,
+    depth: usize,
+) -> bool {
     CREATABLE.contains(&object.kind.as_str())
         && object.owner_references().iter().any(|owner| {
             let watched = ["Gateway", "TCPRoute", "Service"].contains(&owner.kind.as_str());
             let parent = prod.objects.values().find(|o| o.uid() == Some(&owner.uid));
             owner.controller
-                && (watched || parent.is_some_and(|p| depth > 0 && may_delete(prod, p, depth - 1)))
+                && parent.map_or(watched, |parent| {
+                    (watched && seed.objects.contains_key(&parent.key))
+                        || (depth > 0 && may_delete(prod, seed, parent, depth - 1))
+                })
         })
 }
 
@@ -385,8 +395,9 @@ proptest! {
         for step in &plan.executable_steps {
             if let RemediationStep::ScrubOrphanedObject { key, preconditions } = step {
                 let object = prod.get(key).expect("deletes a live object");
+                let depth = prod.objects.len();
                 prop_assert!(!seed.manager_only_stripped.contains(key), "deletes {key}");
-                prop_assert!(may_delete(&prod, object, prod.objects.len()), "deletes {key}");
+                prop_assert!(may_delete(&prod, &seed, object, depth), "deletes {key}");
                 prop_assert_eq!(preconditions.uid.as_deref(), object.uid());
             }
         }

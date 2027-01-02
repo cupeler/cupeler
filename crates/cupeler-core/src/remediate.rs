@@ -102,8 +102,8 @@ pub fn plan_oscillation_remediation(spec: &CupelSpec) -> RemediationPlan {
 /// Any concrete leftover `.status` mismatch, deletable orphaned child, or
 /// `SpecMismatch` produces **FenceTarget -> Scrub -> UnfenceAndRestartTarget**,
 /// ensuring a restarted controller never inherits dirty cluster state. Objects
-/// stripped solely via explicit `managedFields` (`seed.manager_only_stripped`)
-/// are never emitted as `ScrubOrphanedObject` deletes (and never trigger a
+/// stripped on weaker evidence, such as an explicit field manager
+/// (`seed.manager_only_stripped`), are never emitted as `ScrubOrphanedObject` deletes (and never trigger a
 /// pointless scale-to-0 fence when no other scrub/spec drift exists). Pure
 /// `UnexpectedInShadow` or missing-in-prod status drift produces
 /// `BounceTargetPods`.
@@ -599,20 +599,25 @@ mod tests {
         }
     }
 
-    /// Restarting the target cannot remove an object that remediation will not
-    /// delete, so a leftover chain must be reported without an outage.
-    #[test]
-    fn orphaned_manager_only_chain_is_reported_without_an_outage() {
-        let object = |name: &str, owners: serde_json::Value| {
-            StoredObject::new(
-                ObjectKey::namespaced(GvrSelector::core("v1", "configmaps"), "apps", name),
+    /// Diffs `chain` against a shadow run that adds nothing to the seed, as when
+    /// the target no longer creates its first object. Every link is a controller
+    /// reference to the object before it, and every object is written by `op`,
+    /// which watches Services and may create all three kinds.
+    fn leftover_chain(chain: &[(&str, &str)]) -> (Vec<DivergenceKind>, RemediationPlan) {
+        let mut prod = ClusterSnapshot::default();
+        let mut owners = json!([]);
+        for (kind, name) in chain {
+            let gvr = GvrSelector::core("v1", format!("{}s", kind.to_lowercase()));
+            let uid = format!("uid-{name}");
+            prod.insert(StoredObject::new(
+                ObjectKey::namespaced(gvr, "apps", *name),
                 json!({
                     "apiVersion": "v1",
-                    "kind": "ConfigMap",
+                    "kind": kind,
                     "metadata": {
                         "name": name,
                         "namespace": "apps",
-                        "uid": format!("uid-{name}"),
+                        "uid": uid,
                         "managedFields": [{
                             "manager": "op",
                             "operation": "Apply",
@@ -624,31 +629,54 @@ mod tests {
                     },
                     "data": {"k": "v"}
                 }),
-            )
-        };
-        let mut prod = ClusterSnapshot::default();
-        prod.insert(object("parent", json!([])));
-        let parent = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "parent", "uid": "uid-parent", "controller": true});
-        prod.insert(object("child", json!([parent])));
+            ));
+            owners = json!([{"apiVersion": "v1", "kind": kind, "name": name, "uid": uid, "controller": true}]);
+        }
 
         let mut spec = spec_with_mode(AssayMode::Remediate);
         spec.discovery.field_managers = vec!["op".into()];
         let footprint = DiscoveredFootprint {
-            output_gvrs: BTreeSet::from([GvrSelector::core("v1", "configmaps")]),
+            input_gvrs: BTreeSet::from([GvrSelector::core("v1", "services")]),
+            output_gvrs: ["configmaps", "secrets", "services"]
+                .map(|resource| GvrSelector::core("v1", resource))
+                .into(),
             explicit_field_managers: BTreeSet::from(["op".into()]),
             ..DiscoveredFootprint::default()
         };
         let seed = sanitize_snapshot(&prod, &footprint, &spec);
-        // The target no longer creates either object.
         let shadow = ClusterSnapshot {
             objects: seed.objects.clone(),
         };
-
         let divergences = diff_observables(&prod, &shadow, &seed, &footprint, &spec);
-        let kinds: Vec<_> = divergences.iter().map(|d| d.kind).collect();
-        assert_eq!(kinds, [DivergenceKind::MissingInShadow; 2]);
         let plan = plan_divergence_remediation(&divergences, &seed, &prod, &spec);
+        (divergences.iter().map(|d| d.kind).collect(), plan)
+    }
+
+    /// Restarting the target cannot remove an object that remediation will not
+    /// delete, so a leftover chain must be reported without an outage.
+    #[test]
+    fn orphaned_manager_only_chain_is_reported_without_an_outage() {
+        let (kinds, plan) = leftover_chain(&[("ConfigMap", "parent"), ("ConfigMap", "child")]);
+        assert_eq!(kinds, [DivergenceKind::MissingInShadow; 2]);
         assert_eq!(plan.recommended_action, RemediationActionKind::None);
         assert!(plan.executable_steps.is_empty());
+    }
+
+    /// The live target still sees a watched object that the shadow run lacks, so
+    /// it would recreate whatever remediation deletes below that object.
+    #[test]
+    fn children_of_a_manager_only_input_are_reported_without_an_outage() {
+        let chain = [("ConfigMap", "p"), ("Service", "s"), ("Secret", "c")];
+        for chain in [&chain[..], &chain[1..]] {
+            let (kinds, plan) = leftover_chain(chain);
+            assert_eq!(kinds, vec![DivergenceKind::MissingInShadow; chain.len()]);
+            assert_eq!(
+                plan.recommended_action,
+                RemediationActionKind::None,
+                "{chain:?}: {:?}",
+                plan.executable_steps
+            );
+            assert!(plan.executable_steps.is_empty());
+        }
     }
 }

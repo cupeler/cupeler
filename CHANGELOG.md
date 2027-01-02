@@ -78,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay behind without their fields, so a leftover one was reported as
   `SpecMismatch`, and `Remediate` mode fenced and restarted the target without
   being able to fix it. Such leftovers are now reported and never deleted.
+- `Remediate` mode no longer deletes children of a watched object that was itself
+  stripped on that evidence, because the live target would recreate them. It also
+  no longer deletes a watched object and its child that own each other. Both are
+  reported instead.
 
 ## [0.1.0]
 

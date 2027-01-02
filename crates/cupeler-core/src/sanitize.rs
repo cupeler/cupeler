@@ -28,7 +28,8 @@ pub struct SanitizedSeed {
     pub objects: BTreeMap<ObjectKey, StoredObject>,
     /// Controller-provisioned child objects stripped before shadow boot.
     pub stripped_children: BTreeSet<ObjectKey>,
-    /// Subset of `stripped_children` matched solely via explicit `managedFields` attribution.
+    /// Subset of `stripped_children` classified as [`ChildOwnership::ManagerOnly`]: matched via
+    /// explicit `managedFields` attribution, or below an object that is.
     /// Remediation skips deleting these from production to prevent accidental deletion.
     pub manager_only_stripped: BTreeSet<ObjectKey>,
     /// Child keys retained only as metadata shells (MIP-0003 §2.3).

@@ -44,6 +44,7 @@ use crate::progress::ProgressFailure;
 use crate::replay::TraceWorld;
 
 /// Completed walk returned by [`walk_model`] and [`walk_trace`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Walk<S, T> {
     /// Every step taken, in order: the chosen schedule followed by the system
