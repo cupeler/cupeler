@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: minor `0.x.0` releases may introduce breaking API changes).
 
+## [Unreleased]
+
+### Added
+
+- Mobile-friendly Release PR workflow: merging a version-bump PR to `main`
+  automatically runs `release.yml` (verify, build, OIDC crate publish,
+  annotated tag creation, and GitHub Release), plus `prepare-release.yml`,
+  tag-from-main `workflow_dispatch`, one-time opt-in `cupeler-esr 0.2.0`
+  pointer publishing, PR-time version-bump verification in `ci.yml`, and
+  `docs/releasing.md`.
+
 ## [0.2.0] - 2026-12-31
 
 ### Changed

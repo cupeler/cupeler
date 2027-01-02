@@ -70,12 +70,51 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup component add --toolchain stable rustfmt clippy
+
+      - name: Run CI script tests
+        if: matrix.arch == 'x86_64'
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Verify release metadata on version bumps
+        if: matrix.arch == 'x86_64'
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push) base="$BEFORE" ;;
+          esac
+          if [ -z "$base" ]; then
+            echo "No base commit for $EVENT; skipping version-bump validation."
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          out_file="$tmp/bump.out"
+          GITHUB_OUTPUT="$out_file" python3 scripts/ci/detect-release.py \
+            --mode check-version-bump --base "$base" --head HEAD
+          bumped="$(sed -n 's/^bumped=//p' "$out_file")"
+          version="$(sed -n 's/^version=//p' "$out_file")"
+          if [ "$bumped" = "true" ]; then
+            python3 scripts/ci/detect-release.py --mode verify-tree --version "$version"
+            cargo publish --dry-run --locked \
+              -p cupeler \
+              -p cupeler-k8s-model \
+              -p cupeler-kube-runtime \
+              -p cupeler-kine-harness \
+              --target-dir "$tmp/dry-run"
+          fi
 
       - name: Check formatting
         run: cargo fmt --all -- --check
