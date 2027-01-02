@@ -12,7 +12,8 @@ use crate::canonical::canonicalize_status;
 use crate::discovery::{DiscoveredFootprint, is_reserved_system_manager};
 use crate::sanitize::{SanitizedSeed, apply_status_strip_rule};
 use crate::snapshot::{
-    ClusterSnapshot, FieldPathSegment, StoredObject, extract_non_status_entry_paths,
+    ClusterSnapshot, FieldPathSegment, OwnerRefSummary, StoredObject,
+    extract_non_status_entry_paths,
 };
 
 /// Returns the canonical `coordination.k8s.io/v1` `leases` [`GvrSelector`].
@@ -508,6 +509,24 @@ pub fn learn_shadow_field_managers(
     observe_shadow_writes(boot_seed, shadow, footprint).confirmed_managers()
 }
 
+/// Returns `true` if `owner`, referenced from `namespace`, is of a kind that the
+/// target watches there.
+pub(crate) fn is_input_reference(
+    owner: &OwnerRefSummary,
+    namespace: Option<&str>,
+    footprint: &DiscoveredFootprint,
+) -> bool {
+    footprint.input_gvrs.iter().any(|g| {
+        let scope_ok = footprint
+            .input_scopes
+            .get(g)
+            .is_none_or(|sc| sc.allows_namespace(namespace));
+        scope_ok
+            && g.api_version() == owner.api_version
+            && kind_matches_resource(&owner.kind, &g.resource)
+    })
+}
+
 enum ObjectOwnershipPrecheck {
     Excluded,
     StrongImmediate,
@@ -581,15 +600,7 @@ fn preclassify_object(
     // `controller: true` ownerReference whose apiVersion + kind match a watched input GVR.
     let owns_via_deleted_input = controller_refs.iter().any(|r| {
         !all_live_uids.contains(&r.uid)
-            && footprint.input_gvrs.iter().any(|g| {
-                let scope_ok = footprint
-                    .input_scopes
-                    .get(g)
-                    .is_none_or(|sc| sc.allows_namespace(obj.key.namespace.as_deref()));
-                scope_ok
-                    && g.api_version() == r.api_version
-                    && kind_matches_resource(&r.kind, &g.resource)
-            })
+            && is_input_reference(r, obj.key.namespace.as_deref(), footprint)
     });
     if owns_via_deleted_input && live_non_root_refs_set.is_empty() {
         return ObjectOwnershipPrecheck::StrongImmediate;

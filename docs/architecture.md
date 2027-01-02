@@ -93,7 +93,9 @@ flowchart TD
      every input that the live target sees. On this weaker evidence, remediation
      reports leftovers and never deletes them. It also leaves the orphans below
      such a leftover in place: the live target may still react to the leftover,
-     and would recreate them.
+     and would recreate them. If the target watches the leftover, every orphan
+     whose owners do not lead to an input stays too, such as an ownerless
+     `extraChildSelectors` match, because it could be for that leftover.
    - Preserve surviving co-managed objects (such as a ReplicaSet `Pod` patched
      by the target operator) while protecting root input payloads (never
      stripping `.spec` or `.data` paths from root inputs). Unambiguously unique

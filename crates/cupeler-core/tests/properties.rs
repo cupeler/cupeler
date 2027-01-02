@@ -160,6 +160,11 @@ fn target() -> ControllerTargetInfo {
 }
 
 impl Setup {
+    fn selects(&self, object: &StoredObject) -> bool {
+        let selectors = &self.spec.discovery.extra_child_selectors;
+        selectors.iter().any(|s| s.gvr == object.key.gvr)
+    }
+
     fn is_manager_explicit(&self) -> bool {
         !self.spec.discovery.field_managers.is_empty()
     }
@@ -175,7 +180,7 @@ impl Setup {
         seed: &SanitizedSeed,
     ) -> RemediationPlan {
         let divergences = diff_observables(prod, shadow, seed, &self.footprint, &self.spec);
-        plan_divergence_remediation(&divergences, seed, prod, &self.spec)
+        plan_divergence_remediation(&divergences, seed, prod, &self.footprint, &self.spec)
     }
 }
 
@@ -311,8 +316,7 @@ fn may_delete(
     depth: usize,
 ) -> bool {
     let is_made = |key: &ObjectKey| !seed.objects.contains_key(key);
-    let selectors = &setup.spec.discovery.extra_child_selectors;
-    selectors.iter().any(|s| s.gvr == object.key.gvr)
+    setup.selects(object)
         || CREATABLE.contains(&object.kind.as_str())
             && object.owner_references().iter().any(|owner| {
                 let watched = WATCHED.contains(&owner.kind.as_str());
@@ -338,21 +342,19 @@ fn may_delete(
 
 /// An operator that makes each child for one watched object.
 struct Operator<'a> {
+    setup: &'a Setup,
     prod: &'a ClusterSnapshot,
     /// Watched object that explains a child whose owners do not.
     hidden_purposes: BTreeMap<&'a ObjectKey, &'a ObjectKey>,
 }
 
-/// Watched object that a child was made for.
-enum Purpose<'a> {
-    /// Controls the child, directly or through others that the operator made.
-    Linked(&'a ObjectKey),
-    Hidden(&'a ObjectKey),
-}
-
 impl<'a> Operator<'a> {
     /// Assigns `choices` in order. An object that gets none is a leftover.
-    fn new(prod: &'a ClusterSnapshot, choices: &[Option<prop::sample::Index>]) -> Self {
+    fn new(
+        setup: &'a Setup,
+        prod: &'a ClusterSnapshot,
+        choices: &[Option<prop::sample::Index>],
+    ) -> Self {
         let watched: Vec<_> = prod.objects.values().filter(|o| is_watched(o)).collect();
         let purposes = prod
             .objects
@@ -363,32 +365,33 @@ impl<'a> Operator<'a> {
                 Some((key, &watched[choice.index(watched.len())].key))
             });
         Self {
+            setup,
             prod,
             hidden_purposes: purposes.collect(),
         }
     }
 
-    fn may_have_made(object: &StoredObject) -> bool {
-        CREATABLE.contains(&object.kind.as_str()) && object.managers().any(|m| m == TARGET)
+    fn may_have_made(&self, object: &StoredObject) -> bool {
+        CREATABLE.contains(&object.kind.as_str())
+            && (object.managers().any(|m| m == TARGET) || self.setup.selects(object))
     }
 
-    fn purpose(&self, mut object: &'a StoredObject) -> Option<Purpose<'a>> {
+    /// Returns the watched object that `object` was made for: the one that
+    /// controls it, directly or through others that the operator made, or else
+    /// a hidden one. Nothing if that object is gone.
+    fn purpose(&self, mut object: &'a StoredObject) -> Option<&'a ObjectKey> {
         for _ in 0..=self.prod.objects.len() {
             let owners = object.owner_references();
-            let controller = owners.iter().find(|owner| owner.controller);
-            let controller = controller.and_then(|owner| {
+            let owner = owners.iter().find(|owner| owner.controller);
+            let controller = owner.and_then(|owner| {
                 let mut objects = self.prod.objects.values();
                 objects.find(|o| o.uid() == Some(&owner.uid))
             });
             match controller {
-                Some(controller) if is_watched(controller) => {
-                    return Some(Purpose::Linked(&controller.key));
-                }
-                Some(controller) if Self::may_have_made(controller) => object = controller,
-                _ => {
-                    let hidden = self.hidden_purposes.get(&object.key);
-                    return hidden.copied().map(Purpose::Hidden);
-                }
+                Some(controller) if is_watched(controller) => return Some(&controller.key),
+                Some(controller) if self.may_have_made(controller) => object = controller,
+                None if owner.is_some_and(|o| WATCHED.contains(&o.kind.as_str())) => return None,
+                _ => return self.hidden_purposes.get(&object.key).copied(),
             }
         }
         None
@@ -398,10 +401,9 @@ impl<'a> Operator<'a> {
     /// `live`.
     fn makes(&self, object: &'a StoredObject, live: &ClusterSnapshot) -> bool {
         CREATABLE.contains(&object.kind.as_str())
-            && self.purpose(object).is_some_and(|purpose| {
-                let (Purpose::Linked(key) | Purpose::Hidden(key)) = purpose;
-                live.get(key).is_some()
-            })
+            && self
+                .purpose(object)
+                .is_some_and(|key| live.get(key).is_some())
     }
 
     /// What it leaves behind when it starts from `seed`.
@@ -570,19 +572,12 @@ proptest! {
         choices in prop::collection::vec(any::<Option<prop::sample::Index>>(), 8),
     ) {
         let seed = setup.sanitize(&prod);
-        let operator = Operator::new(&prod, &choices);
+        let operator = Operator::new(&setup, &prod, &choices);
         let shadow = operator.run(&seed);
         let plan = setup.plan(&prod, &shadow, &seed);
         let live = scrub(&prod, &plan);
         for key in deleted_keys(&plan) {
-            let object = &prod.objects[key];
-            // Nothing links some children to the input that they are for, so
-            // nothing shows that the shadow run never saw that input.
-            let is_unknowable = matches!(
-                operator.purpose(object),
-                Some(Purpose::Hidden(input)) if shadow.get(input).is_none()
-            );
-            prop_assert!(is_unknowable || !operator.makes(object, &live), "deletes {key}");
+            prop_assert!(!operator.makes(&prod.objects[key], &live), "deletes {key}");
         }
     }
 
@@ -598,13 +593,18 @@ proptest! {
         let shadow = arbitrary_shadow(&seed, &other);
         let live = scrub(&prod, &setup.plan(&prod, &shadow, &seed));
 
+        // Garbage collection can take a leftover that stayed. Whatever it held
+        // back is then up to the next assay.
+        let mut stayed = seed.manager_only_stripped.iter();
+        let is_settled = stayed.all(|key| live.get(key).is_some());
         let again = setup.plan(&live, &shadow, &seed).executable_steps;
         let leftover: Vec<_> = again
             .iter()
-            .filter(|step| matches!(
-                step,
-                RemediationStep::ScrubOrphanedObject { .. } | RemediationStep::ScrubStaleStatus { .. }
-            ))
+            .filter(|step| match step {
+                RemediationStep::ScrubOrphanedObject { .. } => is_settled,
+                RemediationStep::ScrubStaleStatus { .. } => true,
+                _ => false,
+            })
             .collect();
         prop_assert!(leftover.is_empty(), "{leftover:#?}");
         if ownership_is_intact(&prod, &live) {

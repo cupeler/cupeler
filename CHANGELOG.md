@@ -82,7 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Remediate` mode no longer deletes the children of a leftover that it leaves in
   place because only `spec.discovery.fieldManagers` recognizes it. The live target
   could still react to the leftover and recreate them, so every assay planned the
-  same outage again. They are now reported too.
+  same outage again. They are now reported too. If the target watches the
+  leftover, so are all leftovers whose owners do not say which input they were
+  made for, such as ownerless matches of `spec.discovery.extraChildSelectors`.
+  Once the reported input is gone, the next assay cleans up the rest.
 
 ## [0.1.0]
 

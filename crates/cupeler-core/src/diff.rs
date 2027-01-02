@@ -2037,8 +2037,13 @@ mod tests {
             marker_divs.is_empty(),
             "unchanged metadata-only recovery marker must converge without divergence, got {marker_divs:?}"
         );
-        let marker_plan =
-            plan_divergence_remediation(&marker_divs, &seed_marker, &prod_marker, &spec);
+        let marker_plan = plan_divergence_remediation(
+            &marker_divs,
+            &seed_marker,
+            &prod_marker,
+            &footprint,
+            &spec,
+        );
         assert_eq!(
             marker_plan.recommended_action,
             cupeler_types::RemediationActionKind::None
@@ -2076,8 +2081,13 @@ mod tests {
         assert_eq!(payload_divs.len(), 1);
         assert_eq!(payload_divs[0].key, payload_key);
         assert_eq!(payload_divs[0].kind, DivergenceKind::MissingInShadow);
-        let payload_plan =
-            plan_divergence_remediation(&payload_divs, &seed_payload, &prod_payload, &spec);
+        let payload_plan = plan_divergence_remediation(
+            &payload_divs,
+            &seed_payload,
+            &prod_payload,
+            &footprint,
+            &spec,
+        );
         assert_eq!(
             payload_plan.recommended_action,
             cupeler_types::RemediationActionKind::None

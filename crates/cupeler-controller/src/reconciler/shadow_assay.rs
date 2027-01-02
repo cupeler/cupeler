@@ -358,7 +358,13 @@ fn finish_quiescent_assay(
         );
     }
 
-    let plan = plan_divergence_remediation(&divergences, data.seed, data.prod, &ctx.cupel.spec);
+    let plan = plan_divergence_remediation(
+        &divergences,
+        data.seed,
+        data.prod,
+        data.footprint,
+        &ctx.cupel.spec,
+    );
     let attempts_for_gen = if ctx.prev_rem_gen == Some(ctx.generation) {
         ctx.prev_rem_attempts
     } else {
