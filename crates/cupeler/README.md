@@ -3,8 +3,9 @@
 `cupeler` on crates.io is the core, zero-dependency (`std`-only),
 `#![forbid(unsafe_code)]` verification library — providing **MIP-0003 §2.2**
 bounded Eventually Stable Reconciliation (ESR) verification, generic
-trace-replay state-space exploration, progress-after-inputs-stop verdicts, and
-deterministic OS-thread checkpoint interleaving (`race`). For the Kubernetes
+trace-replay state-space exploration, random walks beyond the exhaustive bound,
+progress-after-inputs-stop verdicts, and deterministic OS-thread checkpoint
+interleaving (`race`). For the Kubernetes
 runtime oracle CLI binary and container image (`cupeler run`, `cupeler crd`,
 `cupeler validate`), use
 [GitHub Releases](https://github.com/cupeler/cupeler/releases) or
@@ -74,12 +75,52 @@ concrete violations already collected are preserved and returned instead).
   Results from each BFS layer are merged in deterministic order regardless of
   thread count.
 
+## Combining with Property Testing
+
+Exhaustive search covers every order of events, but only over the data you wrote
+down. Property testing covers the data. `cupeler` works with any generator
+(`proptest`, `cargo fuzz`, or a plain list of integers) and depends on none:
+
+| You want to cover | Use | A passing run means |
+| --- | --- | --- |
+| Every schedule of a small, fixed world | `explore_model`, `explore_trace` | Proof within the bound |
+| Every schedule of many generated worlds | `explore_model` in a property test, with `EsrReport::into_result` | Proof for each world tried |
+| Long schedules of a large world | `walk_model`, `walk_trace` | No bug on the paths tried |
+
+Every error implements `std::error::Error`, so `?` works in a `proptest!` body:
+
+```rust,ignore
+proptest! {
+    // Small worlds: check every schedule of each one.
+    #[test]
+    fn converges_from_any_world(world in any_small_world()) {
+        explore_model(world, ExploreConfig::default()).into_result()?;
+    }
+
+    // Large worlds: check one long random schedule of each.
+    #[test]
+    fn survives_long_schedules(
+        world in any_large_world(),
+        choices in prop::collection::vec(0..32usize, 0..200),
+    ) {
+        walk_model(world, choices, ExploreConfig::default())?;
+    }
+}
+```
+
+A walk runs the chosen steps, stops all `EdgeKind::User` input, lets the system
+settle, and then checks the properties above on that path. Failures shrink to a
+short schedule in a small world. A reported violation is always real, but a
+passing walk says nothing about other paths, so keep the exhaustive tests. For
+generated Kubernetes clusters, see the `proptest` feature of
+[`cupeler-k8s-model`](https://crates.io/crates/cupeler-k8s-model).
+
 ## Modules
 
 - `graph`: `CheckGraph`, `CheckNode`, `CheckEdge`, `EdgeKind`, `EdgeRef`,
   `StepOutcome`, iterative Tarjan SCC, shortest paths, and cycle extraction.
-- `checker`: `EsrOutcome`, `EsrReport`, `EsrViolation`, `Inconclusive`,
-  `InconclusiveReason`, `PeriodicWriteRule`, `PeriodicWriteCheck`, and
+- `checker`: `EsrOutcome`, `EsrReport`, `EsrError`, `EsrViolation`,
+  `Inconclusive`, `InconclusiveReason`, `PeriodicWriteRule`, `PeriodicWriteCheck`, and
   `verify_check_graph` / `verify_check_graph_with_hooks`.
 - `model`: `EsrModel` and `ReplayWorld` (subtrait of `TraceWorld`).
 - `replay`: `TraceWorld`, `Transition`, `Exploration`, `ExploreError`,
@@ -93,6 +134,8 @@ concrete violations already collected are preserved and returned instead).
   `Held`, `Progress`, and `Stepped` for deterministic OS-thread interleaving at
   named checkpoints.
 - `explore`: `ExploreConfig` and the ESR `explore_*` entry points.
+- `walk`: `walk_model`, `walk_model_with_context`, `walk_trace`, `Walk`,
+  `WalkError`, and `ProgressViolation` for checking one long schedule.
 - `projection`: `RankTable`, `SmallDiffBucket`, `DeadlineRelation`, and
   `TimestampRelation` helpers for sound, finite `StateKey` projections.
 - `scheduler`: `WorkqueueScheduler` and `SchedulerBudgets` enforcing idle-only

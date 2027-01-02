@@ -2169,4 +2169,67 @@ mod tests {
         seed_d.manager_only_stripped.insert(svc_key);
         assert_ne!(seed_c.digest(), seed_d.digest());
     }
+
+    /// A route attached to two of the target's Gateways has one status entry per
+    /// parent, both with the same `controllerName`.
+    #[test]
+    fn shared_slice_rule_strips_every_entry_the_target_owns() {
+        let rule = StatusStripRule::shared_slice_by_field(
+            GvrSelector::new("gateway.networking.k8s.io", "v1", "tcproutes"),
+            vec!["status".into(), "parents".into()],
+            "controllerName",
+            "minkgw.io/gw",
+        );
+        let parent = |controller: &str, gateway: &str| json!({"controllerName": controller, "parentRef": {"name": gateway}});
+        let mut raw = json!({"status": {"parents": [
+            parent("minkgw.io/gw", "gw-a"),
+            parent("other.io/gw", "gw-b"),
+            parent("minkgw.io/gw", "gw-c"),
+        ]}});
+        assert!(apply_status_strip_rule(&mut raw, &rule));
+        assert_eq!(
+            raw,
+            json!({"status": {"parents": [parent("other.io/gw", "gw-b")]}})
+        );
+        assert!(!apply_status_strip_rule(&mut raw, &rule));
+    }
+
+    /// Server-side apply lets two managers own one label when they agree on it.
+    #[test]
+    fn labels_shared_with_another_manager_are_not_stripped() {
+        let gvr = GvrSelector::core("v1", "services");
+        let key = ObjectKey::namespaced(gvr.clone(), "apps", "web");
+        let manager = |name: &str, labels: Value| json!({"manager": name, "operation": "Apply", "apiVersion": "v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {"f:labels": labels}}});
+        let mut prod = ClusterSnapshot::default();
+        prod.insert(StoredObject::new(
+            key.clone(),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": "web",
+                    "namespace": "apps",
+                    "uid": "svc-1",
+                    "labels": {"shared": "yes", "only-op": "yes"},
+                    "managedFields": [
+                        manager("op", json!({"f:shared": {}, "f:only-op": {}})),
+                        manager("helm", json!({"f:shared": {}})),
+                    ]
+                }
+            }),
+        ));
+        let footprint = DiscoveredFootprint {
+            output_gvrs: BTreeSet::from([gvr]),
+            explicit_field_managers: BTreeSet::from(["op".into()]),
+            target_managers: BTreeSet::from(["op".into()]),
+            ..DiscoveredFootprint::default()
+        };
+
+        let seed = sanitize_snapshot(&prod, &footprint, &test_spec());
+        assert_eq!(
+            seed.objects[&key].raw["metadata"]["labels"],
+            json!({"shared": "yes"})
+        );
+        assert_eq!(seed.comanaged_field_paths[&key].len(), 1);
+    }
 }

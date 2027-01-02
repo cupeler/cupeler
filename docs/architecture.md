@@ -346,6 +346,16 @@ ESR explorer**:
      revision-domain `resourceVersion` ranks, counter-domain ranks, bounded
      `generation` differences, and bounded time relations so behaviorally
      distinct runtime states are never collapsed.
+- **Property Tests:** Exhaustive exploration covers every event order, but only
+  over a few fixed clusters and small budgets. `proptest` suites cover the rest:
+  - `cupeler-core` sanitizes, diffs, and remediates generated clusters
+    (`tests/properties.rs`), checking for example that a faithful operator never
+    diverges and that remediation deletes only the target's own children.
+  - `reconcile_cupel` and `LeaseElector` run long random schedules
+    (`cupeler::walk`) with larger fault, restart, and user budgets. The same
+    walks must catch every broken controller that the exhaustive tests catch.
+  - `cupeler` and `InMemoryApiServer`, which every ESR result relies on, are
+    checked against brute-force definitions and the laws of server-side apply.
 
 ### Dependency Contract & Abstraction-Gap Matrix
 
@@ -354,7 +364,7 @@ ESR explorer**:
 | **ClusterPort** | Atomic per-step operations with `resourceVersion`/`uid`/target-revision CAS checks, target-SA RBAC enforcement, `NotFound` eviction, sticky scrub faults, and multi-write transient transport fault countdowns | Concurrent HTTP/TLS calls over `kube::Client` | Single-key controller queue, CAS + `TargetExpectedRevision` preconditions, write-ahead locks, durable `lastRemediationAssayId` receipts, 2-phase drain (`DrainFencedPods` / `terminatingReplicas`), and target-SA impersonation |
 | **Reconcile Atomicity** | Each `reconcile_cupel` call runs atomically between modeled steps | `kube-runtime` serializes per-object reconciles | Keep controller state strictly in cluster objects |
 | **Sandbox Lifecycle** | `InMemorySandboxBackend::with_simulator` bound to `SanitizedSeed::digest()`, `target_uid`, and `target_generation` validates seed namespaces, emits `managedFields`, and settles, fails, or times out | Real `kine` (WAL) + `kube-apiserver` (webhooks/ResourceQuota disabled) + shadow Pod startup | Digest/target/quiescence invalidation + `MAX_SNAPSHOT_INVALIDATIONS` (`Inconclusive`) + `maxSettleTimeoutSeconds` + finalizer cleanup |
-| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, `MutateProdGateway`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow/rollout timeouts, `ExternalTargetBump`, sibling fence/breaker contention, `RefiningFieldManagers`, `BounceTargetPods` + faults, pause-only breaker, `SingleControllerHotLoop`, pre-fence guards (`MaxScrubOpsExceeded`, `ScrubUnauthorizedByTargetRbac`), and `ControllerRestart` faults | Unbounded cluster timeline | 18 targeted exhaustive scenarios + retry-bound + mutant tests in CI, paired with split coverage gates (`cargo coverage` for unverified code; `cargo coverage-verified` for `reconciler/` under ESR + boundary tests) |
+| **Bounded World** | Bounded `Cupel` user actions (`InvalidSpec`, `RetargetMissingDeployment`, `MutateProdGateway`, mode switches mid-drain, deletes), autonomous `TimerRequeue` schedule deadlines, multi-write + sticky port faults, drain/shadow/rollout timeouts, `ExternalTargetBump`, sibling fence/breaker contention, `RefiningFieldManagers`, `BounceTargetPods` + faults, pause-only breaker, `SingleControllerHotLoop`, pre-fence guards (`MaxScrubOpsExceeded`, `ScrubUnauthorizedByTargetRbac`), and `ControllerRestart` faults | Unbounded cluster timeline | 18 targeted exhaustive scenarios + retry-bound + mutant tests + random walks with larger budgets in CI, paired with split coverage gates (`cargo coverage` for unverified code; `cargo coverage-verified` for `reconciler/` under ESR + boundary tests) |
 
 ---
 

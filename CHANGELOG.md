@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   immediate return on post-timeout `Drop`, explicit panic on post-timeout
   `step()`, and TLS-teardown-safe `try_with` in `checkpoint` and
   `GateGuard::drop`).
+- `cupeler::walk`: `walk_model`, `walk_model_with_context`, `walk_trace`,
+  `Walk`, `WalkError`, and `ProgressViolation`. A walk checks the ESR or
+  progress properties on one long schedule chosen by any generator of integers,
+  for worlds too large to explore exhaustively.
+- `EsrReport::into_result` and `EsrError`, so that `?` works on exploration
+  results inside `proptest!` bodies and other tests returning `Result`.
+- `cupeler-k8s-model`: dev-only `proptest` feature with `strategies` that
+  generate clusters with realistic ownership, field management, and conditions.
 - Standalone `packaging/cupeler-esr-deprecated/` deprecation-pointer crate for
   the terminal un-yanked `cupeler-esr 0.2.0` upload.
 

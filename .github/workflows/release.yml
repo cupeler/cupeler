@@ -42,6 +42,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # A release must not fail on random property test inputs. CI searches new ones.
+  PROPTEST_RNG_SEED: '0'
 
 jobs:
   verify:
@@ -220,8 +222,8 @@ jobs:
         run: |
           for pkg in cupeler-cli cupeler-core cupeler-sandbox cupeler-controller cupeler-kube-runtime cupeler-kine-harness; do
             tree="$(cargo tree -p "$pkg" -e normal,features --locked)"
-            if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time)' <<< "$tree"; then
-              echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time in normal deps" >&2
+            if grep -qE 'cupeler-k8s-model.*(test-harness|paused-time|proptest)' <<< "$tree"; then
+              echo "ERROR: $pkg enables cupeler-k8s-model test-harness/paused-time/proptest in normal deps" >&2
               exit 1
             fi
             if grep -qE 'tokio feature "test-util"' <<< "$tree"; then
@@ -237,8 +239,8 @@ jobs:
             exit 1
           fi
           model_tree="$(cargo tree -p cupeler-k8s-model --no-default-features -e normal,features --locked)"
-          if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower) v' <<< "$model_tree"; then
-            echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower" >&2
+          if grep -qE '(^|[^a-zA-Z0-9_-])(tokio|kube|http|tower|proptest) v' <<< "$model_tree"; then
+            echo "ERROR: cupeler-k8s-model --no-default-features pulls tokio/kube/http/tower/proptest" >&2
             exit 1
           fi
 
